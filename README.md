@@ -1,32 +1,48 @@
-## 项目名称
-> 请介绍一下你的项目吧  
+# OpenWork
 
+本地优先的 AI 办公 Agent 工作台（类 WorkBuddy，非编程 IDE）。目标：多端、占用小、速度极快、轻量；当前已落地**桌面端 MVP（macOS 优先）**，云中继与移动端按约定暂缓。
 
+## 技术栈
 
-## 运行条件
-> 列出运行该项目所必须的条件和相关依赖  
-* 条件一
-* 条件二
-* 条件三
+- **桌面壳**：Tauri 2（系统 WebView），release 开启 LTO / `opt-level = "s"` / strip / panic abort
+- **前端**：React 19 + TypeScript + Vite + Tailwind CSS 4 + Zustand；Markdown + Shiki 按需代码高亮
+- **内核**：Rust 单进程（Tokio + rmcp + reqwest + rusqlite bundled），无 sidecar、无额外运行时
+- **工具**：进程内 MCP server/client；内置文件读写 + 终端（逐条审批 + 审计），Office 能力不内置
+- **存储**：本地 SQLite（WAL + FTS5），产物只记录路径与元数据
 
+详见 [TECH_STACK.md](./TECH_STACK.md)。
 
+## 当前能力（桌面端 MVP）
 
-## 运行说明
-> 说明如何运行和使用你的项目，建议给出具体的步骤说明
-* 操作一
-* 操作二
-* 操作三  
+- OpenAI 兼容接口流式对话，多轮工具调用 Agent 循环
+- 文件清单 / 读取 / 写入（限制在工作区内），写入文件自动登记为产物
+- 终端命令审批弹窗（允许 / 拒绝）、超时终止、审计记录（退出码、耗时、输出预览）
+- 会话 / 消息 / 任务 / 步骤 / 产物 / 审计 SQLite 持久化，消息全文搜索与中断任务恢复
+- 三栏工作台：会话侧栏、Markdown 对话区、任务 / 产物 / 记录侧栏、设置与审批弹窗
 
+完整功能清单、验证记录、已知缺口与下一步见 [PROGRESS.md](./PROGRESS.md)。
 
+## 运行
 
-## 测试说明
-> 如果有测试相关内容需要说明，请填写在这里  
+环境：Node 24 / pnpm 12、Rust 1.98+、macOS（Tauri 2 所需系统依赖）。
 
+```bash
+pnpm install
+pnpm desktop:dev
+```
 
+首次启动点击左下角「设置」，填写 OpenAI 兼容接口地址与模型名称（API Key 可选，本地模型可留空），保存后即可开始对话。默认工作区为 `~/Library/Application Support/com.openwork.desktop/workspace`，可在设置中切换。
 
-## 技术架构
-> 使用的技术框架或系统架构图等相关说明，请填写在这里  
+## 测试与构建
 
+```bash
+pnpm desktop:test      # Rust 单元 + Agent 端到端测试（13 项）
+pnpm desktop:check     # TypeScript 检查 + Vite 构建
+pnpm desktop:build     # Tauri release 打包（macOS 生成 OpenWork.app）
+```
 
-## 协作者
-> 高效的协作会激发无尽的创造力，将他们的名字记录在这里吧
+## 目录
+
+- `apps/desktop`：桌面端前端（React）
+- `apps/desktop/src-tauri`：Rust 内核与 Tauri 配置
+- `apps/web`、`services/relay`、`packages/shared`：规划中，尚未创建
