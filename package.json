@@ -1,0 +1,12 @@
+{
+  "name": "openwork",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@12.29.0",
+  "scripts": {
+    "desktop:dev": "pnpm --filter openwork-desktop tauri dev",
+    "desktop:build": "pnpm --filter openwork-desktop tauri build",
+    "desktop:check": "pnpm --filter openwork-desktop build",
+    "desktop:test": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml"
+  }
+}

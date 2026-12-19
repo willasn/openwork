@@ -1,0 +1,357 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Avenir Next", "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  --color-canvas: #f3f1ec;
+  --color-panel: #faf9f6;
+  --color-surface: #ffffff;
+  --color-rail: #eae7df;
+  --color-rail-strong: #dfdbd1;
+  --color-line: #e6e2d9;
+  --color-line-strong: #d6d1c6;
+  --color-ink: #1e1d1a;
+  --color-ink-soft: #45423c;
+  --color-muted: #746f66;
+  --color-faint: #9a958a;
+  --color-brand: #1b5c4b;
+  --color-brand-strong: #134536;
+  --color-brand-soft: #e4efe9;
+  --color-amber: #a86a17;
+  --color-amber-soft: #f8eedc;
+  --color-danger: #ad4630;
+  --color-danger-soft: #f9e7e1;
+  --color-info: #35607a;
+  --color-info-soft: #e5eef4;
+
+  --animate-fade-up: fade-up 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-fade-in: fade-in 0.18s ease-out both;
+  --animate-scale-in: scale-in 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes scale-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes caret-blink {
+  0%,
+  50% {
+    opacity: 1;
+  }
+  50.01%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes dot-pulse {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: default;
+  }
+
+  textarea {
+    resize: none;
+  }
+
+  ::selection {
+    background: rgba(27, 92, 75, 0.18);
+  }
+}
+
+@layer utilities {
+  .scroll-thin {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(116, 111, 102, 0.28) transparent;
+  }
+
+  .scroll-thin::-webkit-scrollbar {
+    width: 9px;
+    height: 9px;
+  }
+
+  .scroll-thin::-webkit-scrollbar-thumb {
+    background: rgba(116, 111, 102, 0.24);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  .scroll-thin:hover::-webkit-scrollbar-thumb {
+    background: rgba(116, 111, 102, 0.38);
+    background-clip: content-box;
+  }
+
+  .scroll-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+/* ---------- Markdown ---------- */
+
+.markdown {
+  color: var(--color-ink);
+  font-size: 14px;
+  line-height: 1.75;
+  word-break: break-word;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown p {
+  margin: 0.55em 0;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4 {
+  font-weight: 650;
+  color: var(--color-ink);
+  line-height: 1.4;
+  margin: 1.05em 0 0.45em;
+  letter-spacing: -0.01em;
+}
+
+.markdown h1 {
+  font-size: 1.3em;
+}
+
+.markdown h2 {
+  font-size: 1.16em;
+}
+
+.markdown h3 {
+  font-size: 1.04em;
+}
+
+.markdown h4 {
+  font-size: 0.98em;
+}
+
+.markdown ul {
+  list-style: disc;
+  padding-left: 1.35em;
+  margin: 0.55em 0;
+}
+
+.markdown ol {
+  list-style: decimal;
+  padding-left: 1.5em;
+  margin: 0.55em 0;
+}
+
+.markdown li {
+  margin: 0.28em 0;
+  padding-left: 0.15em;
+}
+
+.markdown li > p {
+  margin: 0.25em 0;
+}
+
+.markdown li::marker {
+  color: var(--color-faint);
+}
+
+.markdown strong {
+  font-weight: 650;
+  color: var(--color-ink);
+}
+
+.markdown a {
+  color: var(--color-brand);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: rgba(27, 92, 75, 0.35);
+}
+
+.markdown a:hover {
+  text-decoration-color: var(--color-brand);
+}
+
+.markdown blockquote {
+  margin: 0.75em 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--color-line-strong);
+  color: var(--color-muted);
+}
+
+.markdown code.inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  background: #f0ede6;
+  border: 1px solid rgba(30, 29, 26, 0.05);
+  border-radius: 5px;
+  padding: 1px 5px;
+  color: #2f2c26;
+  white-space: break-spaces;
+}
+
+.markdown hr {
+  border: none;
+  border-top: 1px solid var(--color-line);
+  margin: 1.1em 0;
+}
+
+.markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  margin: 0;
+}
+
+.markdown th,
+.markdown td {
+  border: 1px solid var(--color-line);
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.markdown th {
+  background: var(--color-canvas);
+  font-weight: 600;
+}
+
+.markdown img {
+  max-width: 100%;
+  border-radius: 10px;
+}
+
+.markdown input[type="checkbox"] {
+  accent-color: var(--color-brand);
+  margin-right: 5px;
+}
+
+.streaming-caret .markdown > :last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 3px;
+  vertical-align: -0.16em;
+  background: var(--color-brand);
+  border-radius: 1px;
+  animation: caret-blink 0.9s steps(2) infinite;
+}
+
+/* ---------- Highlighted code blocks (Shiki) ---------- */
+
+.code-body .shiki {
+  background-color: transparent !important;
+  margin: 0;
+  padding: 13px 15px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.code-body pre {
+  margin: 0;
+  background: transparent;
+}
+
+.code-body code {
+  font-family: var(--font-mono);
+}
+
+/* ---------- Small helpers ---------- */
+
+.typing-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--color-muted);
+  animation: dot-pulse 1.2s ease-in-out infinite;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.drag-none {
+  -webkit-user-drag: none;
+  user-select: none;
+}
