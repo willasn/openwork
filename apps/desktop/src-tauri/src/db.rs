@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -58,9 +59,66 @@ impl Db {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS model_providers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                api_type TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                api_key TEXT NOT NULL DEFAULT '',
+                model_ids TEXT NOT NULL,
+                model_names TEXT NOT NULL DEFAULT '{}',
+                model_configs TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                transport TEXT NOT NULL,
+                command TEXT NOT NULL DEFAULT '',
+                args TEXT NOT NULL DEFAULT '[]',
+                env TEXT NOT NULL DEFAULT '{}',
+                url TEXT NOT NULL DEFAULT '',
+                headers TEXT NOT NULL DEFAULT '{}',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                approval_policy TEXT NOT NULL DEFAULT 'ask',
+                disabled_tools TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
+                workspace_id TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                context_summary TEXT,
+                context_cutoff_seq INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workspaces (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                folders TEXT NOT NULL,
+                icon TEXT NOT NULL,
+                color TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS automations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                workspace_id TEXT,
+                schedule_kind TEXT NOT NULL,
+                schedule_value TEXT NOT NULL,
+                timezone TEXT NOT NULL,
+                expires_at TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                next_run_at TEXT NOT NULL,
+                last_run_at TEXT,
+                last_status TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -70,6 +128,12 @@ impl Db {
                 title TEXT NOT NULL,
                 status TEXT NOT NULL,
                 error TEXT,
+                model TEXT,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                generation_ms INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 finished_at TEXT
             );
@@ -145,7 +209,335 @@ impl Db {
                 INSERT INTO messages_fts(rowid, content) VALUES (new.seq, new.content);
             END;",
         )?;
+        let has_workspace_column = {
+            let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+            let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for column in columns {
+                if column? == "workspace_id" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_workspace_column {
+            conn.execute("ALTER TABLE sessions ADD COLUMN workspace_id TEXT", [])?;
+        }
+        if !Self::has_column(&conn, "sessions", "pinned")? {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "workspaces", "pinned")? {
+            conn.execute(
+                "ALTER TABLE workspaces ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "sessions", "context_summary")? {
+            conn.execute("ALTER TABLE sessions ADD COLUMN context_summary TEXT", [])?;
+        }
+        if !Self::has_column(&conn, "sessions", "context_cutoff_seq")? {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN context_cutoff_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "tasks", "model")? {
+            conn.execute("ALTER TABLE tasks ADD COLUMN model TEXT", [])?;
+        }
+        if !Self::has_column(&conn, "tasks", "input_tokens")? {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "tasks", "output_tokens")? {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "tasks", "cached_tokens")? {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "tasks", "reasoning_tokens")? {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "tasks", "generation_ms")? {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN generation_ms INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        let has_model_names_column = {
+            let mut stmt = conn.prepare("PRAGMA table_info(model_providers)")?;
+            let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for column in columns {
+                if column? == "model_names" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_model_names_column {
+            conn.execute(
+                "ALTER TABLE model_providers ADD COLUMN model_names TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )?;
+        }
+        let has_model_configs_column = {
+            let mut stmt = conn.prepare("PRAGMA table_info(model_providers)")?;
+            let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for column in columns {
+                if column? == "model_configs" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_model_configs_column {
+            let has_legacy_contexts_column = {
+                let mut stmt = conn.prepare("PRAGMA table_info(model_providers)")?;
+                let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                let mut found = false;
+                for column in columns {
+                    if column? == "model_contexts" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if has_legacy_contexts_column {
+                conn.execute(
+                    "ALTER TABLE model_providers RENAME COLUMN model_contexts TO model_configs",
+                    [],
+                )?;
+            } else {
+                conn.execute(
+                    "ALTER TABLE model_providers ADD COLUMN model_configs TEXT NOT NULL DEFAULT '{}'",
+                    [],
+                )?;
+            }
+        }
+        Self::migrate_legacy_model_settings(&conn)?;
         Ok(())
+    }
+
+    fn has_column(conn: &Connection, table: &str, column: &str) -> AppResult<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in columns {
+            if name? == column {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn migrate_legacy_model_settings(conn: &Connection) -> AppResult<()> {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM model_providers", [], |row| row.get(0))?;
+        if count > 0 {
+            return Ok(());
+        }
+        let read = |key: &str| -> AppResult<Option<String>> {
+            Ok(conn
+                .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |row| {
+                    row.get(0)
+                })
+                .optional()?)
+        };
+        let model = read("provider_model")?.unwrap_or_default();
+        let model = model.trim();
+        if model.is_empty() {
+            return Ok(());
+        }
+        let base_url = read("provider_base_url")?
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let api_key = read("provider_api_key")?.unwrap_or_default();
+        let now = now_iso();
+        let id = new_id();
+        conn.execute(
+            "INSERT INTO model_providers(id, name, api_type, base_url, api_key, model_ids, model_names, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                "自定义模型",
+                API_TYPE_CHAT,
+                base_url.trim().trim_end_matches('/'),
+                api_key,
+                serde_json::to_string(&vec![model.to_string()])?,
+                "{}",
+                now,
+                now
+            ],
+        )?;
+        for (key, value) in [
+            (KEY_ACTIVE_MODEL_PROVIDER, id.as_str()),
+            (KEY_ACTIVE_MODEL_ID, model),
+        ] {
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        Ok(())
+    }
+
+    // ---------- workspaces ----------
+
+    fn workspace_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
+        let folders_raw: String = row.get(2)?;
+        let folders = serde_json::from_str(&folders_raw).unwrap_or_default();
+        Ok(Workspace {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            folders,
+            icon: row.get(3)?,
+            color: row.get(4)?,
+            pinned: row.get(5)?,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    }
+
+    pub fn list_workspaces(&self) -> AppResult<Vec<Workspace>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, folders, icon, color, pinned, created_at, updated_at
+             FROM workspaces ORDER BY pinned DESC, created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], Self::workspace_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_workspace(&self, id: &str) -> AppResult<Option<Workspace>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, name, folders, icon, color, pinned, created_at, updated_at
+                 FROM workspaces WHERE id = ?1",
+                params![id],
+                Self::workspace_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn create_workspace(
+        &self,
+        name: &str,
+        folders: &[String],
+        icon: &str,
+        color: &str,
+    ) -> AppResult<Workspace> {
+        let now = now_iso();
+        let workspace = Workspace {
+            id: new_id(),
+            name: name.to_string(),
+            folders: folders.to_vec(),
+            icon: icon.to_string(),
+            color: color.to_string(),
+            pinned: false,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let folders_raw = serde_json::to_string(&workspace.folders)?;
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO workspaces(id, name, folders, icon, color, pinned, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                workspace.id,
+                workspace.name,
+                folders_raw,
+                workspace.icon,
+                workspace.color,
+                workspace.pinned as i64,
+                workspace.created_at,
+                workspace.updated_at
+            ],
+        )?;
+        Ok(workspace)
+    }
+
+    pub fn update_workspace(
+        &self,
+        id: &str,
+        name: &str,
+        folders: &[String],
+        icon: &str,
+        color: &str,
+    ) -> AppResult<Workspace> {
+        let folders_raw = serde_json::to_string(folders)?;
+        {
+            let conn = self.conn();
+            let changed = conn.execute(
+                "UPDATE workspaces SET name = ?1, folders = ?2, icon = ?3, color = ?4, updated_at = ?5 WHERE id = ?6",
+                params![name, folders_raw, icon, color, now_iso(), id],
+            )?;
+            if changed == 0 {
+                return Err(AppError::msg("工作区不存在"));
+            }
+        }
+        self.get_workspace(id)?
+            .ok_or_else(|| AppError::msg("工作区不存在"))
+    }
+
+    pub fn set_workspace_pinned(&self, id: &str, pinned: bool) -> AppResult<Workspace> {
+        {
+            let conn = self.conn();
+            let changed = conn.execute(
+                "UPDATE workspaces SET pinned = ?1 WHERE id = ?2",
+                params![pinned as i64, id],
+            )?;
+            if changed == 0 {
+                return Err(AppError::msg("工作区不存在"));
+            }
+        }
+        self.get_workspace(id)?
+            .ok_or_else(|| AppError::msg("工作区不存在"))
+    }
+
+    pub fn delete_workspace(&self, id: &str) -> AppResult<()> {
+        let conn = self.conn();
+        let changed = conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(AppError::msg("工作区不存在"));
+        }
+        conn.execute(
+            "UPDATE sessions SET workspace_id = NULL WHERE workspace_id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_active_tasks(&self) -> AppResult<bool> {
+        let conn = self.conn();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status IN (?1, ?2)",
+            params![TASK_RUNNING, TASK_WAITING_APPROVAL],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     // ---------- settings ----------
@@ -177,22 +569,390 @@ impl Db {
         Ok(())
     }
 
-    // ---------- sessions ----------
+    // ---------- model providers ----------
 
-    pub fn create_session(&self, title: &str) -> AppResult<Session> {
+    fn model_provider_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelProvider> {
+        let model_ids_raw: String = row.get(5)?;
+        let model_ids = serde_json::from_str(&model_ids_raw).unwrap_or_default();
+        let model_names_raw: String = row.get(6)?;
+        let model_names = serde_json::from_str(&model_names_raw).unwrap_or_default();
+        let model_configs_raw: String = row.get(7)?;
+        let model_configs = serde_json::from_str(&model_configs_raw).unwrap_or_default();
+        Ok(ModelProvider {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            api_type: row.get(2)?,
+            base_url: row.get(3)?,
+            api_key: row.get(4)?,
+            model_ids,
+            model_names,
+            model_configs,
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
+        })
+    }
+
+    pub fn list_model_providers(&self) -> AppResult<Vec<ModelProvider>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, api_type, base_url, api_key, model_ids, model_names, model_configs, created_at, updated_at
+             FROM model_providers ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], Self::model_provider_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_model_provider(&self, id: &str) -> AppResult<Option<ModelProvider>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, name, api_type, base_url, api_key, model_ids, model_names, model_configs, created_at, updated_at
+                 FROM model_providers WHERE id = ?1",
+                params![id],
+                Self::model_provider_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn insert_model_provider(
+        &self,
+        name: &str,
+        api_type: &str,
+        base_url: &str,
+        api_key: &str,
+        model_ids: &[String],
+        model_names: &BTreeMap<String, String>,
+        model_configs: &BTreeMap<String, ModelConfig>,
+    ) -> AppResult<ModelProvider> {
         let now = now_iso();
-        let session = Session {
+        let provider = ModelProvider {
             id: new_id(),
-            title: title.to_string(),
+            name: name.to_string(),
+            api_type: api_type.to_string(),
+            base_url: base_url.to_string(),
+            api_key: api_key.to_string(),
+            model_ids: model_ids.to_vec(),
+            model_names: model_names.clone(),
+            model_configs: model_configs.clone(),
             created_at: now.clone(),
             updated_at: now,
         };
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO sessions(id, title, created_at, updated_at) VALUES(?1, ?2, ?3, ?4)",
+            "INSERT INTO model_providers(id, name, api_type, base_url, api_key, model_ids, model_names, model_configs, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                provider.id,
+                provider.name,
+                provider.api_type,
+                provider.base_url,
+                provider.api_key,
+                serde_json::to_string(&provider.model_ids)?,
+                serde_json::to_string(&provider.model_names)?,
+                serde_json::to_string(&provider.model_configs)?,
+                provider.created_at,
+                provider.updated_at
+            ],
+        )?;
+        Ok(provider)
+    }
+
+    pub fn update_model_provider(
+        &self,
+        id: &str,
+        name: &str,
+        api_type: &str,
+        base_url: &str,
+        api_key: Option<&str>,
+        model_ids: &[String],
+        model_names: &BTreeMap<String, String>,
+        model_configs: &BTreeMap<String, ModelConfig>,
+    ) -> AppResult<ModelProvider> {
+        let now = now_iso();
+        let model_ids_raw = serde_json::to_string(model_ids)?;
+        let model_names_raw = serde_json::to_string(model_names)?;
+        let model_configs_raw = serde_json::to_string(model_configs)?;
+        {
+            let conn = self.conn();
+            let changed = match api_key {
+                Some(api_key) => conn.execute(
+                    "UPDATE model_providers SET name = ?1, api_type = ?2, base_url = ?3, api_key = ?4,
+                            model_ids = ?5, model_names = ?6, model_configs = ?7, updated_at = ?8 WHERE id = ?9",
+                    params![
+                        name,
+                        api_type,
+                        base_url,
+                        api_key,
+                        model_ids_raw,
+                        model_names_raw,
+                        model_configs_raw,
+                        now,
+                        id
+                    ],
+                )?,
+                None => conn.execute(
+                    "UPDATE model_providers SET name = ?1, api_type = ?2, base_url = ?3,
+                            model_ids = ?4, model_names = ?5, model_configs = ?6, updated_at = ?7 WHERE id = ?8",
+                    params![
+                        name,
+                        api_type,
+                        base_url,
+                        model_ids_raw,
+                        model_names_raw,
+                        model_configs_raw,
+                        now,
+                        id
+                    ],
+                )?,
+            };
+            if changed == 0 {
+                return Err(AppError::msg("模型配置不存在或已被删除"));
+            }
+        }
+        self.get_model_provider(id)?
+            .ok_or_else(|| AppError::msg("模型配置不存在"))
+    }
+
+    pub fn delete_model_provider(&self, id: &str) -> AppResult<()> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM model_providers WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---------- external MCP servers ----------
+
+    fn mcp_server_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpServer> {
+        Ok(McpServer {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            transport: row.get(2)?,
+            command: row.get(3)?,
+            args: row
+                .get::<_, String>(4)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default(),
+            env: row
+                .get::<_, String>(5)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default(),
+            url: row.get(6)?,
+            headers: row
+                .get::<_, String>(7)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default(),
+            enabled: row.get::<_, i64>(8)? != 0,
+            approval_policy: row.get(9)?,
+            disabled_tools: row
+                .get::<_, String>(10)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default(),
+            created_at: row.get(11)?,
+            updated_at: row.get(12)?,
+        })
+    }
+
+    const MCP_SERVER_COLUMNS: &'static str = "id, name, transport, command, args, env, url, headers, enabled, approval_policy, disabled_tools, created_at, updated_at";
+
+    pub fn list_mcp_servers(&self) -> AppResult<Vec<McpServer>> {
+        let conn = self.conn();
+        let sql = format!(
+            "SELECT {} FROM mcp_servers ORDER BY created_at ASC, rowid ASC",
+            Self::MCP_SERVER_COLUMNS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::mcp_server_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_mcp_server(&self, id: &str) -> AppResult<Option<McpServer>> {
+        let conn = self.conn();
+        let sql = format!(
+            "SELECT {} FROM mcp_servers WHERE id = ?1",
+            Self::MCP_SERVER_COLUMNS
+        );
+        Ok(conn
+            .query_row(&sql, params![id], Self::mcp_server_from_row)
+            .optional()?)
+    }
+
+    pub fn save_mcp_server(&self, server: &McpServer) -> AppResult<McpServer> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO mcp_servers(id, name, transport, command, args, env, url, headers, enabled, approval_policy, disabled_tools, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                transport = excluded.transport,
+                command = excluded.command,
+                args = excluded.args,
+                env = excluded.env,
+                url = excluded.url,
+                headers = excluded.headers,
+                enabled = excluded.enabled,
+                approval_policy = excluded.approval_policy,
+                disabled_tools = excluded.disabled_tools,
+                updated_at = excluded.updated_at",
+            params![
+                server.id,
+                server.name,
+                server.transport,
+                server.command,
+                serde_json::to_string(&server.args)?,
+                serde_json::to_string(&server.env)?,
+                server.url,
+                serde_json::to_string(&server.headers)?,
+                if server.enabled { 1 } else { 0 },
+                server.approval_policy,
+                serde_json::to_string(&server.disabled_tools)?,
+                server.created_at,
+                server.updated_at,
+            ],
+        )?;
+        Ok(server.clone())
+    }
+
+    pub fn delete_mcp_server(&self, id: &str) -> AppResult<()> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Resolves the currently active (provider, model id), falling back to the
+    /// first available provider/model when the stored selection is stale.
+    pub fn active_model_provider(&self) -> AppResult<Option<(ModelProvider, String)>> {
+        let providers = self.list_model_providers()?;
+        if providers.is_empty() {
+            return Ok(None);
+        }
+        let active_provider_id = self.get_setting(KEY_ACTIVE_MODEL_PROVIDER)?;
+        let active_model_id = self.get_setting(KEY_ACTIVE_MODEL_ID)?;
+        if let Some(provider_id) = active_provider_id.as_deref()
+            && let Some(model_id) = active_model_id.as_deref()
+            && let Some(provider) = providers
+                .iter()
+                .find(|item| item.id == provider_id && item.model_ids.iter().any(|id| id == model_id))
+        {
+            return Ok(Some((provider.clone(), model_id.to_string())));
+        }
+        if let Some(model_id) = active_model_id.as_deref()
+            && let Some(provider) = providers
+                .iter()
+                .find(|item| item.model_ids.iter().any(|id| id == model_id))
+        {
+            return Ok(Some((provider.clone(), model_id.to_string())));
+        }
+        let provider = &providers[0];
+        let Some(model_id) = provider.model_ids.first() else {
+            return Ok(None);
+        };
+        Ok(Some((provider.clone(), model_id.clone())))
+    }
+
+    pub fn set_active_model(&self, provider_id: &str, model_id: &str) -> AppResult<()> {
+        self.set_setting(KEY_ACTIVE_MODEL_PROVIDER, provider_id)?;
+        self.set_setting(KEY_ACTIVE_MODEL_ID, model_id)?;
+        Ok(())
+    }
+
+    pub fn reconcile_active_model(&self) -> AppResult<Option<(ModelProvider, String)>> {
+        let active = self.active_model_provider()?;
+        match &active {
+            Some((provider, model_id)) => self.set_active_model(&provider.id, model_id)?,
+            None => {
+                self.delete_setting(KEY_ACTIVE_MODEL_PROVIDER)?;
+                self.delete_setting(KEY_ACTIVE_MODEL_ID)?;
+            }
+        }
+        Ok(active)
+    }
+
+    // ---------- automations ----------
+
+    fn automation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Automation> {
+        Ok(Automation {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            prompt: row.get(2)?,
+            workspace_id: row.get(3)?,
+            schedule_kind: row.get(4)?,
+            schedule_value: row.get(5)?,
+            timezone: row.get(6)?,
+            expires_at: row.get(7)?,
+            enabled: row.get::<_, i64>(8)? != 0,
+            next_run_at: row.get(9)?,
+            last_run_at: row.get(10)?,
+            last_status: row.get(11)?,
+            created_at: row.get(12)?,
+            updated_at: row.get(13)?,
+        })
+    }
+
+    pub fn list_automations(&self) -> AppResult<Vec<Automation>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], Self::automation_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn save_automation(&self, input: &AutomationInput, next_run_at: &str) -> AppResult<Automation> {
+        let now = now_iso();
+        let id = input.id.clone().unwrap_or_else(new_id);
+        let conn = self.conn();
+        conn.execute("INSERT INTO automations(id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,workspace_id=excluded.workspace_id,schedule_kind=excluded.schedule_kind,schedule_value=excluded.schedule_value,timezone=excluded.timezone,expires_at=excluded.expires_at,enabled=excluded.enabled,next_run_at=excluded.next_run_at,updated_at=excluded.updated_at", params![id,input.name,input.prompt,input.workspace_id,input.schedule_kind,input.schedule_value,input.timezone,input.expires_at,input.enabled as i64,next_run_at,now])?;
+        conn.query_row("SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations WHERE id=?1", params![id], Self::automation_from_row).map_err(Into::into)
+    }
+
+    pub fn delete_automation(&self, id: &str) -> AppResult<()> {
+        self.conn().execute("DELETE FROM automations WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn due_automations(&self, now: &str) -> AppResult<Vec<Automation>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations WHERE enabled=1 AND next_run_at<=?1 AND (expires_at IS NULL OR expires_at>=?1)")?;
+        let rows = stmt.query_map(params![now], Self::automation_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn mark_automation_run(&self, id: &str, next: &str, status: &str) -> AppResult<()> {
+        self.conn().execute("UPDATE automations SET last_run_at=?1,next_run_at=?2,last_status=?3,updated_at=?1 WHERE id=?4", params![now_iso(),next,status,id])?;
+        Ok(())
+    }
+
+    // ---------- sessions ----------
+
+    pub fn create_session(&self, title: &str, workspace_id: Option<&str>) -> AppResult<Session> {
+        let now = now_iso();
+        let session = Session {
+            id: new_id(),
+            title: title.to_string(),
+            workspace_id: workspace_id.map(str::to_string),
+            pinned: false,
+            context_summary: None,
+            context_cutoff_seq: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO sessions(id, title, workspace_id, pinned, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 session.id,
                 session.title,
+                session.workspace_id,
+                session.pinned as i64,
                 session.created_at,
                 session.updated_at
             ],
@@ -204,16 +964,20 @@ impl Db {
         Ok(Session {
             id: row.get(0)?,
             title: row.get(1)?,
-            created_at: row.get(2)?,
-            updated_at: row.get(3)?,
+            workspace_id: row.get(2)?,
+            pinned: row.get(3)?,
+            context_summary: row.get(4)?,
+            context_cutoff_seq: row.get(5)?,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
         })
     }
 
     pub fn list_sessions(&self) -> AppResult<Vec<Session>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, title, created_at, updated_at FROM sessions
-             ORDER BY updated_at DESC, created_at DESC",
+            "SELECT id, title, workspace_id, pinned, context_summary, context_cutoff_seq, created_at, updated_at FROM sessions
+             ORDER BY pinned DESC, updated_at DESC, created_at DESC",
         )?;
         let rows = stmt.query_map([], Self::session_from_row)?;
         let mut out = Vec::new();
@@ -227,11 +991,46 @@ impl Db {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT id, title, created_at, updated_at FROM sessions WHERE id = ?1",
+                "SELECT id, title, workspace_id, pinned, context_summary, context_cutoff_seq, created_at, updated_at FROM sessions WHERE id = ?1",
                 params![id],
                 Self::session_from_row,
             )
             .optional()?)
+    }
+
+    pub fn set_session_context(
+        &self,
+        id: &str,
+        summary: &str,
+        cutoff_seq: i64,
+    ) -> AppResult<Session> {
+        {
+            let conn = self.conn();
+            let changed = conn.execute(
+                "UPDATE sessions SET context_summary = ?1, context_cutoff_seq = ?2, updated_at = ?3 WHERE id = ?4",
+                params![summary, cutoff_seq, now_iso(), id],
+            )?;
+            if changed == 0 {
+                return Err(AppError::msg("会话不存在"));
+            }
+        }
+        self.get_session(id)?
+            .ok_or_else(|| AppError::msg("会话不存在"))
+    }
+
+    pub fn set_session_pinned(&self, id: &str, pinned: bool) -> AppResult<Session> {
+        {
+            let conn = self.conn();
+            let changed = conn.execute(
+                "UPDATE sessions SET pinned = ?1 WHERE id = ?2",
+                params![pinned as i64, id],
+            )?;
+            if changed == 0 {
+                return Err(AppError::msg("会话不存在"));
+            }
+        }
+        self.get_session(id)?
+            .ok_or_else(|| AppError::msg("会话不存在"))
     }
 
     pub fn rename_session(&self, id: &str, title: &str) -> AppResult<Session> {
@@ -406,6 +1205,12 @@ impl Db {
             title: title.to_string(),
             status: TASK_RUNNING.to_string(),
             error: None,
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+            generation_ms: 0,
             created_at: now_iso(),
             finished_at: None,
             steps: Vec::new(),
@@ -455,7 +1260,7 @@ impl Db {
     fn task_by_id(conn: &Connection, id: &str) -> AppResult<Option<Task>> {
         let task = conn
             .query_row(
-                "SELECT id, session_id, title, status, error, created_at, finished_at
+                "SELECT id, session_id, title, status, error, model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, generation_ms, created_at, finished_at
                  FROM tasks WHERE id = ?1",
                 params![id],
                 |row| {
@@ -465,8 +1270,14 @@ impl Db {
                         title: row.get(2)?,
                         status: row.get(3)?,
                         error: row.get(4)?,
-                        created_at: row.get(5)?,
-                        finished_at: row.get(6)?,
+                        model: row.get(5)?,
+                        input_tokens: row.get(6)?,
+                        output_tokens: row.get(7)?,
+                        cached_tokens: row.get(8)?,
+                        reasoning_tokens: row.get(9)?,
+                        generation_ms: row.get(10)?,
+                        created_at: row.get(11)?,
+                        finished_at: row.get(12)?,
                         steps: Vec::new(),
                     })
                 },
@@ -532,6 +1343,39 @@ impl Db {
         }
         self.get_task(id)?
             .ok_or_else(|| AppError::msg("任务不存在"))
+    }
+
+    pub fn set_task_model(&self, id: &str, model: &str) -> AppResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE tasks SET model = ?1 WHERE id = ?2",
+            params![model, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_usage(
+        &self,
+        id: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        cached_tokens: i64,
+        reasoning_tokens: i64,
+        generation_ms: i64,
+    ) -> AppResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE tasks SET input_tokens = ?1, output_tokens = ?2, cached_tokens = ?3, reasoning_tokens = ?4, generation_ms = ?5 WHERE id = ?6",
+            params![
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+                reasoning_tokens,
+                generation_ms,
+                id
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn recover_interrupted_tasks(&self) -> AppResult<usize> {
@@ -782,7 +1626,7 @@ mod tests {
     #[test]
     fn session_message_and_search_roundtrip() {
         let db = Db::open_in_memory().unwrap();
-        let session = db.create_session("新对话").unwrap();
+        let session = db.create_session("新对话", Some("ws-1")).unwrap();
         db.insert_message(NewMessage {
             session_id: &session.id,
             task_id: None,
@@ -802,12 +1646,21 @@ mod tests {
 
         let short_hits = db.search_messages("周报", 10).unwrap();
         assert_eq!(short_hits.len(), 1);
+
+        let updated = db
+            .set_session_context(&session.id, "此前对话摘要", messages[0].seq)
+            .unwrap();
+        assert_eq!(updated.context_summary.as_deref(), Some("此前对话摘要"));
+        assert_eq!(updated.context_cutoff_seq, messages[0].seq);
+        let reloaded = db.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(reloaded.context_summary.as_deref(), Some("此前对话摘要"));
+        assert_eq!(reloaded.context_cutoff_seq, messages[0].seq);
     }
 
     #[test]
     fn deleting_session_cascades_and_clears_fts() {
         let db = Db::open_in_memory().unwrap();
-        let session = db.create_session("测试").unwrap();
+        let session = db.create_session("测试", Some("ws-1")).unwrap();
         db.insert_message(NewMessage {
             session_id: &session.id,
             task_id: None,
@@ -826,7 +1679,7 @@ mod tests {
     #[test]
     fn interrupted_tasks_are_marked_failed() {
         let db = Db::open_in_memory().unwrap();
-        let session = db.create_session("新对话").unwrap();
+        let session = db.create_session("新对话", Some("ws-1")).unwrap();
         let task = db.create_task(&session.id, "写周报").unwrap();
         let step = db
             .add_step(NewStep {
@@ -850,7 +1703,7 @@ mod tests {
     #[test]
     fn task_steps_and_artifacts_update() {
         let db = Db::open_in_memory().unwrap();
-        let session = db.create_session("新对话").unwrap();
+        let session = db.create_session("新对话", Some("ws-1")).unwrap();
         let task = db.create_task(&session.id, "测试任务").unwrap();
         let step = db
             .add_step(NewStep {
@@ -865,10 +1718,18 @@ mod tests {
             .unwrap();
         db.set_step_status(&step.id, "completed", Some("已写入"))
             .unwrap();
+        db.set_task_model(&task.id, "测试模型").unwrap();
+        db.set_task_usage(&task.id, 300, 120, 200, 40, 1000).unwrap();
         assert!(db.running_task_id(&session.id).unwrap().as_deref() == Some(task.id.as_str()));
         let updated = db.set_task_status(&task.id, TASK_COMPLETED, None).unwrap();
         assert_eq!(updated.steps.len(), 1);
         assert_eq!(updated.steps[0].status, "completed");
+        assert_eq!(updated.model.as_deref(), Some("测试模型"));
+        assert_eq!(updated.input_tokens, 300);
+        assert_eq!(updated.output_tokens, 120);
+        assert_eq!(updated.cached_tokens, 200);
+        assert_eq!(updated.reasoning_tokens, 40);
+        assert_eq!(updated.generation_ms, 1000);
         assert!(db.running_task_id(&session.id).unwrap().is_none());
 
         let artifact = db

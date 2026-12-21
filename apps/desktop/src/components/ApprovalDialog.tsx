@@ -4,12 +4,22 @@ import {
   Loader2,
   MessageSquareText,
   Play,
+  Plug,
   ShieldAlert,
   Terminal,
   X,
 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 import { Modal } from "./Modal";
+
+function prettyJson(raw: string | null | undefined): string {
+  if (!raw) return "{}";
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
 
 export function ApprovalDialog() {
   const approvals = useAppStore((state) => state.approvals);
@@ -24,6 +34,7 @@ export function ApprovalDialog() {
 
   if (!approval) return null;
 
+  const isMcp = approval.kind === "mcp";
   const sessionTitle =
     sessions.find((session) => session.id === approval.sessionId)?.title ?? "";
 
@@ -44,35 +55,60 @@ export function ApprovalDialog() {
       >
         <div className="flex items-start gap-3.5 px-6 pb-5 pt-6">
           <div className="relative flex size-11 shrink-0 items-center justify-center rounded-2xl bg-amber-soft text-amber">
-            <Terminal className="size-5" strokeWidth={1.9} />
+            {isMcp ? (
+              <Plug className="size-5" strokeWidth={1.9} />
+            ) : (
+              <Terminal className="size-5" strokeWidth={1.9} />
+            )}
             <span className="absolute -right-0.5 -top-0.5 size-2.5 rounded-full bg-amber ring-2 ring-white" />
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-ink">
-                需要你确认这条命令
+                {isMcp ? "需要你确认这次工具调用" : "需要你确认这条命令"}
               </h2>
               <span className="rounded-full bg-amber-soft px-2 py-0.5 text-[10.5px] font-medium text-amber">
-                终端执行
+                {isMcp ? "外部 MCP" : "终端执行"}
               </span>
             </div>
             <p className="mt-1.5 text-[12.5px] leading-[1.7] text-muted">
-              Agent 想在当前工作区运行下面的命令
-              {sessionTitle ? `（任务「${sessionTitle}」）` : ""}，确认后才会执行。
+              {isMcp ? (
+                <>
+                  Agent 想通过 MCP 服务「{approval.mcpServer ?? approval.cwd}」调用工具
+                  <span className="font-medium text-ink-soft"> {approval.mcpTool ?? approval.command}</span>
+                  {sessionTitle ? `（任务「${sessionTitle}」）` : ""}，确认后才会执行。
+                </>
+              ) : (
+                <>
+                  Agent 想在当前工作区运行下面的命令
+                  {sessionTitle ? `（任务「${sessionTitle}」）` : ""}，确认后才会执行。
+                </>
+              )}
             </p>
           </div>
         </div>
 
         <div className="space-y-3 px-6">
-          <div>
-            <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-faint">
-              命令
+          {isMcp ? (
+            <div>
+              <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-faint">
+                调用参数
+              </div>
+              <pre className="scroll-thin max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[#2c3a35] bg-[#18231f] px-4 py-3.5 font-mono text-[12px] leading-[1.65] text-[#e8f0ec]">
+                {prettyJson(approval.mcpArguments)}
+              </pre>
             </div>
-            <pre className="scroll-thin max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[#2c3a35] bg-[#18231f] px-4 py-3.5 font-mono text-[12.5px] leading-[1.7] text-[#e8f0ec]">
-              <span className="mr-2 select-none text-[#7fae9d]">$</span>
-              {approval.command}
-            </pre>
-          </div>
+          ) : (
+            <div>
+              <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-faint">
+                命令
+              </div>
+              <pre className="scroll-thin max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[#2c3a35] bg-[#18231f] px-4 py-3.5 font-mono text-[12.5px] leading-[1.7] text-[#e8f0ec]">
+                <span className="mr-2 select-none text-[#7fae9d]">$</span>
+                {approval.command}
+              </pre>
+            </div>
+          )}
 
           {approval.reason && (
             <div className="flex items-start gap-2 rounded-xl bg-panel px-3.5 py-2.5 text-[12.5px] leading-[1.65] text-ink-soft">
@@ -85,11 +121,17 @@ export function ApprovalDialog() {
           )}
 
           <div className="flex items-start gap-2.5 rounded-xl border border-line bg-panel/60 px-3.5 py-2.5">
-            <Folder className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.9} />
+            {isMcp ? (
+              <Plug className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.9} />
+            ) : (
+              <Folder className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.9} />
+            )}
             <div className="min-w-0">
-              <div className="text-[10.5px] font-medium text-faint">工作目录</div>
+              <div className="text-[10.5px] font-medium text-faint">
+                {isMcp ? "MCP 服务" : "工作目录"}
+              </div>
               <div className="mt-0.5 break-all font-mono text-[11px] leading-[1.55] text-ink-soft">
-                {approval.cwd}
+                {isMcp ? (approval.mcpServer ?? approval.cwd) : approval.cwd}
               </div>
             </div>
           </div>
@@ -97,8 +139,9 @@ export function ApprovalDialog() {
           <div className="flex items-start gap-2 rounded-xl bg-amber-soft/60 px-3.5 py-2.5 text-[11.5px] leading-[1.65] text-[#7a5219]">
             <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-amber" strokeWidth={2} />
             <span>
-              命令会以你的用户权限在本机执行，请确认内容安全后再允许。拒绝后 Agent
-              会换一种方式继续，或向你说明原因。
+              {isMcp
+                ? "工具由外部 MCP 服务提供，可能读写文件或访问网络，请确认内容安全后再允许。拒绝后 Agent 会说明情况或换方案。"
+                : "命令会以你的用户权限在本机执行，请确认内容安全后再允许。拒绝后 Agent 会换一种方式继续，或向你说明原因。"}
             </span>
           </div>
         </div>

@@ -2,19 +2,29 @@ import { create } from "zustand";
 import { api } from "../lib/api";
 import type {
   AgentEvent,
+  ApprovalMode,
   ApprovalRequest,
   Artifact,
   AuditEntry,
   Bootstrap,
+  CreateWorkspaceInput,
   Message,
+  ModelConfig,
+  ModelProvider,
+  ModelProviderInput,
   SearchHit,
   Session,
   SettingsInput,
+  SkillInfo,
   Task,
+  ThinkingEffort,
+  UpdateWorkspaceInput,
+  Workspace,
 } from "../lib/types";
+import { resolveModelConfig } from "../lib/modelConfig";
 import { errorMessage, isTaskActive } from "../lib/utils";
 
-export type InspectorTab = "tasks" | "artifacts" | "audit";
+export type RightPanelTab = "files" | "browser" | "terminal";
 
 interface StreamingState {
   taskId: string;
@@ -32,19 +42,27 @@ interface AppStore {
   ready: boolean;
   initError: string | null;
   bootstrap: Bootstrap | null;
+  modelProviders: ModelProvider[];
   sessions: Session[];
   activeSessionId: string | null;
+  draftWorkspaceId: string | null;
   messages: Message[];
   tasks: Task[];
   artifacts: Artifact[];
   audit: AuditEntry[];
   streaming: Record<string, StreamingState>;
+  runningTasks: Record<string, string>;
   approvals: ApprovalRequest[];
   loadingSession: boolean;
   sending: boolean;
+  compressingContext: boolean;
   settingsOpen: boolean;
-  inspectorOpen: boolean;
-  inspectorTab: InspectorTab;
+  workspaceDialogOpen: boolean;
+  editingWorkspaceId: string | null;
+  rightPanelOpen: boolean;
+  rightPanelTab: RightPanelTab;
+  bottomTerminalOpen: boolean;
+  terminalTheme: "light" | "dark";
   searchHits: SearchHit[] | null;
   toast: ToastState | null;
 
@@ -52,27 +70,67 @@ interface AppStore {
   openSession: (sessionId: string) => Promise<void>;
   reloadActive: (sessionId: string) => Promise<void>;
   startDraft: () => void;
+  startDraftInWorkspace: (workspaceId: string) => Promise<void>;
+  setDraftWorkspace: (workspaceId: string | null) => void;
   sendMessage: (content: string) => Promise<void>;
+  stopRun: () => Promise<void>;
   removeSession: (sessionId: string) => Promise<void>;
   renameSession: (sessionId: string, title: string) => Promise<void>;
+  pinSession: (sessionId: string, pinned: boolean) => Promise<void>;
+  compressContext: (sessionId: string) => Promise<void>;
   respondApproval: (approvalId: string, allow: boolean) => Promise<void>;
   saveSettings: (input: SettingsInput) => Promise<void>;
-  updateWorkspace: (path: string) => Promise<string>;
+  loadModelProviders: () => Promise<void>;
+  saveModelProvider: (
+    input: ModelProviderInput,
+    options?: { silent?: boolean },
+  ) => Promise<void>;
+  deleteModelProvider: (providerId: string) => Promise<void>;
+  setActiveModel: (providerId: string, modelId: string) => Promise<void>;
+  setModelThinkingEffort: (
+    providerId: string,
+    modelId: string,
+    effort: ThinkingEffort,
+  ) => Promise<void>;
+  setApprovalMode: (mode: ApprovalMode) => Promise<void>;
+  createWorkspace: (input: CreateWorkspaceInput) => Promise<Workspace>;
+  updateWorkspace: (input: UpdateWorkspaceInput) => Promise<Workspace>;
+  pinWorkspace: (workspaceId: string, pinned: boolean) => Promise<void>;
+  deleteWorkspace: (workspaceId: string) => Promise<void>;
+  switchWorkspace: (workspaceId: string) => Promise<void>;
   setSearchHits: (hits: SearchHit[] | null) => void;
   handleEvent: (event: AgentEvent) => void;
   openSettings: () => void;
   closeSettings: () => void;
-  setInspectorOpen: (open: boolean) => void;
-  setInspectorTab: (tab: InspectorTab) => void;
+  openWorkspaceDialog: () => void;
+  openWorkspaceEdit: (workspaceId: string) => void;
+  closeWorkspaceDialog: () => void;
+  openRightPanel: (tab?: RightPanelTab) => void;
+  setRightPanelOpen: (open: boolean) => void;
+  setRightPanelTab: (tab: RightPanelTab) => void;
+  toggleBottomTerminal: () => void;
+  setTerminalTheme: (theme: "light" | "dark") => void;
+  setSkills: (skills: SkillInfo[]) => void;
+  refreshSkills: () => Promise<void>;
   showToast: (message: string, tone?: "info" | "error") => void;
   clearToast: () => void;
 }
 
 function sortSessions(sessions: Session[]): Session[] {
   return [...sessions].sort((a, b) => {
+    const pinnedDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinnedDiff !== 0) return pinnedDiff;
     const byUpdated = b.updatedAt.localeCompare(a.updatedAt);
     if (byUpdated !== 0) return byUpdated;
     return b.createdAt.localeCompare(a.createdAt);
+  });
+}
+
+function sortWorkspaces(workspaces: Workspace[]): Workspace[] {
+  return [...workspaces].sort((a, b) => {
+    const pinnedDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinnedDiff !== 0) return pinnedDiff;
+    return a.createdAt.localeCompare(b.createdAt);
   });
 }
 
@@ -145,25 +203,48 @@ export const useAppStore = create<AppStore>((set, get) => ({
   ready: false,
   initError: null,
   bootstrap: null,
+  modelProviders: [],
   sessions: [],
   activeSessionId: null,
+  draftWorkspaceId: null,
   ...EMPTY_VIEW,
   streaming: {},
+  runningTasks: {},
   approvals: [],
   loadingSession: false,
   sending: false,
+  compressingContext: false,
   settingsOpen: false,
-  inspectorOpen: true,
-  inspectorTab: "tasks",
+  workspaceDialogOpen: false,
+  editingWorkspaceId: null,
+  rightPanelOpen: false,
+  rightPanelTab: "files",
+  bottomTerminalOpen: false,
+  terminalTheme: "light",
   searchHits: null,
   toast: null,
 
   init: async () => {
     try {
-      const [bootstrap, sessions] = await Promise.all([api.getBootstrap(), api.listSessions()]);
-      set({ bootstrap, sessions: sortSessions(sessions), ready: true, initError: null });
-      if (sessions.length > 0) {
-        await get().openSession(sortSessions(sessions)[0].id);
+      const [bootstrap, sessions, modelProviders] = await Promise.all([
+        api.getBootstrap(),
+        api.listSessions(),
+        api.listModelProviders(),
+      ]);
+      const sorted = sortSessions(sessions);
+      set({
+        bootstrap: { ...bootstrap, workspaces: sortWorkspaces(bootstrap.workspaces) },
+        sessions: sorted,
+        modelProviders,
+        ready: true,
+        initError: null,
+      });
+      const activeId = bootstrap.activeWorkspaceId;
+      const activeSessions = activeId
+        ? sorted.filter((session) => session.workspaceId === activeId)
+        : [];
+      if (activeSessions.length > 0) {
+        await get().openSession(activeSessions[0].id);
       }
     } catch (error) {
       set({ ready: true, initError: errorMessage(error) });
@@ -173,6 +254,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   openSession: async (sessionId) => {
     set({
       activeSessionId: sessionId,
+      draftWorkspaceId: null,
       ...EMPTY_VIEW,
       loadingSession: true,
       searchHits: null,
@@ -181,12 +263,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const detail = await api.openSession(sessionId);
       if (get().activeSessionId !== sessionId) return;
       const current = get();
+      const runningTasks = { ...current.runningTasks };
+      const activeTask = detail.tasks.find((task) => isTaskActive(task));
+      if (activeTask) runningTasks[sessionId] = activeTask.id;
       set({
         sessions: upsertSession(current.sessions, detail.session),
         messages: mergeLoadedMessages(detail.messages, current.messages),
         tasks: mergeLiveTasks(detail.tasks, current.tasks),
         artifacts: detail.artifacts.length > 0 ? detail.artifacts : current.artifacts,
         audit: detail.audit.length > 0 ? detail.audit : current.audit,
+        runningTasks,
         loadingSession: false,
       });
     } catch (error) {
@@ -206,6 +292,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const extraTasks = current.tasks.filter((task) => !fetchedTaskIds.has(task.id));
       const fetchedArtifactIds = new Set(detail.artifacts.map((artifact) => artifact.id));
       const extraArtifacts = current.artifacts.filter((artifact) => !fetchedArtifactIds.has(artifact.id));
+      const runningTasks = { ...current.runningTasks };
+      const activeTask = detail.tasks.find((task) => isTaskActive(task));
+      if (activeTask) runningTasks[sessionId] = activeTask.id;
       set({
         sessions: upsertSession(current.sessions, detail.session),
         messages: mergeLoadedMessages(detail.messages, current.messages),
@@ -214,6 +303,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
           b.createdAt.localeCompare(a.createdAt),
         ),
         audit: detail.audit,
+        runningTasks,
       });
     } catch {
       // A failed refresh should not interrupt the user; the next open will resync.
@@ -221,7 +311,60 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   startDraft: () => {
-    set({ activeSessionId: null, ...EMPTY_VIEW, loadingSession: false, searchHits: null });
+    set({
+      activeSessionId: null,
+      draftWorkspaceId: null,
+      ...EMPTY_VIEW,
+      loadingSession: false,
+      rightPanelOpen: false,
+      searchHits: null,
+    });
+  },
+
+  startDraftInWorkspace: async (workspaceId) => {
+    const before = get();
+    if (!before.bootstrap?.workspaces.some((workspace) => workspace.id === workspaceId)) return;
+    try {
+      if (before.bootstrap.activeWorkspaceId !== workspaceId) {
+        const workspace = await api.setActiveWorkspace(workspaceId);
+        const bootstrap = get().bootstrap;
+        if (bootstrap) {
+          set({ bootstrap: { ...bootstrap, activeWorkspaceId: workspace.id } });
+        }
+      }
+      set({
+        activeSessionId: null,
+        draftWorkspaceId: workspaceId,
+        ...EMPTY_VIEW,
+        loadingSession: false,
+        rightPanelOpen: false,
+        searchHits: null,
+      });
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  setDraftWorkspace: (workspaceId) => {
+    const before = get();
+    if (workspaceId === null) {
+      set({ draftWorkspaceId: null });
+      return;
+    }
+    const workspace = before.bootstrap?.workspaces.find((item) => item.id === workspaceId);
+    if (!workspace) return;
+    set({ draftWorkspaceId: workspace.id });
+    if (before.bootstrap?.activeWorkspaceId === workspace.id) return;
+    void (async () => {
+      try {
+        const active = await api.setActiveWorkspace(workspace.id);
+        const bootstrap = get().bootstrap;
+        if (bootstrap) set({ bootstrap: { ...bootstrap, activeWorkspaceId: active.id } });
+        void get().refreshSkills();
+      } catch (error) {
+        get().showToast(errorMessage(error), "error");
+      }
+    })();
   },
 
   sendMessage: async (content) => {
@@ -230,16 +373,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (!trimmed || before.sending) return;
     if (!before.bootstrap?.settings.configured) {
       set({ settingsOpen: true });
-      before.showToast("请先在设置中填写模型名称", "info");
+      before.showToast("请先在设置中添加并启用一个模型", "info");
       return;
     }
     set({ sending: true });
+    let createdSessionId: string | null = null;
     try {
       let sessionId = before.activeSessionId;
       if (!sessionId) {
-        const session = await api.createSession();
+        const session = await api.createSession(undefined, before.draftWorkspaceId);
+        createdSessionId = session.id;
         set({
           activeSessionId: session.id,
+          draftWorkspaceId: null,
           sessions: sortSessions([...get().sessions.filter((item) => item.id !== session.id), session]),
           ...EMPTY_VIEW,
         });
@@ -258,6 +404,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
         set({ sessions });
       }
     } catch (error) {
+      if (createdSessionId) {
+        await api.deleteSession(createdSessionId).catch(() => {});
+        const current = get();
+        const sessions = current.sessions.filter((item) => item.id !== createdSessionId);
+        if (current.activeSessionId === createdSessionId) {
+          set({
+            sessions,
+            activeSessionId: null,
+            draftWorkspaceId: before.draftWorkspaceId,
+            ...EMPTY_VIEW,
+          });
+        } else {
+          set({ sessions });
+        }
+      }
       const message = errorMessage(error);
       get().showToast(message, "error");
       if (message.includes("尚未配置模型")) set({ settingsOpen: true });
@@ -266,13 +427,30 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  stopRun: async () => {
+    const state = get();
+    const sessionId = state.activeSessionId;
+    if (!sessionId) return;
+    const taskId =
+      state.runningTasks[sessionId] ??
+      [...state.tasks].reverse().find((task) => isTaskActive(task))?.id;
+    if (!taskId) return;
+    try {
+      await api.cancelTask(taskId);
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
   removeSession: async (sessionId) => {
     try {
       await api.deleteSession(sessionId);
       const remaining = get().sessions.filter((item) => item.id !== sessionId);
-      set({ sessions: remaining });
+      const runningTasks = { ...get().runningTasks };
+      delete runningTasks[sessionId];
+      set({ sessions: remaining, runningTasks });
       if (get().activeSessionId === sessionId) {
-        set({ activeSessionId: null, ...EMPTY_VIEW });
+        set({ activeSessionId: null, draftWorkspaceId: null, ...EMPTY_VIEW, rightPanelOpen: false });
         if (remaining.length > 0) {
           await get().openSession(remaining[0].id);
         }
@@ -295,6 +473,29 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  pinSession: async (sessionId, pinned) => {
+    try {
+      const session = await api.setSessionPinned(sessionId, pinned);
+      set({ sessions: upsertSession(get().sessions, session) });
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  compressContext: async (sessionId) => {
+    if (get().compressingContext) return;
+    set({ compressingContext: true });
+    try {
+      const session = await api.compressSession(sessionId);
+      set({ sessions: upsertSession(get().sessions, session) });
+      get().showToast("上下文已压缩", "info");
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    } finally {
+      set({ compressingContext: false });
+    }
+  },
+
   respondApproval: async (approvalId, allow) => {
     try {
       await api.respondApproval(approvalId, allow);
@@ -313,13 +514,231 @@ export const useAppStore = create<AppStore>((set, get) => ({
     get().showToast("设置已保存", "info");
   },
 
-  updateWorkspace: async (path) => {
-    const workspace = await api.setWorkspace(path);
+  loadModelProviders: async () => {
+    try {
+      const modelProviders = await api.listModelProviders();
+      set({ modelProviders });
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  saveModelProvider: async (input, options) => {
+    const settings = await api.saveModelProvider(input);
+    const bootstrap = get().bootstrap;
+    if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
+    await get().loadModelProviders();
+    if (!options?.silent) {
+      get().showToast(input.id ? "模型配置已保存" : "模型已添加", "info");
+    }
+  },
+
+  deleteModelProvider: async (providerId) => {
+    try {
+      const settings = await api.deleteModelProvider(providerId);
+      const bootstrap = get().bootstrap;
+      if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
+      await get().loadModelProviders();
+      get().showToast("模型配置已删除", "info");
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  setActiveModel: async (providerId, modelId) => {
+    try {
+      const settings = await api.setActiveModel(providerId, modelId);
+      const bootstrap = get().bootstrap;
+      if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
+      get().showToast(`已切换到 ${settings.modelDisplayName || modelId}`, "info");
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  setModelThinkingEffort: async (providerId, modelId, effort) => {
+    const provider = get().modelProviders.find((item) => item.id === providerId);
+    if (!provider) return;
+    const modelConfigs: Record<string, ModelConfig> = {};
+    for (const id of provider.modelIds) {
+      modelConfigs[id] = resolveModelConfig(provider.modelConfigs[id]);
+    }
+    const config = modelConfigs[modelId];
+    if (
+      !config ||
+      !config.capabilities.includes("thinking") ||
+      !config.thinkingEfforts.includes(effort) ||
+      config.thinkingEffort === effort
+    ) {
+      return;
+    }
+    modelConfigs[modelId] = { ...config, thinkingEffort: effort };
+    try {
+      await get().saveModelProvider(
+        {
+          id: provider.id,
+          name: provider.name,
+          apiType: provider.apiType,
+          baseUrl: provider.baseUrl,
+          modelIds: provider.modelIds,
+          modelNames: provider.modelNames,
+          modelConfigs,
+        },
+        { silent: true },
+      );
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  setApprovalMode: async (mode) => {
+    try {
+      const saved = await api.setApprovalMode(mode);
+      const bootstrap = get().bootstrap;
+      if (bootstrap) {
+        set({
+          bootstrap: {
+            ...bootstrap,
+            settings: { ...bootstrap.settings, approvalMode: saved },
+          },
+        });
+      }
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  createWorkspace: async (input) => {
+    const workspace = await api.createWorkspace(input);
     const bootstrap = get().bootstrap;
     if (bootstrap) {
-      set({ bootstrap: { ...bootstrap, workspace } });
+      set({
+        bootstrap: {
+          ...bootstrap,
+          workspaces: sortWorkspaces([...bootstrap.workspaces, workspace]),
+          activeWorkspaceId: workspace.id,
+        },
+        workspaceDialogOpen: false,
+        editingWorkspaceId: null,
+        activeSessionId: null,
+        draftWorkspaceId: workspace.id,
+        ...EMPTY_VIEW,
+        rightPanelOpen: false,
+        loadingSession: false,
+        searchHits: null,
+      });
     }
+    void get().refreshSkills();
+    get().showToast(`工作区「${workspace.name}」已创建`, "info");
     return workspace;
+  },
+
+  updateWorkspace: async (input) => {
+    const workspace = await api.updateWorkspace(input);
+    const bootstrap = get().bootstrap;
+    if (bootstrap) {
+      set({
+        bootstrap: {
+          ...bootstrap,
+          workspaces: sortWorkspaces(
+            bootstrap.workspaces.map((item) => (item.id === workspace.id ? workspace : item)),
+          ),
+        },
+        workspaceDialogOpen: false,
+        editingWorkspaceId: null,
+      });
+    }
+    get().showToast("工作区已更新", "info");
+    return workspace;
+  },
+
+  pinWorkspace: async (workspaceId, pinned) => {
+    try {
+      const workspace = await api.setWorkspacePinned(workspaceId, pinned);
+      const bootstrap = get().bootstrap;
+      if (bootstrap) {
+        set({
+          bootstrap: {
+            ...bootstrap,
+            workspaces: sortWorkspaces(
+              bootstrap.workspaces.map((item) => (item.id === workspace.id ? workspace : item)),
+            ),
+          },
+        });
+      }
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  deleteWorkspace: async (workspaceId) => {
+    const before = get();
+    const bootstrap = before.bootstrap;
+    const target = bootstrap?.workspaces.find((item) => item.id === workspaceId);
+    if (!bootstrap || !target) return;
+    try {
+      await api.deleteWorkspace(workspaceId);
+      const wasActive = bootstrap.activeWorkspaceId === workspaceId;
+      const remaining = sortWorkspaces(
+        bootstrap.workspaces.filter((item) => item.id !== workspaceId),
+      );
+      const sessions = get().sessions.map((session) =>
+        session.workspaceId === workspaceId ? { ...session, workspaceId: null } : session,
+      );
+      if (wasActive) {
+        const nextActive = remaining[0] ?? null;
+        set({
+          bootstrap: {
+            ...bootstrap,
+            workspaces: remaining,
+            activeWorkspaceId: nextActive?.id ?? null,
+          },
+          sessions,
+          activeSessionId: null,
+          draftWorkspaceId: nextActive?.id ?? null,
+          ...EMPTY_VIEW,
+          loadingSession: false,
+          rightPanelOpen: false,
+          searchHits: null,
+        });
+      } else {
+        set({
+          bootstrap: { ...bootstrap, workspaces: remaining },
+          sessions,
+        });
+      }
+      get().showToast(`工作区「${target.name}」已删除`, "info");
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  switchWorkspace: async (workspaceId) => {
+    const before = get();
+    if (before.bootstrap?.activeWorkspaceId === workspaceId) return;
+    try {
+      const workspace = await api.setActiveWorkspace(workspaceId);
+      const bootstrap = get().bootstrap;
+      if (!bootstrap) return;
+      set({
+        bootstrap: { ...bootstrap, activeWorkspaceId: workspace.id },
+        activeSessionId: null,
+        draftWorkspaceId: workspace.id,
+        ...EMPTY_VIEW,
+        loadingSession: false,
+        rightPanelOpen: false,
+        searchHits: null,
+      });
+      void get().refreshSkills();
+      const activeSessions = sortSessions(
+        get().sessions.filter((session) => session.workspaceId === workspace.id),
+      );
+      if (activeSessions.length > 0) {
+        await get().openSession(activeSessions[0].id);
+      }
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
   },
 
   setSearchHits: (hits) => set({ searchHits: hits }),
@@ -359,14 +778,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
       case "taskUpdated": {
         const task = event.task;
         const streaming = { ...state.streaming };
-        if (!isTaskActive(task)) {
+        const runningTasks = { ...state.runningTasks };
+        if (isTaskActive(task)) {
+          runningTasks[task.sessionId] = task.id;
+        } else {
+          if (runningTasks[task.sessionId] === task.id) delete runningTasks[task.sessionId];
           const current = streaming[task.sessionId];
           if (current && current.taskId === task.id) delete streaming[task.sessionId];
         }
         if (task.sessionId === state.activeSessionId) {
-          set({ tasks: upsertTask(state.tasks, task), streaming });
+          set({ tasks: upsertTask(state.tasks, task), streaming, runningTasks });
         } else {
-          set({ streaming });
+          set({ streaming, runningTasks });
         }
         break;
       }
@@ -377,9 +800,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
           sessionId: event.sessionId,
           taskId: event.taskId,
           stepId: event.stepId,
+          kind: event.kind ?? "terminal",
           command: event.command,
           cwd: event.cwd,
           reason: event.reason,
+          mcpServer: event.mcpServer,
+          mcpTool: event.mcpTool,
+          mcpArguments: event.mcpArguments,
         };
         set({ approvals: [...state.approvals, request] });
         break;
@@ -399,8 +826,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
         const streaming = { ...state.streaming };
         const current = streaming[event.sessionId];
         if (current && current.taskId === event.taskId) delete streaming[event.sessionId];
+        const runningTasks = { ...state.runningTasks };
+        if (runningTasks[event.sessionId] === event.taskId) delete runningTasks[event.sessionId];
         set({
           streaming,
+          runningTasks,
           approvals: state.approvals.filter((item) => item.taskId !== event.taskId),
         });
         if (state.activeSessionId === event.sessionId) {
@@ -415,8 +845,35 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   openSettings: () => set({ settingsOpen: true }),
   closeSettings: () => set({ settingsOpen: false }),
-  setInspectorOpen: (open) => set({ inspectorOpen: open }),
-  setInspectorTab: (tab) => set({ inspectorTab: tab }),
+  openWorkspaceDialog: () => set({ workspaceDialogOpen: true, editingWorkspaceId: null }),
+  openWorkspaceEdit: (workspaceId) =>
+    set({ workspaceDialogOpen: true, editingWorkspaceId: workspaceId }),
+  closeWorkspaceDialog: () =>
+    set({ workspaceDialogOpen: false, editingWorkspaceId: null }),
+  openRightPanel: (tab) =>
+    set((state) => ({
+      rightPanelOpen: true,
+      rightPanelTab: tab ?? state.rightPanelTab,
+    })),
+  setRightPanelOpen: (open) => set({ rightPanelOpen: open }),
+  setRightPanelTab: (tab) => set({ rightPanelTab: tab }),
+  toggleBottomTerminal: () => set((state) => ({ bottomTerminalOpen: !state.bottomTerminalOpen })),
+  setTerminalTheme: (theme) => set({ terminalTheme: theme }),
+
+  setSkills: (skills) => {
+    const bootstrap = get().bootstrap;
+    if (bootstrap) set({ bootstrap: { ...bootstrap, skills } });
+  },
+
+  refreshSkills: async () => {
+    try {
+      const skills = await api.listSkills();
+      const bootstrap = get().bootstrap;
+      if (bootstrap) set({ bootstrap: { ...bootstrap, skills } });
+    } catch {
+      // Skills refresh is best-effort; the next settings visit reloads them.
+    }
+  },
 
   showToast: (message, tone = "info") => {
     const id = ++toastCounter;

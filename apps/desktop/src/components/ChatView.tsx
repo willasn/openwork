@@ -1,24 +1,20 @@
-import { useEffect, useRef, useState } from "react";
-import {
-  AlertCircle,
-  CheckCircle2,
-  Loader2,
-  PanelRight,
-  Pencil,
-  ShieldAlert,
-} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Pencil } from "lucide-react";
 import type { Session } from "../lib/types";
-import { cn, isTaskActive, taskStatusMeta } from "../lib/utils";
+import { contextWindowTokens, resolveModelConfig } from "../lib/modelConfig";
+import { cn, estimateTextTokens, isTaskActive } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { Composer } from "./Composer";
 import { MessageList } from "./Messages";
+import { PanelIcon } from "./PanelIcon";
+import { WorkspaceOpenMenu } from "./WorkspaceOpenMenu";
 
-const STATUS_TONE: Record<string, string> = {
-  brand: "bg-brand-soft text-brand",
-  amber: "bg-amber-soft text-amber",
-  danger: "bg-danger-soft text-danger",
-  muted: "bg-canvas text-muted",
-};
+function greetingForHour(hour: number) {
+  if (hour >= 5 && hour < 12) return "早上好";
+  if (hour >= 12 && hour < 18) return "下午好";
+  if (hour >= 18 && hour < 23) return "晚上好";
+  return "夜深了";
+}
 
 function TitleEditor({ session }: { session: Session | null }) {
   const renameSession = useAppStore((state) => state.renameSession);
@@ -91,22 +87,41 @@ function TitleEditor({ session }: { session: Session | null }) {
 
 export function ChatView() {
   const bootstrap = useAppStore((state) => state.bootstrap);
+  const modelProviders = useAppStore((state) => state.modelProviders);
   const sessions = useAppStore((state) => state.sessions);
   const activeSessionId = useAppStore((state) => state.activeSessionId);
+  const draftWorkspaceId = useAppStore((state) => state.draftWorkspaceId);
+  const setDraftWorkspace = useAppStore((state) => state.setDraftWorkspace);
   const messages = useAppStore((state) => state.messages);
   const tasks = useAppStore((state) => state.tasks);
   const streamingMap = useAppStore((state) => state.streaming);
   const approvals = useAppStore((state) => state.approvals);
   const loadingSession = useAppStore((state) => state.loadingSession);
   const sending = useAppStore((state) => state.sending);
-  const inspectorOpen = useAppStore((state) => state.inspectorOpen);
-  const setInspectorOpen = useAppStore((state) => state.setInspectorOpen);
+  const compressingContext = useAppStore((state) => state.compressingContext);
+  const rightPanelOpen = useAppStore((state) => state.rightPanelOpen);
+  const setRightPanelOpen = useAppStore((state) => state.setRightPanelOpen);
+  const bottomTerminalOpen = useAppStore((state) => state.bottomTerminalOpen);
+  const toggleBottomTerminal = useAppStore((state) => state.toggleBottomTerminal);
+  const openRightPanel = useAppStore((state) => state.openRightPanel);
   const sendMessage = useAppStore((state) => state.sendMessage);
+  const stopRun = useAppStore((state) => state.stopRun);
+  const compressContext = useAppStore((state) => state.compressContext);
   const openSettings = useAppStore((state) => state.openSettings);
+  const openWorkspaceDialog = useAppStore((state) => state.openWorkspaceDialog);
   const showToast = useAppStore((state) => state.showToast);
 
   const [input, setInput] = useState("");
+  const [composerHeight, setComposerHeight] = useState(140);
+  const [greeting, setGreeting] = useState(() => greetingForHour(new Date().getHours()));
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setGreeting(greetingForHour(new Date().getHours()));
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const activeSession = sessions.find((session) => session.id === activeSessionId) ?? null;
   const storedStreaming = activeSessionId ? streamingMap[activeSessionId] : undefined;
@@ -114,6 +129,66 @@ export function ChatView() {
   const running = tasks.some((task) => isTaskActive(task));
   const waitingApproval = latestTask?.status === "waiting_approval";
   const configured = bootstrap?.settings.configured ?? false;
+  const isDraft = activeSessionId === null;
+  const workspaces = bootstrap?.workspaces ?? [];
+  const contextWorkspaceId = isDraft ? draftWorkspaceId : (activeSession?.workspaceId ?? null);
+  const contextWorkspace =
+    workspaces.find((workspace) => workspace.id === contextWorkspaceId) ?? null;
+  const handleWorkspaceClick = () => {
+    if (contextWorkspace) openRightPanel("files");
+    else openWorkspaceDialog();
+  };
+
+  const activeModelId = bootstrap?.settings.model ?? "";
+  const activeProviderId = bootstrap?.settings.activeProviderId ?? null;
+  const activeProvider =
+    modelProviders.find(
+      (provider) => provider.id === activeProviderId && provider.modelIds.includes(activeModelId),
+    ) ?? modelProviders.find((provider) => provider.modelIds.includes(activeModelId));
+  const activeModelConfig = resolveModelConfig(activeProvider?.modelConfigs?.[activeModelId]);
+  const contextWindowLabel = activeModelConfig.defaultContextWindow;
+  const contextLimitTokens = contextWindowTokens(contextWindowLabel);
+  const contextCutoffSeq = activeSession?.contextCutoffSeq ?? 0;
+  const contextSummary = activeSession?.contextSummary ?? "";
+  const contextTokens = useMemo(() => {
+    let tokens = estimateTextTokens(contextSummary);
+    for (const message of messages) {
+      if (message.seq <= contextCutoffSeq) continue;
+      tokens += estimateTextTokens(message.content);
+      for (const call of message.toolCalls ?? []) {
+        tokens += estimateTextTokens(call.function.name);
+        tokens += estimateTextTokens(call.function.arguments);
+      }
+    }
+    return tokens;
+  }, [messages, contextCutoffSeq, contextSummary]);
+  const canCompressContext =
+    Boolean(activeSessionId) &&
+    messages.some((message) => message.seq > contextCutoffSeq) &&
+    !running &&
+    !sending &&
+    !loadingSession;
+  const contextUsage = {
+    usedTokens: contextTokens,
+    limitTokens: contextLimitTokens,
+    windowLabel: contextWindowLabel,
+    compressing: compressingContext,
+    canCompress: canCompressContext,
+    onCompress: () => {
+      if (activeSessionId) void compressContext(activeSessionId);
+    },
+  };
+
+  const visibleMessages = messages.filter(
+    (message) =>
+      message.role === "user" ||
+      (message.role === "assistant" && message.content.trim().length > 0),
+  );
+  const streamingVisible =
+    !!storedStreaming && !messages.some((message) => message.id === storedStreaming.messageId);
+  const failedError = latestTask?.status === "failed" ? latestTask.error : null;
+  const showEmpty =
+    !loadingSession && !sending && visibleMessages.length === 0 && !streamingVisible && !failedError;
 
   useEffect(() => {
     setInput("");
@@ -126,107 +201,165 @@ export function ChatView() {
     if (!content || sending || running) return;
     if (!configured) {
       openSettings();
-      showToast("请先在设置中填写模型名称", "info");
+      showToast("请先在设置中添加并启用一个模型", "info");
       return;
     }
     setInput("");
     void sendMessage(content);
   };
 
-  const handlePickSuggestion = (text: string) => {
-    setInput(text);
-    window.requestAnimationFrame(() => {
-      const element = textareaRef.current;
-      if (!element) return;
-      element.focus();
-      element.setSelectionRange(text.length, text.length);
-    });
-  };
-
-  const statusMeta = latestTask && activeSession ? taskStatusMeta(latestTask.status) : null;
   const pendingApprovals = approvals.length;
 
   return (
-    <section className="flex h-full min-w-0 flex-1 flex-col bg-panel">
-      <header className="flex h-[58px] shrink-0 items-center justify-between gap-4 border-b border-line/80 px-5">
+    <section className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[16px] bg-surface ring-1 ring-line/70">
+      {showEmpty && (
+        <>
+          <div data-tauri-drag-region="deep" className="absolute inset-x-0 top-0 z-[2] h-[34px]" />
+          <div className="absolute right-5 top-[13px] z-[3] flex items-center gap-1.5">
+            <WorkspaceOpenMenu workspace={contextWorkspace} />
+          </div>
+          <div className="empty-grid pointer-events-none absolute inset-0" />
+          <div className="pointer-events-none absolute left-1/2 top-[38%] h-[380px] w-[620px] max-w-full -translate-x-1/2 -translate-y-1/2 bg-[radial-gradient(closest-side,rgba(27,92,75,0.12),transparent_72%)]" />
+          <div className="pointer-events-none absolute left-[64%] top-[26%] h-[280px] w-[360px] -translate-x-1/2 -translate-y-1/2 bg-[radial-gradient(closest-side,rgba(231,181,105,0.2),transparent_100%)]" />
+          <div className="relative z-[1] flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-8 py-10">
+            <div className="mx-auto w-full max-w-[860px] animate-fade-up">
+              <div className="mb-5 flex items-center justify-center gap-3 px-1">
+                <div className="flex min-w-0 items-center gap-3">
+                  <span
+                    aria-hidden="true"
+                    className="relative flex size-2.5 shrink-0 items-center justify-center"
+                  >
+                    <span className="absolute inset-0 rounded-full bg-brand/30 motion-safe:animate-signal-pulse" />
+                    <span className="relative size-2 rounded-full bg-brand shadow-[0_0_10px_rgba(27,92,75,0.45)]" />
+                  </span>
+                  <h1 className="greeting-sheen truncate text-[30px] font-semibold leading-[1.2] tracking-[-0.03em]">
+                    {greeting}
+                  </h1>
+                </div>
+                <span className="inline-flex shrink-0 items-center rounded-full border border-brand/15 bg-brand-soft/45 py-1.5 pl-3.5 pr-2 text-[13px] tracking-[0.01em] text-ink-soft shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_6px_18px_-12px_rgba(27,92,75,0.5)]">
+                  想做点什么？
+                </span>
+              </div>
+              <Composer
+                hero
+                value={input}
+                onChange={setInput}
+                onSend={handleSend}
+                onStop={() => void stopRun()}
+                sending={sending}
+                running={running}
+                waitingApproval={waitingApproval}
+                modelName={
+                  bootstrap?.settings.modelDisplayName || bootstrap?.settings.model || ""
+                }
+                workspace={contextWorkspace}
+                workspaces={workspaces}
+                workspaceSelectable={isDraft}
+                onSelectWorkspace={setDraftWorkspace}
+                onCreateWorkspace={openWorkspaceDialog}
+                onWorkspaceClick={handleWorkspaceClick}
+                approvalMode={bootstrap?.settings.approvalMode ?? "ask"}
+                onOpenSettings={openSettings}
+                textareaRef={textareaRef}
+                height={composerHeight}
+                onHeightChange={setComposerHeight}
+                contextUsage={contextUsage}
+              />
+            </div>
+          </div>
+        </>
+      )}
+      {!showEmpty && (
+      <header
+        data-tauri-drag-region="deep"
+        className="relative z-20 flex h-[58px] shrink-0 items-center justify-between gap-4 px-5"
+      >
         <div className="flex min-w-0 flex-1 items-center gap-3">
           <TitleEditor session={activeSession} />
-          {statusMeta && latestTask && (
-            <span
-              className={cn(
-                "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium",
-                STATUS_TONE[statusMeta.tone],
-              )}
-            >
-              {latestTask.status === "running" && (
-                <Loader2 className="size-3 animate-spin" strokeWidth={2.2} />
-              )}
-              {latestTask.status === "waiting_approval" && (
-                <ShieldAlert className="size-3" strokeWidth={2.1} />
-              )}
-              {latestTask.status === "completed" && (
-                <CheckCircle2 className="size-3" strokeWidth={2.1} />
-              )}
-              {latestTask.status === "failed" && (
-                <AlertCircle className="size-3" strokeWidth={2.1} />
-              )}
-              {statusMeta.label}
-            </span>
-          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          <WorkspaceOpenMenu workspace={contextWorkspace} />
           <button
             type="button"
-            onClick={() => setInspectorOpen(!inspectorOpen)}
-            title={inspectorOpen ? "收起过程侧栏" : "打开过程侧栏"}
+            onClick={toggleBottomTerminal}
+            aria-label={bottomTerminalOpen ? "收起底部终端" : "打开底部终端"}
+            title={bottomTerminalOpen ? "收起底部终端" : "打开底部终端"}
             className={cn(
-              "relative flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium transition",
-              inspectorOpen
+              "flex size-8 items-center justify-center rounded-lg transition",
+              bottomTerminalOpen
                 ? "bg-white text-ink shadow-[0_1px_2px_rgba(31,30,27,0.06)] ring-1 ring-line"
                 : "text-muted hover:bg-white hover:text-ink",
             )}
           >
-            <PanelRight className="size-4" strokeWidth={1.8} />
-            过程
+            <PanelIcon side="bottom" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setRightPanelOpen(!rightPanelOpen)}
+            aria-label={rightPanelOpen ? "收起右侧栏" : "打开右侧栏"}
+            title={rightPanelOpen ? "收起右侧栏" : "打开右侧栏"}
+            className={cn(
+              "relative flex size-8 items-center justify-center rounded-lg transition",
+              rightPanelOpen
+                ? "bg-white text-ink shadow-[0_1px_2px_rgba(31,30,27,0.06)] ring-1 ring-line"
+                : "text-muted hover:bg-white hover:text-ink",
+            )}
+          >
+            <PanelIcon side="right" />
             {pendingApprovals > 0 && (
-              <span className="ml-0.5 flex min-w-4 items-center justify-center rounded-full bg-amber px-1.5 py-px text-[10px] font-semibold leading-4 text-white">
+              <span className="absolute -right-0.5 -top-0.5 flex min-w-4 items-center justify-center rounded-full bg-amber px-1 py-px text-[9.5px] font-semibold leading-3.5 text-white">
                 {pendingApprovals}
               </span>
             )}
           </button>
         </div>
       </header>
+      )}
 
-      <MessageList
-        activeSessionId={activeSessionId}
-        messages={messages}
-        streaming={
-          storedStreaming
-            ? { messageId: storedStreaming.messageId, content: storedStreaming.content }
-            : undefined
-        }
-        latestTask={latestTask}
-        loading={loadingSession}
-        configured={configured}
-        workspace={bootstrap?.workspace ?? ""}
-        onPickSuggestion={handlePickSuggestion}
-        onOpenSettings={openSettings}
-      />
+      {!showEmpty && (
+        <MessageList
+          activeSessionId={activeSessionId}
+          messages={messages}
+          tasks={tasks}
+          streaming={
+            storedStreaming
+              ? {
+                  taskId: storedStreaming.taskId,
+                  messageId: storedStreaming.messageId,
+                  content: storedStreaming.content,
+                }
+              : undefined
+          }
+          latestTask={latestTask}
+          loading={loadingSession}
+        />
+      )}
 
-      <Composer
-        value={input}
-        onChange={setInput}
-        onSend={handleSend}
-        sending={sending}
-        running={running}
-        waitingApproval={waitingApproval}
-        configured={configured}
-        hasBootstrap={!!bootstrap}
-        toolCount={bootstrap?.tools.length ?? 0}
-        onOpenSettings={openSettings}
-        textareaRef={textareaRef}
-      />
+      {!showEmpty && (
+        <Composer
+          value={input}
+          onChange={setInput}
+          onSend={handleSend}
+          onStop={() => void stopRun()}
+          sending={sending}
+          running={running}
+          waitingApproval={waitingApproval}
+          modelName={bootstrap?.settings.modelDisplayName || bootstrap?.settings.model || ""}
+          workspace={contextWorkspace}
+          workspaces={workspaces}
+          workspaceSelectable={isDraft}
+          onSelectWorkspace={setDraftWorkspace}
+          onCreateWorkspace={openWorkspaceDialog}
+          onWorkspaceClick={handleWorkspaceClick}
+          approvalMode={bootstrap?.settings.approvalMode ?? "ask"}
+          onOpenSettings={openSettings}
+          textareaRef={textareaRef}
+          height={composerHeight}
+          onHeightChange={setComposerHeight}
+          contextUsage={contextUsage}
+        />
+      )}
     </section>
   );
 }

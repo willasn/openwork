@@ -1,14 +1,23 @@
-import { useEffect } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
 import { api } from "./lib/api";
 import { useAppStore } from "./store/useAppStore";
 import { ApprovalDialog } from "./components/ApprovalDialog";
 import { ChatView } from "./components/ChatView";
-import { Inspector } from "./components/Inspector";
+import { CreateWorkspaceDialog } from "./components/CreateWorkspaceDialog";
 import { LogoMark } from "./components/Brand";
+import { RightSidebar } from "./components/RightSidebar";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
+import { TerminalPanel } from "./components/TerminalPanel";
 import { Toast } from "./components/Toast";
+import { AutomationView } from "./components/AutomationView";
 
 function BootScreen() {
   return (
@@ -61,7 +70,18 @@ export default function App() {
   const ready = useAppStore((state) => state.ready);
   const initError = useAppStore((state) => state.initError);
   const settingsOpen = useAppStore((state) => state.settingsOpen);
-  const inspectorOpen = useAppStore((state) => state.inspectorOpen);
+  const workspaceDialogOpen = useAppStore((state) => state.workspaceDialogOpen);
+  const rightPanelOpen = useAppStore((state) => state.rightPanelOpen);
+  const bottomTerminalOpen = useAppStore((state) => state.bottomTerminalOpen);
+  const activeWorkspaceId = useAppStore(
+    (state) => state.bootstrap?.activeWorkspaceId ?? null,
+  );
+  const [sidebarWidth, setSidebarWidth] = useState(268);
+  const [automationsOpen, setAutomationsOpen] = useState(false);
+  const [rightPanelWidth, setRightPanelWidth] = useState(360);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [resizing, setResizing] = useState<"sidebar" | "panel" | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let disposed = false;
@@ -81,6 +101,68 @@ export default function App() {
       unlisten?.();
     };
   }, []);
+
+  const beginResize = (type: "sidebar" | "panel", event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const root = rootRef.current;
+    if (!root) return;
+
+    event.preventDefault();
+    const handle = event.currentTarget;
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    const startWidth = type === "sidebar" ? sidebarWidth : rightPanelWidth;
+    const minWidth = type === "sidebar" ? 220 : 300;
+    const maxWidth = type === "sidebar" ? 420 : 760;
+    const cssVar = type === "sidebar" ? "--sidebar-width" : "--right-panel-width";
+    let latest = startWidth;
+    let frame = 0;
+
+    try {
+      handle.setPointerCapture(pointerId);
+    } catch {
+      // pointer capture is best-effort
+    }
+    setResizing(type);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const apply = () => {
+      frame = 0;
+      root.style.setProperty(cssVar, `${latest}px`);
+    };
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
+      const delta = type === "sidebar" ? moveEvent.clientX - startX : startX - moveEvent.clientX;
+      latest = Math.min(maxWidth, Math.max(minWidth, startWidth + delta));
+      if (!frame) frame = window.requestAnimationFrame(apply);
+    };
+    const finish = (upEvent?: PointerEvent) => {
+      if (upEvent && upEvent.pointerId !== pointerId) return;
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      if (frame) {
+        window.cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      apply();
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      try {
+        handle.releasePointerCapture(pointerId);
+      } catch {
+        // ignore if capture was already released
+      }
+      setResizing(null);
+      if (type === "sidebar") setSidebarWidth(latest);
+      else setRightPanelWidth(latest);
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  };
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -102,11 +184,68 @@ export default function App() {
   if (initError) return <BootError message={initError} />;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-canvas text-ink">
-      <Sidebar />
-      <ChatView />
-      {inspectorOpen && <Inspector />}
+    <div
+      ref={rootRef}
+      style={
+        {
+          "--sidebar-width": `${sidebarWidth}px`,
+          "--right-panel-width": `${rightPanelWidth}px`,
+        } as CSSProperties
+      }
+      className="relative flex h-screen w-screen overflow-hidden bg-canvas text-ink"
+    >
+      <Sidebar
+        collapsed={sidebarCollapsed}
+        resizing={resizing === "sidebar"}
+        onToggle={() => setSidebarCollapsed((value) => !value)}
+        onOpenAutomations={() => setAutomationsOpen(true)}
+        onCloseAutomations={() => setAutomationsOpen(false)}
+      />
+      {!sidebarCollapsed && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整左侧栏宽度"
+          onPointerDown={(event) => beginResize("sidebar", event)}
+          style={{ left: "var(--sidebar-width)" }}
+          className="group absolute inset-y-0 z-30 w-2.5 -translate-x-1/2 cursor-col-resize touch-none select-none"
+        >
+          <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-transparent transition-colors group-hover:bg-line-strong/80 group-active:bg-brand/50" />
+        </div>
+      )}
+      <div
+        data-tauri-drag-region
+        className="flex min-w-0 flex-1 px-[10px] pb-[10px] pt-[6px]"
+      >
+        {automationsOpen ? (
+          <AutomationView />
+        ) : (
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-[10px]">
+            <ChatView />
+            {bottomTerminalOpen && (
+              <div className="flex h-[300px] min-h-0 shrink-0 flex-col overflow-hidden rounded-[16px] bg-surface ring-1 ring-line/70">
+                <TerminalPanel workspaceId={activeWorkspaceId} />
+              </div>
+            )}
+          </div>
+        )}
+        {rightPanelOpen && !automationsOpen && (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整右侧栏宽度"
+              onPointerDown={(event) => beginResize("panel", event)}
+              className="group relative z-20 -mx-[5px] w-2.5 shrink-0 cursor-col-resize touch-none select-none"
+            >
+              <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-transparent transition-colors group-hover:bg-brand/40 group-active:bg-brand/60" />
+            </div>
+            <RightSidebar />
+          </>
+        )}
+      </div>
       {settingsOpen && <SettingsDialog />}
+      {workspaceDialogOpen && <CreateWorkspaceDialog />}
       <ApprovalDialog />
       <Toast />
     </div>

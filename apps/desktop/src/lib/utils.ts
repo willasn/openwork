@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import type { WebSearchProviderId } from "./types";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -54,6 +55,37 @@ export function formatDuration(ms: number | null | undefined): string {
   return `${(ms / 1000).toFixed(1)} s`;
 }
 
+export function formatRunDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const seconds = ms / 1000;
+  if (seconds < 60) {
+    const value = Math.round(seconds * 10) / 10;
+    return `${Math.max(value, 0.1)} 秒`;
+  }
+  const total = Math.round(seconds);
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return rest > 0 ? `${minutes} 分 ${rest} 秒` : `${minutes} 分钟`;
+}
+
+export function formatTokenCount(count: number | null | undefined): string {
+  if (!count || count <= 0) return "0";
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1000) return `${(count / 1000).toFixed(1)}K`;
+  return `${Math.round(count)}`;
+}
+
+export function estimateTextTokens(text: string): number {
+  if (!text) return 0;
+  let ascii = 0;
+  let other = 0;
+  for (const ch of text) {
+    if (ch.charCodeAt(0) < 128) ascii += 1;
+    else other += 1;
+  }
+  return Math.ceil(ascii / 4 + other);
+}
+
 export function fileExtension(name: string): string {
   const index = name.lastIndexOf(".");
   if (index <= 0 || index === name.length - 1) return "";
@@ -84,30 +116,29 @@ export const TOOL_META: Record<
     description: "运行脚本与命令（需审批）",
     needsApproval: true,
   },
+  web_search: { label: "搜索网页", description: "联网搜索并返回结果摘要" },
+  web_fetch: { label: "读取网页", description: "抓取网页正文并转为 Markdown" },
 };
+
+export const WEB_SEARCH_PROVIDERS: {
+  id: WebSearchProviderId;
+  name: string;
+  requiresKey?: boolean;
+}[] = [
+  { id: "exa", name: "Exa" },
+  { id: "tavily", name: "Tavily" },
+  { id: "parallel", name: "Parallel" },
+  { id: "firecrawl", name: "Firecrawl" },
+  { id: "perplexity", name: "Perplexity", requiresKey: true },
+  { id: "tinyfish", name: "TinyFish" },
+];
+
+export function webSearchProviderMeta(id: WebSearchProviderId) {
+  return WEB_SEARCH_PROVIDERS.find((provider) => provider.id === id) ?? WEB_SEARCH_PROVIDERS[0];
+}
 
 export function toolLabel(name: string): string {
   return TOOL_META[name]?.label ?? name;
-}
-
-export function taskStatusMeta(status: string): {
-  label: string;
-  tone: "brand" | "amber" | "muted" | "danger";
-} {
-  switch (status) {
-    case "running":
-      return { label: "进行中", tone: "brand" };
-    case "waiting_approval":
-      return { label: "等待审批", tone: "amber" };
-    case "completed":
-      return { label: "已完成", tone: "brand" };
-    case "failed":
-      return { label: "未完成", tone: "danger" };
-    case "cancelled":
-      return { label: "已取消", tone: "muted" };
-    default:
-      return { label: status, tone: "muted" };
-  }
 }
 
 export function stepStatusLabel(status: string): string {
@@ -122,6 +153,8 @@ export function stepStatusLabel(status: string): string {
       return "失败";
     case "denied":
       return "已拒绝";
+    case "cancelled":
+      return "已中断";
     default:
       return status;
   }

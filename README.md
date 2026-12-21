@@ -16,7 +16,10 @@
 
 - OpenAI 兼容接口流式对话，多轮工具调用 Agent 循环
 - 文件清单 / 读取 / 写入（限制在工作区内），写入文件自动登记为产物
-- 终端命令审批弹窗（允许 / 拒绝）、超时终止、审计记录（退出码、耗时、输出预览）
+- 工作区文件面板：点击侧栏「当前工作区」浏览文件树、打开文本文件编辑并保存（⌘S）、新建文本文件
+- 终端命令与外部 MCP 工具调用审批弹窗（允许 / 拒绝）、超时终止、审计记录（退出码、耗时、输出预览）
+- 外部 MCP 服务（stdio / Streamable HTTP）：设置中添加或粘贴 JSON 导入、测试连接、启停、工具级开关
+- 技能（`SKILL.md`）：全局与工作区目录、导入技能文件夹、设置中启停、输入框 `/` 调用
 - 会话 / 消息 / 任务 / 步骤 / 产物 / 审计 SQLite 持久化，消息全文搜索与中断任务恢复
 - 三栏工作台：会话侧栏、Markdown 对话区、任务 / 产物 / 记录侧栏、设置与审批弹窗
 
@@ -36,7 +39,7 @@ pnpm desktop:dev
 ## 测试与构建
 
 ```bash
-pnpm desktop:test      # Rust 单元 + Agent 端到端测试（13 项）
+pnpm desktop:test      # Rust 单元 + Agent 端到端测试（51 项，另有 1 项需真实 MCP 的忽略用例）
 pnpm desktop:check     # TypeScript 检查 + Vite 构建
 pnpm desktop:build     # Tauri release 打包（macOS 生成 OpenWork.app）
 ```

@@ -5,7 +5,7 @@
 
 ## 现状一句话
 
-桌面端已能从空配置跑通完整闭环：**配置模型 → 新建任务 → 流式对话 → 内置 MCP 文件工具读写 → 产物登记与打开 → 终端命令审批（允许/拒绝）→ 审计留痕 → SQLite 持久化**。云中继、移动端、外部 MCP 尚未开工。
+桌面端已能从空配置跑通完整闭环：**配置模型 → 新建任务 → 流式对话 → 内置 MCP 文件工具读写 → 外部 MCP / 技能扩展 → 产物登记与打开 → 终端命令与 MCP 调用审批（允许/拒绝）→ 审计留痕 → SQLite 持久化**。云中继、移动端尚未开工。
 
 ## 已完成
 
@@ -34,7 +34,8 @@
 
 ### 4. 模型接入与 Agent 编排
 - [x] OpenAI 兼容 `/chat/completions` 流式请求（reqwest + rustls，Bearer 可选），支持 SSE 增量、工具调用参数分片拼接、`[DONE]`、非流式 JSON 回退、HTTP 错误详情与 401/404 提示。
-- [x] 设置项：Base URL、模型名、API Key（本地 SQLite 保存、界面只显示掩码，可清除）、单任务最多工具轮次（1–30，默认 12）、工作区目录。
+- [x] 设置项：完整多模型管理（供应商下拉支持自定义模型 / OpenCodeGo，API 类型、Base URL、API Key、多个 Model ID，可切换当前模型与删除配置）；单页「添加模型」弹窗（接口信息与 Model ID 列表同页，自动拉取勾选或手动添加）；单任务最多工具轮次（1–30，默认 12）、工作区目录；SQLite `model_providers` 表（旧单模型设置启动时自动迁移）。
+- [x] 三种协议：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages（均支持流式 SSE、非流式 JSON 回退与工具调用）。
 - [~] API Key 目前**明文存于本机 SQLite**（尚未接系统钥匙串）；界面与进度已注明。
 - [x] Agent 多轮循环：流式回复 → 解析 tool_calls → 顺序执行工具 → 回填 tool 消息 → 继续直到最终回复或轮次上限。
 - [x] 任务状态机：`running → waiting_approval → running → completed / failed`；单会话同时只允许一个运行中任务；失败原因落库并在对话中展示。
@@ -52,10 +53,11 @@
 - [x] 右侧栏「记录」：终端审计（命令、允许/拒绝、退出码、耗时、输出预览、工作目录、时间）。
 - [x] 弹窗：设置（模型/工作区/工具列表/轮次）、终端审批（命令、目的、工作目录、风险提示、允许/拒绝、多请求排队）、Toast。
 - [x] 快捷键：`⌘N` 新建任务、`⌘,` 打开设置；顶栏点击标题可重命名，侧栏删除需二次确认；会话/消息搜索。
+- [x] 工作区文件面板（人工侧）：点击侧栏「当前工作区」打开弹窗，懒加载文件树（跳过 `.git` / `node_modules` / 符号链接）、文本文件编辑器（行号、Tab 缩进、⌘S 保存、未保存切换/关闭确认）、新建文本文件、二进制/超限文件提示并用系统程序打开；路径同样限制在工作区内。
 - [~] 未做：附件上传、消息重新生成/编辑、托盘、系统通知、自动更新、浅色/深色主题切换。
 
 ### 6. 验证与测试
-- [x] `cargo test`：**13 项全部通过**，覆盖 DB 读写/搜索/级联/中断恢复、MCP 文件往返与越界拒绝、SSE 解析与 Mock 服务、历史清洗，以及 3 条 Agent 端到端用例（file_write 多轮工具调用、终端审批允许并落审计、终端审批拒绝不执行）。
+- [x] `cargo test`：**51 项全部通过**（另有 1 项需真实 MCP 服务的忽略用例），覆盖 DB 读写/搜索/级联/中断恢复、内置 MCP 文件往返与越界拒绝、内置 MCP Skills 协议、外部 MCP stdio 与 Streamable HTTP 往返调用、技能加载/禁用/命名空间/越界拒绝/文件夹导入、SSE 解析与 Mock 服务（Chat Completions / Responses / Anthropic）、模型列表解析、历史清洗，以及 4 条 Agent 端到端用例（file_write 多轮工具调用、终端审批允许并落审计、终端审批拒绝不执行、技能注入与 skill_read 读取）。
 - [x] `pnpm build`：TypeScript 严格检查 + Vite 构建通过。
 - [x] 真实桌面窗口冒烟（Mock OpenAI 服务，非真实模型）：设置保存 → 发送 → 流式回复 → 写文件 → 产物展示 → 终端审批弹窗 → 允许执行生成文件 → 拒绝流程 → 审计记录 → 新建会话，均人工截图核对；release 包重启后验证了会话/任务/产物持久化与 Markdown 表格/代码高亮渲染。
 - [x] Release 打包与性能基线（macOS 27.2 / Apple Silicon 单次实测，仅作基线）：
@@ -66,6 +68,21 @@
 - [ ] 真实第三方模型 / 真实 Office 脚本（python-docx / openpyxl 等）验证。
 - [ ] Windows（WebView2）与 Linux（WebKitGTK）冒烟；DMG / MSI / AppImage 安装包实测。
 
+### 7. 外部 MCP 与技能（自定义扩展）
+- [x] 外部 MCP 传输：本地进程（stdio，process-wrap 管理进程组并在退出/停用时清理）+ 远程 Streamable HTTP（自定义请求头）。
+- [x] SQLite `mcp_servers` 表；设置新增「MCP 服务」分区：添加/编辑/删除、启用开关、重连、测试连接（展示发现的工具数）、按工具单独禁用；env 与 headers 明文存本机数据库（填写处已提示）。
+- [x] 工具接入：`mcp__<服务slug>__<工具>` 命名空间（≤64 字符、冲突截断加哈希），description 截断与 inputSchema 清洗；单服务最多 100 个工具、单任务最多 120 个外部工具。
+- [x] 外部工具审批与审计：每个服务可选「每次调用前询问（默认）/ 自动允许」；审批弹窗显示服务、工具与参数 JSON；允许/拒绝与调用结果写入 `audit_log`。
+- [x] 技能：`<技能目录>/<名称>/SKILL.md`（frontmatter 含 name/description，可带附带文件）；目录为应用数据 `skills/`（全局）与工作区 `<文件夹>/.openwork/skills`（随任务加载）。
+- [x] 复用 rmcp MCP Skills 扩展（SEP-2640）：内置 MCP 声明 skills 能力并提供 `skills/list`、`skills/get`、`resources/read`、`resources/directory/read`；外部 MCP 声明该扩展时其技能自动纳入列表。
+- [x] 渐进披露：系统提示只注入已启用技能的「名称 + 描述」；host 工具 `skill_read`（读 SKILL.md 或附带文件）与 `skill_list_files`；技能正文按需读取并截断。
+- [x] 技能管理：设置新增「技能」分区（列表、来源徽标、启停开关、打开技能目录、刷新）；输入框输入 `/` 弹出已启用技能候选；禁用列表存 `settings.disabled_skills`。
+- [x] 外部 MCP 配置 JSON 一键导入：支持标准 `mcpServers` 格式（stdio / Streamable HTTP）及单服务对象，解析预览后批量导入。
+- [x] 技能文件夹导入：系统文件夹选择器 → 校验 `SKILL.md`（frontmatter 与文件夹名一致）→ 复制到全局技能目录；重名、缺少 SKILL.md、无效技能均拒绝并提示。
+- [x] HTTP 传输自动化测试：本地 Mock Streamable HTTP MCP 服务验证握手（discover 回退 initialize）、自定义 Authorization 请求头、`tools/list` 与 `tools/call`，错误凭据返回连接失败。
+- [x] 真实第三方 MCP 冒烟（pterm，`http://127.0.0.1:39218/mcp`）：连接与工具发现（5 个工具）通过；按约束仅对「跑道25M」调用 `connect`，返回 `CONNECT_TIMEOUT`（需先在 pterm 界面完成认证/信任主机指纹），因此未继续 `exec`，未使用其他连接。
+- [x] Release 打包复测：新增依赖后 `OpenWork.app` **10.81 MiB**（仍在 8–20 MB 目标内）；冷启动未复测。
+
 ## 未开始（桌面端下一步，按优先级）
 
 1. [ ] 终端 OS 级沙箱（限制在工作区 + 临时目录）与可选的命令白名单 / 记住本次允许。
@@ -75,7 +92,7 @@
 5. [ ] API Key 迁移到系统钥匙串；Tauri CSP 收紧（当前 `csp: null`，依赖本地前端与系统 WebView 隔离）。
 6. [ ] 性能达标：冷启动优化（当前再次启动 268 ms / 首次 1078 ms，目标 <200 ms）；若按系统口径计入 WebKit 辅助进程，优化内存占用或校准 30–60 MB 口径；补安装包体量实测。
 7. [ ] Windows / Linux 构建与冒烟。
-8. [ ] 外部 MCP 连接器、定时任务、Skill（Phase 3）。
+8. [ ] 定时任务（自动化）、MCP 配置导入与技能市场等扩展体验。
 
 ## 明确暂缓
 
@@ -95,7 +112,7 @@ pnpm desktop:dev
 # 前端类型检查与构建
 pnpm desktop:check
 
-# Rust 单元 / 端到端测试（13 项）
+# Rust 单元 / 端到端测试（51 项，另有 1 项需真实 MCP 的忽略用例）
 pnpm desktop:test
 
 # 打包 macOS .app（release）

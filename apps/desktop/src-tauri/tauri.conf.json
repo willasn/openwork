@@ -10,18 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "OpenWork",
-        "width": 1320,
-        "height": 840,
-        "minWidth": 1040,
-        "minHeight": 680,
-        "center": true,
-        "backgroundColor": "#f4f2ed"
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }

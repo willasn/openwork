@@ -1,47 +1,125 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(test)]
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
+use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::agent;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::mcp;
+use crate::llm;
+use crate::mcp::{self, WorkspaceDirs};
+use crate::mcp_manager::{self, McpManager};
 use crate::models::*;
+use crate::skills::{self, SkillRegistry};
 use crate::state::AppState;
+use crate::websearch;
 
-const KEY_BASE_URL: &str = "provider_base_url";
-const KEY_API_KEY: &str = "provider_api_key";
-const KEY_MODEL: &str = "provider_model";
 const KEY_MAX_ITERATIONS: &str = "max_iterations";
-const KEY_WORKSPACE: &str = "workspace_path";
+const KEY_APPROVAL_MODE: &str = "approval_mode";
+const KEY_ACTIVE_WORKSPACE: &str = "active_workspace_id";
+const CONTEXT_WINDOW_OPTIONS: [&str; 5] = ["200K", "400K", "600K", "800K", "1M"];
+const MODEL_CAPABILITIES: [&str; 2] = ["vision", "thinking"];
+const THINKING_EFFORT_OPTIONS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const DEFAULT_THINKING_EFFORT: &str = "medium";
+
+fn expand_path(raw: &str) -> AppResult<PathBuf> {
+    if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .map_err(|_| AppError::msg("无法定位用户主目录"))?;
+        return Ok(if raw == "~" {
+            PathBuf::from(home)
+        } else {
+            Path::new(&home).join(&raw[2..])
+        });
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn sync_workspace_roots(state: &AppState, workspace: &Workspace) -> AppResult<Vec<WorkspaceRoot>> {
+    let roots = build_workspace_roots(&workspace.folders);
+    let mut guard = state
+        .workspace
+        .write()
+        .map_err(|_| AppError::msg("工作区状态不可用"))?;
+    *guard = roots.clone();
+    Ok(roots)
+}
+
+fn normalize_workspace_folders(raw_folders: &[String]) -> AppResult<Vec<String>> {
+    let mut folders: Vec<String> = Vec::new();
+    for raw in raw_folders {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let target = expand_path(trimmed)?;
+        if !target.exists() {
+            return Err(AppError::msg(format!("文件夹不存在：{trimmed}")));
+        }
+        if !target.is_dir() {
+            return Err(AppError::msg(format!("所选路径不是文件夹：{trimmed}")));
+        }
+        let canonical = target
+            .canonicalize()
+            .map_err(|error| AppError::msg(format!("无法访问该目录：{error}")))?;
+        let display = canonical.to_string_lossy().to_string();
+        if !folders.contains(&display) {
+            folders.push(display);
+        }
+    }
+    if folders.is_empty() {
+        return Err(AppError::msg("请至少添加一个文件夹"));
+    }
+    Ok(folders)
+}
 
 fn public_settings(db: &Db) -> AppResult<PublicSettings> {
-    let base_url = db
-        .get_setting(KEY_BASE_URL)?
-        .filter(|value| !value.trim().is_empty())
+    let active_pair = db.active_model_provider()?;
+    let active = agent::provider_config(db).ok();
+    let base_url = active
+        .as_ref()
+        .map(|config| config.base_url.clone())
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-    let model = db.get_setting(KEY_MODEL)?.unwrap_or_default();
-    let api_key = db.get_setting(KEY_API_KEY)?.unwrap_or_default();
+    let model = active
+        .as_ref()
+        .map(|config| config.model.clone())
+        .unwrap_or_default();
+    let model_display_name = active_pair
+        .as_ref()
+        .map(|(provider, model_id)| {
+            provider
+                .model_names
+                .get(model_id)
+                .cloned()
+                .unwrap_or_else(|| model_id.clone())
+        })
+        .unwrap_or_default();
+    let api_key = active
+        .as_ref()
+        .map(|config| config.api_key.clone())
+        .unwrap_or_default();
     let max_iterations = agent::max_iterations(db);
-    let has_api_key = !api_key.is_empty();
-    let api_key_hint = if has_api_key {
-        let tail: String = {
-            let chars: Vec<char> = api_key.chars().collect();
-            let start = chars.len().saturating_sub(4);
-            chars[start..].iter().collect()
-        };
-        Some(format!("••••{tail}"))
-    } else {
-        None
-    };
-    let configured = !base_url.trim().is_empty() && !model.trim().is_empty();
+    let has_api_key = !api_key.trim().is_empty();
+    let api_key_hint = api_key_hint(&api_key);
+    let configured = active.is_some();
     Ok(PublicSettings {
         base_url,
         model,
+        model_display_name,
+        active_provider_id: active_pair.map(|(provider, _)| provider.id),
         has_api_key,
         api_key_hint,
         max_iterations,
+        approval_mode: agent::approval_mode(db).as_str().to_string(),
+        web_search_enabled: websearch::enabled(db),
+        web_search_provider: websearch::selected_provider(db).id.to_string(),
+        web_search_api_key_hints: websearch::api_key_hints(db),
         configured,
     })
 }
@@ -55,22 +133,248 @@ fn title_from_content(content: &str, max_chars: usize) -> String {
     }
 }
 
-#[tauri::command]
-pub async fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bootstrap> {
-    let workspace = state
+fn render_context_transcript(summary: Option<&str>, messages: &[Message]) -> String {
+    let summary_block = summary
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("【此前对话摘要】\n{value}"))
+        .unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    for message in messages {
+        match message.role.as_str() {
+            "user" => {
+                let content = truncate_chars(message.content.trim(), 4000);
+                if !content.is_empty() {
+                    parts.push(format!("用户：\n{content}"));
+                }
+            }
+            "assistant" => {
+                let mut section = truncate_chars(message.content.trim(), 4000);
+                if let Some(calls) = message.tool_calls.as_ref().and_then(Value::as_array) {
+                    for call in calls {
+                        let name = call
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let arguments = call
+                            .pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if !section.is_empty() {
+                            section.push('\n');
+                        }
+                        section.push_str(&format!(
+                            "调用工具 {name}({})",
+                            truncate_chars(arguments, 800)
+                        ));
+                    }
+                }
+                if !section.trim().is_empty() {
+                    parts.push(format!("助手：\n{}", truncate_chars(&section, 4000)));
+                }
+            }
+            "tool" => {
+                let content = truncate_chars(message.content.trim(), 2500);
+                if !content.is_empty() {
+                    let name = message.name.as_deref().unwrap_or("工具");
+                    parts.push(format!("工具结果（{name}）：\n{content}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = parts.join("\n\n");
+    let summary_len = summary_block.chars().count();
+    let max_body = 60_000usize.saturating_sub(summary_len + 2);
+    let body = if body.chars().count() > max_body {
+        let skip = body.chars().count() - max_body;
+        body.chars().skip(skip).collect::<String>()
+    } else {
+        body
+    };
+    match (summary_block.is_empty(), body.is_empty()) {
+        (true, _) => body,
+        (false, true) => summary_block,
+        (false, false) => format!("{summary_block}\n\n{body}"),
+    }
+}
+
+async fn load_skill_registry(state: &AppState) -> SkillRegistry {
+    let roots = state
         .workspace
         .read()
-        .map_err(|_| AppError::msg("工作区状态不可用"))?
-        .to_string_lossy()
-        .to_string();
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let catalogs = skills::load_catalogs(&state.skills_root, &roots);
+    let mut registry = SkillRegistry::new(catalogs, &state.db);
+    for (server_id, name, peer) in state.mcp_servers.connected_peers().await {
+        registry.add_external_peer(&server_id, &name, peer).await;
+    }
+    registry
+}
+
+#[tauri::command]
+pub async fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bootstrap> {
+    let workspaces = state.db.list_workspaces()?;
+    let active_workspace_id = state
+        .db
+        .get_setting(KEY_ACTIVE_WORKSPACE)?
+        .filter(|id| workspaces.iter().any(|workspace| &workspace.id == id))
+        .or_else(|| workspaces.first().map(|workspace| workspace.id.clone()));
     let tools = mcp::list_tools(&state.mcp).await?;
+    let skills = load_skill_registry(&state).await.infos();
     Ok(Bootstrap {
         app_version: app.package_info().version.to_string(),
-        workspace,
+        workspaces,
+        active_workspace_id,
         db_path: state.db.path().to_string_lossy().to_string(),
         settings: public_settings(&state.db)?,
         tools,
+        skills,
     })
+}
+
+#[tauri::command]
+pub async fn list_mcp_servers(state: State<'_, AppState>) -> AppResult<Vec<McpServerView>> {
+    state.mcp_servers.list_views(&state.db).await
+}
+
+#[tauri::command]
+pub async fn save_mcp_server(
+    state: State<'_, AppState>,
+    input: McpServerInput,
+) -> AppResult<McpServerView> {
+    let existing = match input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(id) => Some(
+            state
+                .db
+                .get_mcp_server(id)?
+                .ok_or_else(|| AppError::msg("MCP 服务不存在或已被删除"))?,
+        ),
+        None => None,
+    };
+    let previous = existing.clone();
+    let server = mcp_manager::normalize_input(&input, existing)?;
+    let reconnect = previous.as_ref().is_none_or(|old| {
+        old.enabled != server.enabled
+            || old.name != server.name
+            || old.transport != server.transport
+            || old.command != server.command
+            || old.args != server.args
+            || old.env != server.env
+            || old.url != server.url
+            || old.headers != server.headers
+    });
+    state.db.save_mcp_server(&server)?;
+    state
+        .mcp_servers
+        .apply_config(&state.db, &server, reconnect)
+        .await
+}
+
+#[tauri::command]
+pub async fn delete_mcp_server(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.db.delete_mcp_server(&id)?;
+    state.mcp_servers.remove(&id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn reconnect_mcp_server(state: State<'_, AppState>, id: String) -> AppResult<McpServerView> {
+    state.mcp_servers.refresh(&state.db, &id).await
+}
+
+#[tauri::command]
+pub async fn test_mcp_server(input: McpServerInput) -> AppResult<Vec<ToolInfo>> {
+    let server = mcp_manager::normalize_input(&input, None)?;
+    McpManager::test_connection(&server).await
+}
+
+#[tauri::command]
+pub async fn list_skills(state: State<'_, AppState>) -> AppResult<Vec<SkillInfo>> {
+    Ok(load_skill_registry(&state).await.infos())
+}
+
+#[tauri::command]
+pub async fn set_skill_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> AppResult<Vec<SkillInfo>> {
+    skills::set_skill_enabled(&state.db, id.trim(), enabled)?;
+    Ok(load_skill_registry(&state).await.infos())
+}
+
+#[tauri::command]
+pub fn open_skills_dir(state: State<'_, AppState>) -> AppResult<()> {
+    std::fs::create_dir_all(&state.skills_root)?;
+    open_with_system(&state.skills_root, false)
+}
+
+#[tauri::command]
+pub fn import_skills(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> AppResult<SkillImportResult> {
+    skills::import_skill_folders(&state.skills_root, &paths)
+}
+
+fn automation_next_run(kind: &str, value: &str) -> AppResult<String> {
+    let now = chrono::Utc::now();
+    let next = match kind {
+        "once" => chrono::DateTime::parse_from_rfc3339(value)
+            .map_err(|_| AppError::msg("一次性计划时间格式无效"))?
+            .with_timezone(&chrono::Utc),
+        "interval" => {
+            let seconds = value.parse::<i64>().map_err(|_| AppError::msg("间隔秒数无效"))?;
+            if seconds < 60 { return Err(AppError::msg("执行间隔至少为 60 秒")); }
+            now + chrono::Duration::seconds(seconds)
+        }
+        "daily" | "weekly" => {
+            let time = chrono::NaiveTime::parse_from_str(value, "%H:%M").map_err(|_| AppError::msg("执行时间格式应为 HH:MM"))?;
+            let today = now.date_naive().and_time(time).and_utc();
+            let mut next = if today > now { today } else { today + chrono::Duration::days(1) };
+            if kind == "weekly" { next += chrono::Duration::days(6); }
+            next
+        }
+        _ => return Err(AppError::msg("不支持的执行周期")),
+    };
+    Ok(next.to_rfc3339())
+}
+
+#[tauri::command]
+pub fn list_automations(state: State<'_, AppState>) -> AppResult<Vec<Automation>> {
+    state.db.list_automations()
+}
+
+#[tauri::command]
+pub fn save_automation(state: State<'_, AppState>, input: AutomationInput) -> AppResult<Automation> {
+    if input.name.trim().is_empty() || input.prompt.trim().is_empty() {
+        return Err(AppError::msg("请填写自动化名称和任务内容"));
+    }
+    if input.workspace_id.is_some() && state.db.get_workspace(input.workspace_id.as_deref().unwrap_or_default())?.is_none() {
+        return Err(AppError::msg("所选工作区不存在"));
+    }
+    let active_id = state.db.get_setting(KEY_ACTIVE_WORKSPACE)?;
+    if input.workspace_id.as_deref() != active_id.as_deref() {
+        return Err(AppError::msg("自动化目前只能使用当前活动工作区；请先切换到目标工作区再保存"));
+    }
+    if input.timezone.trim().is_empty() { return Err(AppError::msg("请选择时区")); }
+    let next = automation_next_run(&input.schedule_kind, &input.schedule_value)?;
+    state.db.save_automation(&input, &next)
+}
+
+#[tauri::command]
+pub fn delete_automation(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.db.delete_automation(&id)
 }
 
 #[tauri::command]
@@ -79,12 +383,26 @@ pub fn list_sessions(state: State<'_, AppState>) -> AppResult<Vec<Session>> {
 }
 
 #[tauri::command]
-pub fn create_session(state: State<'_, AppState>, title: Option<String>) -> AppResult<Session> {
+pub fn create_session(
+    state: State<'_, AppState>,
+    title: Option<String>,
+    workspace_id: Option<String>,
+) -> AppResult<Session> {
     let title = title
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "新对话".to_string());
-    state.db.create_session(&truncate_chars(&title, 60))
+    let workspace_id = workspace_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(id) = &workspace_id
+        && state.db.get_workspace(id)?.is_none()
+    {
+        return Err(AppError::msg("工作区不存在"));
+    }
+    state
+        .db
+        .create_session(&truncate_chars(&title, 60), workspace_id.as_deref())
 }
 
 #[tauri::command]
@@ -122,6 +440,15 @@ pub fn rename_session(
 }
 
 #[tauri::command]
+pub fn set_session_pinned(
+    state: State<'_, AppState>,
+    session_id: String,
+    pinned: bool,
+) -> AppResult<Session> {
+    state.db.set_session_pinned(&session_id, pinned)
+}
+
+#[tauri::command]
 pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResult<()> {
     if let Some(task_id) = state.db.running_task_id(&session_id)? {
         state.cancel_approvals_for_task(&task_id);
@@ -131,6 +458,89 @@ pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResu
     }
     state.db.delete_session(&session_id)?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn compress_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<Session> {
+    let state = state.inner().clone();
+    if state.db.running_task_id(&session_id)?.is_some() {
+        return Err(AppError::msg(
+            "当前会话还有任务正在运行，请等待完成后再压缩",
+        ));
+    }
+    let session = state
+        .db
+        .get_session(&session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let cutoff = session.context_cutoff_seq;
+    let messages: Vec<Message> = state
+        .db
+        .list_messages(&session_id)?
+        .into_iter()
+        .filter(|message| message.seq > cutoff)
+        .collect();
+    if messages.is_empty() {
+        return Err(AppError::msg(if cutoff > 0 {
+            "当前上下文已是最新压缩状态"
+        } else {
+            "当前对话为空，无需压缩"
+        }));
+    }
+    let transcript = render_context_transcript(session.context_summary.as_deref(), &messages);
+    if transcript.trim().is_empty() {
+        return Err(AppError::msg("当前对话没有可压缩的内容"));
+    }
+    let mut provider = agent::provider_config(&state.db)?;
+    provider.session_id = session_id.clone();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .build()?;
+    let system = "你是对话上下文压缩助手。请将用户与助手的对话（含工具结果）压缩为简洁、准确、可继续工作的中文摘要。保留目标与约束、关键结论与数据、重要文件路径和命令、已完成事项与待办。只输出摘要正文，不要寒暄，不要编造未出现的信息。";
+    let payload = vec![
+        serde_json::json!({"role": "system", "content": system}),
+        serde_json::json!({"role": "user", "content": format!("请压缩以下对话内容：\n\n{transcript}")}),
+    ];
+    let summary_sink = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = summary_sink.clone();
+    let outcome = llm::stream_chat(&client, &provider, &payload, &[], move |delta| {
+        sink.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push_str(delta);
+    })
+    .await?;
+    let collected = summary_sink
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let raw_summary = if outcome.content.trim().is_empty() {
+        collected
+    } else {
+        outcome.content
+    };
+    let summary = truncate_chars(raw_summary.trim(), 12_000);
+    if summary.is_empty() {
+        return Err(AppError::msg("模型返回了空的压缩结果，请稍后重试"));
+    }
+    let cutoff_seq = messages
+        .iter()
+        .map(|message| message.seq)
+        .max()
+        .unwrap_or(cutoff);
+    let updated = state
+        .db
+        .set_session_context(&session_id, &summary, cutoff_seq)?;
+    emit_event(
+        &app,
+        AgentEvent::SessionUpdated {
+            session: updated.clone(),
+        },
+    );
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -149,19 +559,6 @@ pub async fn send_message(
     }
     // Fail fast before persisting anything when the model is not configured.
     agent::provider_config(&state.db)?;
-    {
-        let workspace = state
-            .workspace
-            .read()
-            .map_err(|_| AppError::msg("工作区状态不可用"))?
-            .clone();
-        if !workspace.is_dir() {
-            return Err(AppError::msg(format!(
-                "工作区目录不可用：{}，请在设置中重新选择",
-                workspace.display()
-            )));
-        }
-    }
     if state.db.running_task_id(&session_id)?.is_some() {
         return Err(AppError::msg(
             "当前会话还有任务正在运行，请等待完成或处理审批",
@@ -171,7 +568,7 @@ pub async fn send_message(
         .db
         .get_session(&session_id)?
         .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
-
+    agent::session_workspace_roots(&state.db, &existing)?;
     let user_message = state.db.insert_message(NewMessage {
         session_id: &session_id,
         task_id: None,
@@ -228,6 +625,11 @@ pub async fn send_message(
 }
 
 #[tauri::command]
+pub fn cancel_task(state: State<'_, AppState>, task_id: String) -> AppResult<bool> {
+    Ok(state.cancel_task(&task_id))
+}
+
+#[tauri::command]
 pub fn respond_approval(
     state: State<'_, AppState>,
     approval_id: String,
@@ -238,78 +640,839 @@ pub fn respond_approval(
         .map_err(AppError::msg)
 }
 
+fn validate_api_type(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    match trimmed {
+        API_TYPE_CHAT | API_TYPE_RESPONSES | API_TYPE_ANTHROPIC => Ok(trimmed.to_string()),
+        _ => Err(AppError::msg("不支持的 API 类型")),
+    }
+}
+
+fn normalize_base_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| AppError::msg("Base URL 格式不正确，例如 https://api.example.com/v1"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(AppError::msg("Base URL 需要以 http:// 或 https:// 开头"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_model_ids(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let id = item.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+fn normalize_model_names(
+    model_ids: &[String],
+    raw: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for model_id in model_ids {
+        if let Some(name) = raw.get(model_id) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                out.insert(model_id.clone(), truncate_chars(trimmed, 40));
+            }
+        }
+    }
+    out
+}
+
+fn normalize_model_configs(
+    model_ids: &[String],
+    raw: &BTreeMap<String, ModelConfig>,
+) -> BTreeMap<String, ModelConfig> {
+    let mut out = BTreeMap::new();
+    for model_id in model_ids {
+        let Some(config) = raw.get(model_id) else {
+            continue;
+        };
+        let mut windows: Vec<String> = CONTEXT_WINDOW_OPTIONS
+            .iter()
+            .filter(|option| config.context_windows.iter().any(|item| item == *option))
+            .map(|option| option.to_string())
+            .collect();
+        if windows.is_empty() {
+            windows = CONTEXT_WINDOW_OPTIONS
+                .iter()
+                .map(|option| option.to_string())
+                .collect();
+        }
+        let default_window = if windows
+            .iter()
+            .any(|item| item == &config.default_context_window)
+        {
+            config.default_context_window.clone()
+        } else {
+            windows[0].clone()
+        };
+        let capabilities: Vec<String> = MODEL_CAPABILITIES
+            .iter()
+            .filter(|option| config.capabilities.iter().any(|item| item == *option))
+            .map(|option| option.to_string())
+            .collect();
+        let thinking_enabled = capabilities.iter().any(|item| item == "thinking");
+        let mut thinking_efforts: Vec<String> = Vec::new();
+        let mut thinking_effort = String::new();
+        if thinking_enabled {
+            thinking_efforts = THINKING_EFFORT_OPTIONS
+                .iter()
+                .filter(|option| config.thinking_efforts.iter().any(|item| item == *option))
+                .map(|option| option.to_string())
+                .collect();
+            if thinking_efforts.is_empty() {
+                thinking_efforts = THINKING_EFFORT_OPTIONS
+                    .iter()
+                    .map(|option| option.to_string())
+                    .collect();
+            }
+            thinking_effort = if thinking_efforts
+                .iter()
+                .any(|item| item == &config.thinking_effort)
+            {
+                config.thinking_effort.clone()
+            } else if thinking_efforts
+                .iter()
+                .any(|item| item == DEFAULT_THINKING_EFFORT)
+            {
+                DEFAULT_THINKING_EFFORT.to_string()
+            } else {
+                thinking_efforts[0].clone()
+            };
+        }
+        out.insert(
+            model_id.clone(),
+            ModelConfig {
+                context_windows: windows,
+                default_context_window: default_window,
+                capabilities,
+                thinking_efforts,
+                thinking_effort,
+            },
+        );
+    }
+    out
+}
+
+fn extract_model_ids(value: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let arrays = [
+        value.get("data").and_then(Value::as_array),
+        value.get("models").and_then(Value::as_array),
+    ];
+    for array in arrays.into_iter().flatten() {
+        for item in array {
+            let raw = match item {
+                Value::String(text) => text.trim().to_string(),
+                other => other
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| other.get("name").and_then(Value::as_str))
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default(),
+            };
+            let id = raw.strip_prefix("models/").unwrap_or(&raw).to_string();
+            if !id.is_empty() && !out.iter().any(|existing| existing == &id) {
+                out.push(id);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    out
+}
+
+fn extract_error_detail(body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(message) = value
+            .pointer("/error/message")
+            .or_else(|| value.get("message"))
+            .and_then(Value::as_str)
+    {
+        return message.to_string();
+    }
+    truncate_chars(body.trim(), 400)
+}
+
+async fn fetch_models_impl(
+    input: FetchModelsInput,
+    stored: Option<ModelProvider>,
+) -> AppResult<Vec<String>> {
+    let api_type = validate_api_type(&input.api_type)?;
+    let base_url = normalize_base_url(&input.base_url)?;
+    let api_key = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            stored
+                .as_ref()
+                .map(|provider| provider.api_key.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_default();
+    let url = if api_type == API_TYPE_ANTHROPIC {
+        llm::anthropic_endpoint(&base_url, "models")
+    } else {
+        format!("{base_url}/models")
+    };
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let mut request = client.get(&url).header("Accept", "application/json");
+    if !api_key.is_empty() {
+        request = if api_type == API_TYPE_ANTHROPIC {
+            request
+                .header("x-api-key", &api_key)
+                .header("anthropic-version", "2023-06-01")
+        } else {
+            request.bearer_auth(&api_key)
+        };
+    }
+    let request = llm::with_provider_headers(request, &base_url, None);
+    let response = request
+        .send()
+        .await
+        .map_err(|error| AppError::msg(format!("无法连接模型服务（{url}）：{error}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        let detail = extract_error_detail(&text);
+        let hint = if status.as_u16() == 401 || status.as_u16() == 403 {
+            "，请检查 API Key"
+        } else if status.as_u16() == 404 {
+            "，请检查 Base URL 或手动添加 Model ID"
+        } else {
+            ""
+        };
+        return Err(AppError::msg(format!(
+            "获取模型列表失败（HTTP {}）：{}{}",
+            status.as_u16(),
+            detail,
+            hint
+        )));
+    }
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|error| AppError::msg(format!("无法解析模型列表：{error}")))?;
+    Ok(extract_model_ids(&value))
+}
+
+#[tauri::command]
+pub fn list_model_providers(state: State<'_, AppState>) -> AppResult<Vec<PublicModelProvider>> {
+    Ok(state
+        .db
+        .list_model_providers()?
+        .into_iter()
+        .map(ModelProvider::into_public)
+        .collect())
+}
+
+#[tauri::command]
+pub fn save_model_provider(
+    state: State<'_, AppState>,
+    input: ModelProviderInput,
+) -> AppResult<PublicSettings> {
+    let name = {
+        let trimmed = input.name.trim();
+        if trimmed.is_empty() {
+            "自定义模型".to_string()
+        } else {
+            truncate_chars(trimmed, 40)
+        }
+    };
+    let api_type = validate_api_type(&input.api_type)?;
+    let base_url = normalize_base_url(&input.base_url)?;
+    let model_ids = normalize_model_ids(&input.model_ids);
+    if model_ids.is_empty() {
+        return Err(AppError::msg("请至少添加一个 Model ID"));
+    }
+    let model_names = normalize_model_names(&model_ids, &input.model_names);
+    let model_configs = normalize_model_configs(&model_ids, &input.model_configs);
+    let api_key_input = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let existing_id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match existing_id {
+        Some(id) => {
+            if state.db.get_model_provider(id)?.is_none() {
+                return Err(AppError::msg("模型配置不存在或已被删除"));
+            }
+            let key_update = if input.clear_api_key {
+                Some("")
+            } else {
+                api_key_input
+            };
+            state.db.update_model_provider(
+                id,
+                &name,
+                &api_type,
+                &base_url,
+                key_update,
+                &model_ids,
+                &model_names,
+                &model_configs,
+            )?;
+        }
+        None => {
+            let provider = state.db.insert_model_provider(
+                &name,
+                &api_type,
+                &base_url,
+                api_key_input.unwrap_or(""),
+                &model_ids,
+                &model_names,
+                &model_configs,
+            )?;
+            state.db.set_active_model(&provider.id, &model_ids[0])?;
+        }
+    }
+    state.db.reconcile_active_model()?;
+    public_settings(&state.db)
+}
+
+#[tauri::command]
+pub fn delete_model_provider(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> AppResult<PublicSettings> {
+    state.db.delete_model_provider(&provider_id)?;
+    state.db.reconcile_active_model()?;
+    public_settings(&state.db)
+}
+
+#[tauri::command]
+pub fn set_active_model(
+    state: State<'_, AppState>,
+    provider_id: String,
+    model_id: String,
+) -> AppResult<PublicSettings> {
+    let provider = state
+        .db
+        .get_model_provider(&provider_id)?
+        .ok_or_else(|| AppError::msg("模型配置不存在或已被删除"))?;
+    if !provider.model_ids.iter().any(|id| id == &model_id) {
+        return Err(AppError::msg("该 Model ID 不在当前配置中"));
+    }
+    state.db.set_active_model(&provider_id, &model_id)?;
+    public_settings(&state.db)
+}
+
+fn attach_provider_auth(
+    request: reqwest::RequestBuilder,
+    api_type: &str,
+    api_key: &str,
+) -> reqwest::RequestBuilder {
+    if api_key.is_empty() {
+        return request;
+    }
+    if api_type == API_TYPE_ANTHROPIC {
+        request
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+    } else {
+        request.bearer_auth(api_key)
+    }
+}
+
+async fn probe_model_request(
+    client: &reqwest::Client,
+    api_type: &str,
+    base_url: &str,
+    api_key: &str,
+    model_id: &str,
+    session_id: &str,
+) -> AppResult<()> {
+    let (url, body) = match api_type {
+        API_TYPE_RESPONSES => (
+            format!("{}/responses", base_url.trim_end_matches('/')),
+            serde_json::json!({
+                "model": model_id,
+                "input": "ping",
+                "max_output_tokens": 16,
+                "stream": false
+            }),
+        ),
+        API_TYPE_ANTHROPIC => (
+            llm::anthropic_endpoint(base_url, "messages"),
+            serde_json::json!({
+                "model": model_id,
+                "max_tokens": 1,
+                "messages": [{ "role": "user", "content": "ping" }]
+            }),
+        ),
+        _ => (
+            format!("{}/chat/completions", base_url.trim_end_matches('/')),
+            serde_json::json!({
+                "model": model_id,
+                "messages": [{ "role": "user", "content": "ping" }],
+                "max_tokens": 1,
+                "stream": false
+            }),
+        ),
+    };
+    let request = attach_provider_auth(
+        client
+            .post(&url)
+            .header("Accept", "application/json")
+            .json(&body),
+        api_type,
+        api_key,
+    );
+    let request = llm::with_provider_headers(request, base_url, Some(session_id));
+    let response = request
+        .send()
+        .await
+        .map_err(|error| AppError::msg(format!("无法连接模型服务（{url}）：{error}")))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let text = response.text().await.unwrap_or_default();
+    let detail = extract_error_detail(&text);
+    let hint = match status.as_u16() {
+        401 | 403 => "，请检查 API Key",
+        404 => "，请检查 Base URL 与 Model ID",
+        _ => "",
+    };
+    Err(AppError::msg(format!(
+        "连通性验证失败（HTTP {}）：{}{}",
+        status.as_u16(),
+        detail,
+        hint
+    )))
+}
+
+async fn verify_model_provider_impl(
+    input: VerifyModelProviderInput,
+    stored: Option<ModelProvider>,
+) -> AppResult<()> {
+    let api_type = validate_api_type(&input.api_type)?;
+    let base_url = normalize_base_url(&input.base_url)?;
+    let model_ids = normalize_model_ids(&input.model_ids);
+    if model_ids.is_empty() {
+        return Err(AppError::msg("请至少选择一个 Model ID"));
+    }
+    let api_key = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            stored
+                .as_ref()
+                .map(|provider| provider.api_key.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_default();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let models_url = if api_type == API_TYPE_ANTHROPIC {
+        llm::anthropic_endpoint(&base_url, "models")
+    } else {
+        format!("{base_url}/models")
+    };
+    let request = attach_provider_auth(
+        client.get(&models_url).header("Accept", "application/json"),
+        &api_type,
+        &api_key,
+    );
+    let request = llm::with_provider_headers(request, &base_url, None);
+    let response = request
+        .send()
+        .await
+        .map_err(|error| AppError::msg(format!("无法连接模型服务（{models_url}）：{error}")))?;
+    let status = response.status();
+    if status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        if serde_json::from_str::<Value>(&text).is_ok() {
+            return Ok(());
+        }
+    } else if matches!(status.as_u16(), 401 | 403) {
+        let text = response.text().await.unwrap_or_default();
+        let detail = extract_error_detail(&text);
+        return Err(AppError::msg(format!(
+            "连通性验证失败（HTTP {}）：{}{}",
+            status.as_u16(),
+            detail,
+            "，请检查 API Key"
+        )));
+    }
+    // Some compatible services do not expose /models; fall back to probing the model endpoint.
+    let probe_session = format!("verify-{}", uuid::Uuid::new_v4().simple());
+    probe_model_request(
+        &client,
+        &api_type,
+        &base_url,
+        &api_key,
+        &model_ids[0],
+        &probe_session,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn verify_model_provider(
+    state: State<'_, AppState>,
+    input: VerifyModelProviderInput,
+) -> AppResult<()> {
+    let stored = match input
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(id) => state.db.get_model_provider(id)?,
+        None => None,
+    };
+    verify_model_provider_impl(input, stored).await
+}
+
+#[tauri::command]
+pub async fn fetch_provider_models(
+    state: State<'_, AppState>,
+    input: FetchModelsInput,
+) -> AppResult<Vec<String>> {
+    let stored = match input
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(id) => state.db.get_model_provider(id)?,
+        None => None,
+    };
+    fetch_models_impl(input, stored).await
+}
+
 #[tauri::command]
 pub fn save_settings(
     state: State<'_, AppState>,
     input: SettingsInput,
 ) -> AppResult<PublicSettings> {
-    let base_url = input.base_url.trim().trim_end_matches('/').to_string();
-    let parsed = reqwest::Url::parse(&base_url)
-        .map_err(|_| AppError::msg("Base URL 格式不正确，例如 https://api.openai.com/v1"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(AppError::msg("Base URL 需要以 http:// 或 https:// 开头"));
-    }
-    let model = input.model.trim();
-    if model.is_empty() {
-        return Err(AppError::msg("模型名称不能为空"));
-    }
-    state.db.set_setting(KEY_BASE_URL, &base_url)?;
-    state.db.set_setting(KEY_MODEL, model)?;
-    if input.clear_api_key {
-        state.db.delete_setting(KEY_API_KEY)?;
-    }
-    if let Some(api_key) = input.api_key {
-        let api_key = api_key.trim();
-        if !api_key.is_empty() {
-            state.db.set_setting(KEY_API_KEY, api_key)?;
-        }
-    }
     if let Some(max_iterations) = input.max_iterations {
         let value = max_iterations.clamp(1, 30);
         state
             .db
             .set_setting(KEY_MAX_ITERATIONS, &value.to_string())?;
     }
+    if let Some(mode) = input.approval_mode.as_deref() {
+        if !matches!(mode.trim(), APPROVAL_MODE_ASK | APPROVAL_MODE_AUTO | APPROVAL_MODE_FULL) {
+            return Err(AppError::msg("未知的权限模式"));
+        }
+        state.db.set_setting(KEY_APPROVAL_MODE, mode.trim())?;
+    }
+    if let Some(enabled) = input.web_search_enabled {
+        state
+            .db
+            .set_setting(KEY_WEB_SEARCH_ENABLED, if enabled { "true" } else { "false" })?;
+    }
+    if let Some(id) = input.web_search_provider.as_deref() {
+        let spec = websearch::provider(id).ok_or_else(|| AppError::msg("未知的搜索提供商"))?;
+        state.db.set_setting(KEY_WEB_SEARCH_PROVIDER, spec.id)?;
+    }
+    let provider = websearch::selected_provider(&state.db);
+    if input.clear_web_search_api_key {
+        state
+            .db
+            .delete_setting(&websearch::key_setting(provider.id))?;
+    } else if let Some(key) = input
+        .web_search_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if key.chars().count() > 300 {
+            return Err(AppError::msg("API Key 过长"));
+        }
+        state
+            .db
+            .set_setting(&websearch::key_setting(provider.id), key)?;
+    }
     public_settings(&state.db)
 }
 
 #[tauri::command]
-pub fn set_workspace(state: State<'_, AppState>, path: String) -> AppResult<String> {
-    let raw = path.trim();
-    if raw.is_empty() {
-        return Err(AppError::msg("工作区路径不能为空"));
+pub fn set_approval_mode(state: State<'_, AppState>, mode: String) -> AppResult<String> {
+    let normalized = mode.trim();
+    if !matches!(normalized, APPROVAL_MODE_ASK | APPROVAL_MODE_AUTO | APPROVAL_MODE_FULL) {
+        return Err(AppError::msg("未知的权限模式"));
     }
-    let mut target = PathBuf::from(raw);
-    if raw == "~" || raw.starts_with("~/") {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .map_err(|_| AppError::msg("无法定位用户主目录"))?;
-        target = if raw == "~" {
-            PathBuf::from(home)
-        } else {
-            Path::new(&home).join(&raw[2..])
+    state.db.set_setting(KEY_APPROVAL_MODE, normalized)?;
+    Ok(normalized.to_string())
+}
+
+#[tauri::command]
+pub fn create_workspace(
+    state: State<'_, AppState>,
+    input: CreateWorkspaceInput,
+) -> AppResult<Workspace> {
+    if state.db.has_active_tasks()? {
+        return Err(AppError::msg("有任务正在运行，暂时无法新建或切换工作区"));
+    }
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(AppError::msg("工作区名称不能为空"));
+    }
+    let folders = normalize_workspace_folders(&input.folders)?;
+    let icon = input
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("folder");
+    let color = input
+        .color
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("#1b5c4b");
+    let workspace = state
+        .db
+        .create_workspace(&truncate_chars(name, 60), &folders, icon, color)?;
+    let roots = sync_workspace_roots(&state, &workspace)?;
+    if roots.is_empty() {
+        return Err(AppError::msg("工作区文件夹不可用"));
+    }
+    state
+        .db
+        .set_setting(KEY_ACTIVE_WORKSPACE, &workspace.id)?;
+    Ok(workspace)
+}
+
+#[tauri::command]
+pub fn update_workspace(
+    state: State<'_, AppState>,
+    input: UpdateWorkspaceInput,
+) -> AppResult<Workspace> {
+    if state.db.has_active_tasks()? {
+        return Err(AppError::msg("有任务正在运行，暂时无法编辑工作区"));
+    }
+    let existing = state
+        .db
+        .get_workspace(&input.id)?
+        .ok_or_else(|| AppError::msg("工作区不存在"))?;
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(AppError::msg("工作区名称不能为空"));
+    }
+    let folders = normalize_workspace_folders(&input.folders)?;
+    let icon = input
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(existing.icon.as_str());
+    let color = input
+        .color
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(existing.color.as_str());
+    let workspace = state.db.update_workspace(
+        &existing.id,
+        &truncate_chars(name, 60),
+        &folders,
+        icon,
+        color,
+    )?;
+    let active_id = state.db.get_setting(KEY_ACTIVE_WORKSPACE)?;
+    if active_id.as_deref() == Some(workspace.id.as_str()) {
+        sync_workspace_roots(&state, &workspace)?;
+    }
+    Ok(workspace)
+}
+
+#[tauri::command]
+pub fn set_workspace_pinned(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    pinned: bool,
+) -> AppResult<Workspace> {
+    state.db.set_workspace_pinned(&workspace_id, pinned)
+}
+
+#[tauri::command]
+pub fn delete_workspace(state: State<'_, AppState>, workspace_id: String) -> AppResult<()> {
+    if state.db.has_active_tasks()? {
+        return Err(AppError::msg("有任务正在运行，暂时无法删除工作区"));
+    }
+    let workspace = state
+        .db
+        .get_workspace(&workspace_id)?
+        .ok_or_else(|| AppError::msg("工作区不存在"))?;
+    let active_id = state.db.get_setting(KEY_ACTIVE_WORKSPACE)?;
+    let was_active = active_id.as_deref() == Some(workspace.id.as_str());
+    state.db.delete_workspace(&workspace.id)?;
+    if was_active {
+        match state.db.list_workspaces()?.into_iter().next() {
+            Some(next) => {
+                state.db.set_setting(KEY_ACTIVE_WORKSPACE, &next.id)?;
+                let _ = sync_workspace_roots(&state, &next);
+            }
+            None => {
+                state.db.delete_setting(KEY_ACTIVE_WORKSPACE)?;
+                if let Ok(mut guard) = state.workspace.write() {
+                    guard.clear();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_active_workspace(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<Workspace> {
+    if state.db.has_active_tasks()? {
+        return Err(AppError::msg("有任务正在运行，暂时无法切换工作区"));
+    }
+    let workspace = state
+        .db
+        .get_workspace(&workspace_id)?
+        .ok_or_else(|| AppError::msg("工作区不存在"))?;
+    let roots = sync_workspace_roots(&state, &workspace)?;
+    if roots.is_empty() {
+        return Err(AppError::msg("工作区文件夹不可用，请检查文件夹是否仍存在"));
+    }
+    state
+        .db
+        .set_setting(KEY_ACTIVE_WORKSPACE, &workspace.id)?;
+    Ok(workspace)
+}
+
+fn find_git_root(folders: &[String]) -> Option<PathBuf> {
+    for folder in folders {
+        let output = match Command::new("git")
+            .arg("-C")
+            .arg(folder)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+        {
+            Ok(output) => output,
+            Err(_) => return None,
         };
+        if !output.status.success() {
+            continue;
+        }
+        let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !root.is_empty() {
+            return Some(PathBuf::from(root));
+        }
     }
-    if !target.exists() {
-        std::fs::create_dir_all(&target)
-            .map_err(|error| AppError::msg(format!("无法创建工作区目录：{error}")))?;
+    None
+}
+
+fn git_branch_info(folders: &[String]) -> AppResult<GitBranchInfo> {
+    let Some(root) = find_git_root(folders) else {
+        return Ok(GitBranchInfo {
+            is_repo: false,
+            current: None,
+            branches: Vec::new(),
+        });
+    };
+    let run_git = |args: &[&str]| -> AppResult<std::process::Output> {
+        Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .output()
+            .map_err(|error| AppError::msg(format!("无法运行 git：{error}")))
+    };
+    let current_output = run_git(&["branch", "--show-current"])?;
+    let current = if current_output.status.success() {
+        let value = String::from_utf8_lossy(&current_output.stdout)
+            .trim()
+            .to_string();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value)
+        }
+    } else {
+        None
+    };
+    let branches_output = run_git(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
+    if !branches_output.status.success() {
+        return Err(AppError::msg(format!(
+            "读取分支失败：{}",
+            String::from_utf8_lossy(&branches_output.stderr).trim()
+        )));
     }
-    if !target.is_dir() {
-        return Err(AppError::msg("所选路径不是文件夹"));
+    let branches = String::from_utf8_lossy(&branches_output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(GitBranchInfo {
+        is_repo: true,
+        current,
+        branches,
+    })
+}
+
+#[tauri::command]
+pub fn git_repo_info(state: State<'_, AppState>, workspace_id: String) -> AppResult<GitBranchInfo> {
+    let workspace = state
+        .db
+        .get_workspace(&workspace_id)?
+        .ok_or_else(|| AppError::msg("工作区不存在"))?;
+    git_branch_info(&workspace.folders)
+}
+
+#[tauri::command]
+pub fn git_checkout_branch(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    branch: String,
+) -> AppResult<GitBranchInfo> {
+    let branch = branch.trim();
+    if branch.is_empty() || branch.starts_with('-') {
+        return Err(AppError::msg("分支名称无效"));
     }
-    let canonical = target
-        .canonicalize()
-        .map_err(|error| AppError::msg(format!("无法访问该目录：{error}")))?;
-    let display = canonical.to_string_lossy().to_string();
-    state.db.set_setting(KEY_WORKSPACE, &display)?;
-    {
-        let mut guard = state
-            .workspace
-            .write()
-            .map_err(|_| AppError::msg("工作区状态不可用"))?;
-        *guard = canonical;
+    let workspace = state
+        .db
+        .get_workspace(&workspace_id)?
+        .ok_or_else(|| AppError::msg("工作区不存在"))?;
+    let root = find_git_root(&workspace.folders)
+        .ok_or_else(|| AppError::msg("当前工作区不是 Git 仓库"))?;
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["checkout", branch])
+        .output()
+        .map_err(|error| AppError::msg(format!("无法运行 git：{error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = stderr.lines().next().unwrap_or("未知错误");
+        return Err(AppError::msg(format!("切换分支失败：{detail}")));
     }
-    Ok(display)
+    git_branch_info(&workspace.folders)
 }
 
 #[tauri::command]
@@ -358,6 +1521,52 @@ fn open_with_system(path: &Path, reveal: bool) -> AppResult<()> {
         cmd
     };
     spawn_detached(command)
+}
+
+fn open_in_terminal(dir: &Path) -> AppResult<()> {
+    if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("open");
+        cmd.arg("-a").arg("Terminal").arg(dir);
+        return spawn_detached(cmd);
+    }
+    if cfg!(target_os = "windows") {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C")
+            .arg("start")
+            .arg("")
+            .arg("cmd")
+            .arg("/K")
+            .arg("cd /d")
+            .arg(dir);
+        return spawn_detached(cmd);
+    }
+    let target = dir.to_string_lossy().to_string();
+    let candidates: [(&str, Vec<&str>); 6] = [
+        ("x-terminal-emulator", vec!["--working-directory", target.as_str()]),
+        ("gnome-terminal", vec!["--working-directory", target.as_str()]),
+        ("konsole", vec!["--workdir", target.as_str()]),
+        ("xfce4-terminal", vec!["--working-directory", target.as_str()]),
+        ("kitty", vec!["--directory", target.as_str()]),
+        ("alacritty", vec!["--working-directory", target.as_str()]),
+    ];
+    let mut last_error: Option<std::io::Error> = None;
+    for (program, args) in candidates {
+        let mut cmd = Command::new(program);
+        cmd.args(&args);
+        match cmd.spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(AppError::msg(format!(
+        "无法启动终端程序：{}",
+        last_error.map(|error| error.to_string()).unwrap_or_default()
+    )))
 }
 
 #[tauri::command]
@@ -409,8 +1618,318 @@ pub fn reveal_artifact(state: State<'_, AppState>, artifact_id: String) -> AppRe
     open_with_system(&path, true)
 }
 
+fn list_dir_impl(workspace: &WorkspaceDirs, raw: &str) -> AppResult<WorkspaceListing> {
+    let input = raw.trim();
+    let roots = mcp::load_roots(workspace).map_err(AppError::msg)?;
+    if roots.len() > 1 && (input.is_empty() || input == ".") {
+        let entries = roots
+            .iter()
+            .map(|root| WorkspaceEntry {
+                name: root.label.clone(),
+                path: root.label.clone(),
+                kind: "dir".to_string(),
+                size: None,
+            })
+            .collect();
+        return Ok(WorkspaceListing {
+            path: String::new(),
+            entries,
+        });
+    }
+    let lookup = if input.is_empty() { "." } else { input };
+    let (dir, relative) = mcp::resolve_existing(workspace, lookup).map_err(AppError::msg)?;
+    if !dir.is_dir() {
+        return Err(AppError::msg(format!("不是目录：{lookup}")));
+    }
+    let base = if relative.is_empty() || relative == "." {
+        String::new()
+    } else {
+        format!("{relative}/")
+    };
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&dir)?.filter_map(|item| item.ok()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" || name == "node_modules" || name == ".DS_Store" {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => continue,
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let rel_path = format!("{base}{name}");
+        if file_type.is_dir() {
+            entries.push(WorkspaceEntry {
+                name,
+                path: rel_path,
+                kind: "dir".to_string(),
+                size: None,
+            });
+        } else if file_type.is_file() {
+            entries.push(WorkspaceEntry {
+                name,
+                path: rel_path,
+                kind: "file".to_string(),
+                size: entry.metadata().ok().map(|meta| meta.len()),
+            });
+        }
+    }
+    entries.sort_by(|a, b| {
+        let a_dir = a.kind == "dir";
+        let b_dir = b.kind == "dir";
+        b_dir
+            .cmp(&a_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(WorkspaceListing {
+        path: relative,
+        entries,
+    })
+}
+
+fn read_file_impl(workspace: &WorkspaceDirs, path: &str) -> AppResult<WorkspaceFile> {
+    let (target, relative) = mcp::resolve_existing(workspace, path).map_err(AppError::msg)?;
+    let meta = std::fs::metadata(&target)?;
+    if !meta.is_file() {
+        return Err(AppError::msg(format!("不是文件：{path}")));
+    }
+    if meta.len() > mcp::MAX_READ_BYTES {
+        return Err(AppError::msg(format!(
+            "文件过大（{} 字节），编辑器打开上限为 {} MB",
+            meta.len(),
+            mcp::MAX_READ_BYTES / (1024 * 1024)
+        )));
+    }
+    let bytes = std::fs::read(&target)?;
+    if bytes.contains(&0) {
+        return Err(AppError::msg(
+            "这是二进制文件，无法在文本编辑器中打开，请用系统程序打开",
+        ));
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| AppError::msg("仅支持 UTF-8 文本文件，请用系统程序打开"))?;
+    Ok(WorkspaceFile {
+        path: relative,
+        content,
+        size: meta.len(),
+    })
+}
+
+fn write_file_impl(
+    workspace: &WorkspaceDirs,
+    path: &str,
+    content: &str,
+) -> AppResult<WorkspaceWriteResult> {
+    if content.len() > mcp::MAX_WRITE_BYTES {
+        return Err(AppError::msg("写入内容超过 2MB 上限"));
+    }
+    let (target, relative) = mcp::resolve_for_write(workspace, path).map_err(AppError::msg)?;
+    std::fs::write(&target, content.as_bytes())?;
+    Ok(WorkspaceWriteResult {
+        path: relative,
+        size: content.len() as u64,
+    })
+}
+
+fn create_file_impl(
+    workspace: &WorkspaceDirs,
+    path: &str,
+) -> AppResult<WorkspaceWriteResult> {
+    let (target, relative) = mcp::resolve_for_write(workspace, path).map_err(AppError::msg)?;
+    if target.exists() {
+        return Err(AppError::msg(format!("文件已存在：{relative}")));
+    }
+    std::fs::write(&target, b"")?;
+    Ok(WorkspaceWriteResult {
+        path: relative,
+        size: 0,
+    })
+}
+
+#[tauri::command]
+pub fn list_workspace_dir(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> AppResult<WorkspaceListing> {
+    list_dir_impl(&state.workspace, &path.unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn read_workspace_file(state: State<'_, AppState>, path: String) -> AppResult<WorkspaceFile> {
+    read_file_impl(&state.workspace, &path)
+}
+
+#[tauri::command]
+pub fn write_workspace_file(
+    state: State<'_, AppState>,
+    path: String,
+    content: String,
+) -> AppResult<WorkspaceWriteResult> {
+    write_file_impl(&state.workspace, &path, &content)
+}
+
+#[tauri::command]
+pub fn create_workspace_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> AppResult<WorkspaceWriteResult> {
+    create_file_impl(&state.workspace, &path)
+}
+
+#[tauri::command]
+pub fn open_workspace_file(state: State<'_, AppState>, path: String) -> AppResult<()> {
+    let (target, _) = mcp::resolve_existing(&state.workspace, &path).map_err(AppError::msg)?;
+    if !target.is_file() {
+        return Err(AppError::msg("目标不是文件"));
+    }
+    open_with_system(&target, false)
+}
+
+#[tauri::command]
+pub fn open_workspace_in(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    target: String,
+) -> AppResult<()> {
+    let workspace = state
+        .db
+        .get_workspace(&workspace_id)?
+        .ok_or_else(|| AppError::msg("工作区不存在"))?;
+    let folder = workspace
+        .folders
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| AppError::msg("工作区没有可用文件夹"))?;
+    if !folder.is_dir() {
+        return Err(AppError::msg("工作区文件夹不存在，可能已被移动或删除"));
+    }
+    match target.trim() {
+        "finder" => open_with_system(&folder, false),
+        "terminal" => open_in_terminal(&folder),
+        other => Err(AppError::msg(format!("不支持的打开方式：{other}"))),
+    }
+}
+
 fn emit_event(app: &AppHandle, event: AgentEvent) {
     if let Err(error) = app.emit(event.name(), event) {
         eprintln!("[openwork] failed to emit event: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_workspace() -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("openwork-files-test-{}", crate::models::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn extract_model_ids_handles_common_list_shapes() {
+        let openai = serde_json::json!({
+            "data": [{"id": "gpt-4o"}, {"id": "gpt-4o-mini"}, {"id": "gpt-4o"}]
+        });
+        assert_eq!(extract_model_ids(&openai), vec!["gpt-4o", "gpt-4o-mini"]);
+        let anthropic = serde_json::json!({
+            "data": [{"id": "claude-sonnet-4-5", "display_name": "Claude"}]
+        });
+        assert_eq!(extract_model_ids(&anthropic), vec!["claude-sonnet-4-5"]);
+        let mixed = serde_json::json!({
+            "models": ["models/gemini-2.5-pro", {"name": "qwen3.8-max"}]
+        });
+        assert_eq!(
+            extract_model_ids(&mixed),
+            vec!["gemini-2.5-pro", "qwen3.8-max"]
+        );
+    }
+
+    #[test]
+    fn workspace_files_listing_roundtrip_and_guards() {
+        let ws = temp_workspace();
+        let workspace = Arc::new(RwLock::new(vec![WorkspaceRoot {
+            label: "workspace".to_string(),
+            path: ws.clone(),
+        }]));
+        std::fs::create_dir_all(ws.join("notes")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("node_modules")).unwrap();
+        std::fs::write(ws.join(".git/config"), "x").unwrap();
+        std::fs::write(ws.join("node_modules/pkg.js"), "x").unwrap();
+        std::fs::write(ws.join(".DS_Store"), "x").unwrap();
+        std::fs::write(ws.join("b.md"), "hello").unwrap();
+        std::fs::write(ws.join("a.txt"), "world").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hosts", ws.join("link.txt")).unwrap();
+
+        let listing = list_dir_impl(&workspace, "").unwrap();
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["notes", "a.txt", "b.md"]);
+        assert_eq!(listing.entries[0].kind, "dir");
+        assert_eq!(listing.entries[2].path, "b.md");
+
+        let nested = list_dir_impl(&workspace, "notes").unwrap();
+        assert_eq!(nested.path, "notes");
+        assert!(nested.entries.is_empty());
+
+        create_file_impl(&workspace, "notes/todo.md").unwrap();
+        assert!(ws.join("notes/todo.md").exists());
+        let error = create_file_impl(&workspace, "notes/todo.md").unwrap_err();
+        assert!(error.to_string().contains("已存在"));
+
+        write_file_impl(&workspace, "notes/todo.md", "第一行\n第二行\n").unwrap();
+        let file = read_file_impl(&workspace, "notes/todo.md").unwrap();
+        assert_eq!(file.path, "notes/todo.md");
+        assert_eq!(file.content, "第一行\n第二行\n");
+
+        std::fs::write(ws.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+        let error = read_file_impl(&workspace, "blob.bin").unwrap_err();
+        assert!(error.to_string().contains("二进制"));
+
+        let error = write_file_impl(&workspace, "../escape.txt", "nope").unwrap_err();
+        assert!(error.to_string().contains(".."));
+        let error = list_dir_impl(&workspace, "../").unwrap_err();
+        assert!(error.to_string().contains("超出工作区"));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn multi_root_workspace_listing_and_write() {
+        let docs = temp_workspace();
+        let assets = temp_workspace();
+        std::fs::create_dir_all(docs.join("notes")).unwrap();
+        std::fs::write(docs.join("notes/a.md"), "hello").unwrap();
+        let workspace = Arc::new(RwLock::new(vec![
+            WorkspaceRoot {
+                label: "docs".to_string(),
+                path: docs.clone(),
+            },
+            WorkspaceRoot {
+                label: "assets".to_string(),
+                path: assets.clone(),
+            },
+        ]));
+
+        let root = list_dir_impl(&workspace, "").unwrap();
+        let names: Vec<&str> = root.entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["docs", "assets"]);
+        assert_eq!(root.entries[0].path, "docs");
+
+        let nested = list_dir_impl(&workspace, "docs/notes").unwrap();
+        assert_eq!(nested.path, "docs/notes");
+        assert_eq!(nested.entries[0].path, "docs/notes/a.md");
+
+        write_file_impl(&workspace, "assets/new/file.txt", "data").unwrap();
+        assert!(assets.join("new/file.txt").exists());
+        let error = write_file_impl(&workspace, "unknown/file.txt", "data").unwrap_err();
+        assert!(error.to_string().contains("超出工作区"));
+
+        let _ = std::fs::remove_dir_all(&docs);
+        let _ = std::fs::remove_dir_all(&assets);
     }
 }

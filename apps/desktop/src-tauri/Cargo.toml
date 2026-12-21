@@ -13,9 +13,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["unstable"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
+portable-pty = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net"] }
@@ -25,7 +26,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 thiserror = "2"
 futures-util = "0.3"
-rmcp = { version = "3", default-features = false, features = ["base64", "macros", "server", "client"] }
+rmcp = { version = "3", default-features = false, features = ["base64", "macros", "server", "client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest", "skills-fs"] }
+htmd = "0.8.1"
+http = "1"
 
 [profile.release]
 codegen-units = 1

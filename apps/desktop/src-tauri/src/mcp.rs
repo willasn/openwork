@@ -2,20 +2,28 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use rmcp::{
-    ErrorData, RoleClient, ServerHandler, ServiceExt,
+    ErrorData, RoleClient, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolRequestParams, ContentBlock, ServerCapabilities, ServerConfig},
+    model::{
+        CallToolRequestParams, ContentBlock, GetSkillRequestParams, GetSkillResult,
+        ListSkillsResult, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
+        ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
+        ServerCapabilities, ServerConfig,
+    },
     schemars,
-    service::Peer,
+    service::{Peer, RequestContext},
     tool, tool_handler, tool_router,
 };
 use serde_json::{Map, Value};
 
 use crate::error::{AppError, AppResult};
-use crate::models::ToolInfo;
+use crate::models::{ToolInfo, WorkspaceRoot};
+use crate::skills::{self, SkillCatalogs};
 
-const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) type WorkspaceDirs = Arc<RwLock<Vec<WorkspaceRoot>>>;
+
+pub(crate) const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_CHARS: usize = 40_000;
 const MAX_LIST_ENTRIES: usize = 200;
 
@@ -62,9 +70,30 @@ pub struct TerminalRunRequest {
     pub reason: Option<String>,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct WebSearchRequest {
+    #[schemars(description = "要搜索的关键词或问题")]
+    pub query: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct WebFetchRequest {
+    #[schemars(description = "要读取的 http:// 或 https:// 网址")]
+    pub url: String,
+    #[serde(default)]
+    #[schemars(description = "返回格式：markdown（默认）、text 或 html")]
+    pub format: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "可选超时秒数（1-120，默认 30）")]
+    pub timeout: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct BuiltinMcp {
-    workspace: Arc<RwLock<PathBuf>>,
+    workspace: WorkspaceDirs,
+    skill_catalogs: SkillCatalogs,
     tool_router: ToolRouter<Self>,
 }
 
@@ -72,103 +101,225 @@ fn tool_err(message: impl Into<String>) -> ErrorData {
     ErrorData::internal_error(message.into(), None)
 }
 
-impl BuiltinMcp {
-    pub fn new(workspace: Arc<RwLock<PathBuf>>) -> Self {
-        Self {
-            workspace,
-            tool_router: Self::tool_router(),
-        }
+pub(crate) fn load_roots(workspace: &WorkspaceDirs) -> Result<Vec<WorkspaceRoot>, String> {
+    let guard = workspace
+        .read()
+        .map_err(|_| "工作区状态不可用".to_string())?;
+    if guard.is_empty() {
+        return Err("尚未创建或选择工作区".to_string());
     }
-
-    fn workspace_root(&self) -> Result<PathBuf, String> {
-        let root = self
-            .workspace
-            .read()
-            .map_err(|_| "工作区状态不可用".to_string())?
-            .clone();
-        let canonical = root
-            .canonicalize()
-            .map_err(|e| format!("工作区目录不可用：{e}"))?;
+    let mut roots = Vec::new();
+    for root in guard.iter() {
+        let canonical = root.path.canonicalize().map_err(|error| {
+            format!(
+                "工作区文件夹不可用：{}（{error}）",
+                root.path.display()
+            )
+        })?;
         if !canonical.is_dir() {
-            return Err("工作区路径不是目录".to_string());
+            return Err(format!("工作区路径不是目录：{}", root.path.display()));
         }
-        Ok(canonical)
+        roots.push(WorkspaceRoot {
+            label: root.label.clone(),
+            path: canonical,
+        });
     }
+    Ok(roots)
+}
 
-    fn resolve_existing(&self, relative: &str) -> Result<(PathBuf, String), String> {
-        let root = self.workspace_root()?;
-        let input = relative.trim();
-        if input.is_empty() {
-            return Err("路径不能为空".to_string());
-        }
+fn split_label(input: &str) -> Option<(&str, &str)> {
+    let normalized = input.trim().trim_start_matches("./");
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut parts = normalized.splitn(2, '/');
+    let label = parts.next()?;
+    let rest = parts.next().unwrap_or("");
+    Some((label, rest))
+}
+
+/// Resolves a virtual workspace path into `(root_path, target_path, display_path)`.
+/// Single-folder workspaces keep plain relative paths; multi-folder workspaces
+/// prefix paths with the folder label (e.g. `docs/notes/a.md`).
+pub(crate) fn resolve_existing_in(
+    roots: &[WorkspaceRoot],
+    relative: &str,
+) -> Result<(PathBuf, PathBuf, String), String> {
+    let input = relative.trim();
+    if input.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    if roots.len() == 1 {
+        let root = &roots[0];
         let candidate = Path::new(input);
         let joined = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else {
-            root.join(candidate)
+            root.path.join(candidate)
         };
         let canonical = joined
             .canonicalize()
             .map_err(|e| format!("无法访问 {input}：{e}"))?;
-        if !canonical.starts_with(&root) {
+        if !canonical.starts_with(&root.path) {
             return Err(format!("路径超出工作区范围：{input}"));
         }
-        let relative = canonical
-            .strip_prefix(&root)
+        let inner = canonical
+            .strip_prefix(&root.path)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| ".".to_string());
-        Ok((canonical, relative))
+            .unwrap_or_default();
+        let display = if inner.is_empty() {
+            ".".to_string()
+        } else {
+            inner
+        };
+        return Ok((root.path.clone(), canonical, display));
+    }
+    if Path::new(input).is_absolute() {
+        return Err(format!("路径超出工作区范围：{input}"));
+    }
+    let (label, rest) = split_label(input)
+        .ok_or_else(|| format!("路径超出工作区范围：{input}"))?;
+    let root = roots
+        .iter()
+        .find(|root| root.label == label)
+        .ok_or_else(|| format!("路径超出工作区范围：{input}"))?;
+    if rest.is_empty() || rest == "." {
+        return Ok((root.path.clone(), root.path.clone(), root.label.clone()));
+    }
+    let joined = root.path.join(rest);
+    let canonical = joined
+        .canonicalize()
+        .map_err(|e| format!("无法访问 {input}：{e}"))?;
+    if !canonical.starts_with(&root.path) {
+        return Err(format!("路径超出工作区范围：{input}"));
+    }
+    let inner = canonical
+        .strip_prefix(&root.path)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let display = if inner.is_empty() {
+        root.label.clone()
+    } else {
+        format!("{}/{}", root.label, inner)
+    };
+    Ok((root.path.clone(), canonical, display))
+}
+
+pub(crate) fn resolve_existing(
+    workspace: &WorkspaceDirs,
+    relative: &str,
+) -> Result<(PathBuf, String), String> {
+    let roots = load_roots(workspace)?;
+    let (_, target, display) = resolve_existing_in(&roots, relative)?;
+    Ok((target, display))
+}
+
+pub(crate) fn resolve_for_write_in(
+    roots: &[WorkspaceRoot],
+    relative: &str,
+) -> Result<(PathBuf, String), String> {
+    let input = relative.trim();
+    if input.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    if Path::new(input)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("路径不能包含 ..".to_string());
+    }
+    let (root_path, label, rest): (PathBuf, Option<String>, String) = if roots.len() == 1 {
+        (roots[0].path.clone(), None, input.to_string())
+    } else {
+        if Path::new(input).is_absolute() {
+            return Err(format!("路径超出工作区范围：{input}"));
+        }
+        let (label, rest) = split_label(input)
+            .ok_or_else(|| format!("路径超出工作区范围：{input}"))?;
+        let root = roots
+            .iter()
+            .find(|root| root.label == label)
+            .ok_or_else(|| format!("路径超出工作区范围：{input}"))?;
+        if rest.is_empty() || rest == "." {
+            return Err("请提供完整的文件路径".to_string());
+        }
+        (root.path.clone(), Some(root.label.clone()), rest.to_string())
+    };
+    let candidate = Path::new(&rest);
+    if label.is_some() && candidate.is_absolute() {
+        return Err(format!("路径超出工作区范围：{input}"));
+    }
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root_path.join(candidate)
+    };
+    let file_name = joined
+        .file_name()
+        .ok_or_else(|| "请提供完整的文件路径".to_string())?
+        .to_os_string();
+    let parent = joined
+        .parent()
+        .ok_or_else(|| "请提供完整的文件路径".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录：{e}"))?;
+    let canonical_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("无法访问目录：{e}"))?;
+    if !canonical_parent.starts_with(&root_path) {
+        return Err(format!("路径超出工作区范围：{input}"));
+    }
+    let target = canonical_parent.join(file_name);
+    if target.exists() {
+        let canonical_target = target
+            .canonicalize()
+            .map_err(|e| format!("无法访问目标文件：{e}"))?;
+        if !canonical_target.starts_with(&root_path) {
+            return Err(format!("路径超出工作区范围：{input}"));
+        }
+        if canonical_target.is_dir() {
+            return Err(format!("目标是目录，无法写入：{input}"));
+        }
+    }
+    let inner = target
+        .strip_prefix(&root_path)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| input.to_string());
+    let relative = match label {
+        Some(label) => format!("{label}/{inner}"),
+        None => inner,
+    };
+    Ok((target, relative))
+}
+
+pub(crate) fn resolve_for_write(
+    workspace: &WorkspaceDirs,
+    relative: &str,
+) -> Result<(PathBuf, String), String> {
+    let roots = load_roots(workspace)?;
+    resolve_for_write_in(&roots, relative)
+}
+
+impl BuiltinMcp {
+    pub fn new(workspace: WorkspaceDirs, skill_catalogs: SkillCatalogs) -> Self {
+        Self {
+            workspace,
+            skill_catalogs,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    fn roots(&self) -> Result<Vec<WorkspaceRoot>, String> {
+        load_roots(&self.workspace)
+    }
+
+    fn resolve_existing(&self, relative: &str) -> Result<(PathBuf, String), String> {
+        let roots = self.roots()?;
+        let (_, target, display) = resolve_existing_in(&roots, relative)?;
+        Ok((target, display))
     }
 
     fn resolve_for_write(&self, relative: &str) -> Result<(PathBuf, String), String> {
-        let root = self.workspace_root()?;
-        let input = relative.trim();
-        if input.is_empty() {
-            return Err("路径不能为空".to_string());
-        }
-        let candidate = Path::new(input);
-        if candidate
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            return Err("路径不能包含 ..".to_string());
-        }
-        let joined = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            root.join(candidate)
-        };
-        let file_name = joined
-            .file_name()
-            .ok_or_else(|| "请提供完整的文件路径".to_string())?
-            .to_os_string();
-        let parent = joined
-            .parent()
-            .ok_or_else(|| "请提供完整的文件路径".to_string())?;
-        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录：{e}"))?;
-        let canonical_parent = parent
-            .canonicalize()
-            .map_err(|e| format!("无法访问目录：{e}"))?;
-        if !canonical_parent.starts_with(&root) {
-            return Err(format!("路径超出工作区范围：{input}"));
-        }
-        let target = canonical_parent.join(file_name);
-        if target.exists() {
-            let canonical_target = target
-                .canonicalize()
-                .map_err(|e| format!("无法访问目标文件：{e}"))?;
-            if !canonical_target.starts_with(&root) {
-                return Err(format!("路径超出工作区范围：{input}"));
-            }
-            if canonical_target.is_dir() {
-                return Err(format!("目标是目录，无法写入：{input}"));
-            }
-        }
-        let relative = target
-            .strip_prefix(&root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| input.to_string());
-        Ok((target, relative))
+        self::resolve_for_write(&self.workspace, relative)
     }
 
     fn list_dir_recursive(
@@ -221,9 +372,19 @@ impl BuiltinMcp {
         description = "列出工作区目录中的文件与子目录。仅可访问用户选择的工作区目录，用于了解已有资料与产出文件。"
     )]
     fn file_list(&self, Parameters(req): Parameters<FileListRequest>) -> Result<String, ErrorData> {
-        let root = self.workspace_root().map_err(tool_err)?;
+        let roots = self.roots().map_err(tool_err)?;
         let rel = req.path.unwrap_or_else(|| ".".to_string());
-        let (dir, display) = self.resolve_existing(&rel).map_err(tool_err)?;
+        if roots.len() > 1 && (rel.trim().is_empty() || rel.trim() == ".") {
+            let mut text = format!(
+                "工作区包含 {} 个文件夹（路径需以文件夹标签开头）：\n",
+                roots.len()
+            );
+            for root in &roots {
+                text.push_str(&format!("- {}/ -> {}\n", root.label, root.path.display()));
+            }
+            return Ok(text.trim_end().to_string());
+        }
+        let (root, dir, display) = resolve_existing_in(&roots, &rel).map_err(tool_err)?;
         if !dir.is_dir() {
             return Err(tool_err(format!("不是目录：{rel}")));
         }
@@ -310,21 +471,93 @@ impl BuiltinMcp {
         let _ = req;
         Err(tool_err("终端命令只能由宿主在用户审批后执行"))
     }
+
+    #[tool(
+        description = "联网搜索互联网上的最新信息与外部资料，返回标题、链接、发布时间和摘要。适用于知识截止日期之后、实时事件或需要外部来源的问题；回答时请保留来源链接。"
+    )]
+    fn web_search(
+        &self,
+        Parameters(req): Parameters<WebSearchRequest>,
+    ) -> Result<String, ErrorData> {
+        let _ = req;
+        Err(tool_err("网页搜索只能由宿主执行"))
+    }
+
+    #[tool(
+        description = "读取 http:// 或 https:// 网页的正文内容并返回，默认转换为 Markdown（也可选 text 或 html）。用于在搜索后查看来源原文、核对细节或读取用户给出的链接。"
+    )]
+    fn web_fetch(
+        &self,
+        Parameters(req): Parameters<WebFetchRequest>,
+    ) -> Result<String, ErrorData> {
+        let _ = req;
+        Err(tool_err("网页读取只能由宿主执行"))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for BuiltinMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "OpenWork 内置本地工具：文件读写与需审批的终端执行，仅限当前工作区。",
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_skills_with_directory_read()
+                .build(),
         )
+        .with_instructions(
+            "OpenWork 内置本地工具：文件读写、需审批的终端执行、联网搜索与网页正文读取，仅限当前工作区。",
+        )
+    }
+
+    async fn list_skills(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        skills::builtin_list_skills(&self.skill_catalogs, request, context).await
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, ErrorData> {
+        skills::builtin_get_skill(&self.skill_catalogs, request, context).await
+    }
+
+    async fn read_resource_directory(
+        &self,
+        request: ReadResourceDirectoryRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceDirectoryResult, ErrorData> {
+        skills::builtin_read_resource_directory(&self.skill_catalogs, request, context).await
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListResourcesResult, ErrorData> {
+        skills::builtin_list_resources(&self.skill_catalogs, request, context).await
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        skills::builtin_read_resource(&self.skill_catalogs, request, context).await
     }
 }
 
 /// Starts the built-in MCP server and client over an in-process duplex pipe.
 /// Everything stays inside the single Rust process — no stdio, no extra binary.
-pub async fn start_builtin_mcp(workspace: Arc<RwLock<PathBuf>>) -> AppResult<Peer<RoleClient>> {
-    let server = BuiltinMcp::new(workspace);
+pub async fn start_builtin_mcp(
+    workspace: WorkspaceDirs,
+    skill_catalogs: SkillCatalogs,
+) -> AppResult<Peer<RoleClient>> {
+    let server = BuiltinMcp::new(workspace, skill_catalogs);
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         match server.serve(server_transport).await {
@@ -407,8 +640,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn builtin_mcp_roundtrip() {
         let ws = temp_workspace();
-        let workspace = Arc::new(RwLock::new(ws.clone()));
-        let peer = start_builtin_mcp(workspace).await.unwrap();
+        let workspace = Arc::new(RwLock::new(vec![WorkspaceRoot {
+            label: "workspace".to_string(),
+            path: ws.clone(),
+        }]));
+        let peer = start_builtin_mcp(workspace, std::sync::Arc::new(Vec::new()))
+            .await
+            .unwrap();
 
         let tools = list_tools(&peer).await.unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
@@ -416,6 +654,8 @@ mod tests {
         assert!(names.contains(&"file_read"));
         assert!(names.contains(&"file_write"));
         assert!(names.contains(&"terminal_run"));
+        assert!(names.contains(&"web_search"));
+        assert!(names.contains(&"web_fetch"));
 
         let (text, is_error) = call_tool(
             &peer,
@@ -455,6 +695,134 @@ mod tests {
             .expect_err("terminal_run must never run without host approval");
         assert!(error.to_string().contains("审批"));
 
+        let error = call_tool(&peer, "web_search", &json!({"query": "rust"}))
+            .await
+            .expect_err("web_search must be executed by the host");
+        assert!(error.to_string().contains("宿主"));
+
+        let error = call_tool(&peer, "web_fetch", &json!({"url": "https://example.com"}))
+            .await
+            .expect_err("web_fetch must be executed by the host");
+        assert!(error.to_string().contains("宿主"));
+
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn builtin_mcp_serves_skills_extension() {
+        let ws = temp_workspace();
+        let skills_root = temp_workspace();
+        let skill_dir = skills_root.join("weekly-report");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: weekly-report\ndescription: 生成周报\n---\n\n# 步骤\n收集要点\n",
+        )
+        .unwrap();
+        let workspace = Arc::new(RwLock::new(vec![WorkspaceRoot {
+            label: "workspace".to_string(),
+            path: ws.clone(),
+        }]));
+        let catalogs = crate::skills::load_catalogs(&skills_root, &[]);
+        let peer = start_builtin_mcp(workspace, catalogs).await.unwrap();
+
+        let skills = peer.list_all_skills().await.unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name(), "weekly-report");
+        assert!(skills[0].uri.starts_with("skill://global/"));
+
+        let got = peer
+            .get_skill(GetSkillRequestParams::new(skills[0].uri.clone()))
+            .await
+            .unwrap();
+        assert_eq!(got.skill.name(), "weekly-report");
+
+        let contents = peer
+            .read_resource(ReadResourceRequestParams::new(skills[0].uri.clone()))
+            .await
+            .unwrap();
+        let text = contents
+            .contents
+            .iter()
+            .filter_map(|block| match block {
+                rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("收集要点"));
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&skills_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_root_workspace_resolves_by_folder_label() {
+        let docs = temp_workspace();
+        let assets = temp_workspace();
+        std::fs::write(docs.join("readme.md"), "docs readme").unwrap();
+        std::fs::write(assets.join("logo.txt"), "asset").unwrap();
+        let workspace = Arc::new(RwLock::new(vec![
+            WorkspaceRoot {
+                label: "docs".to_string(),
+                path: docs.clone(),
+            },
+            WorkspaceRoot {
+                label: "assets".to_string(),
+                path: assets.clone(),
+            },
+        ]));
+        let peer = start_builtin_mcp(workspace, std::sync::Arc::new(Vec::new()))
+            .await
+            .unwrap();
+
+        let (text, is_error) = call_tool(&peer, "file_list", &json!({"path": "."}))
+            .await
+            .unwrap();
+        assert!(!is_error, "{text}");
+        assert!(text.contains("docs/"));
+        assert!(text.contains("assets/"));
+
+        let (text, is_error) = call_tool(&peer, "file_read", &json!({"path": "docs/readme.md"}))
+            .await
+            .unwrap();
+        assert!(!is_error, "{text}");
+        assert_eq!(text, "docs readme");
+
+        let (text, is_error) = call_tool(
+            &peer,
+            "file_write",
+            &json!({"path": "assets/out/notes.txt", "content": "written"}),
+        )
+        .await
+        .unwrap();
+        assert!(!is_error, "{text}");
+        assert!(text.contains("assets/out/notes.txt"));
+        assert_eq!(
+            std::fs::read_to_string(assets.join("out/notes.txt")).unwrap(),
+            "written"
+        );
+
+        let error = call_tool(&peer, "file_read", &json!({"path": "other/readme.md"}))
+            .await
+            .expect_err("unknown folder label must be rejected");
+        assert!(error.to_string().contains("超出工作区"));
+        let error = call_tool(
+            &peer,
+            "file_write",
+            &json!({"path": "docs/../escape.txt", "content": "nope"}),
+        )
+        .await
+        .expect_err("path traversal must be rejected");
+        assert!(error.to_string().contains(".."));
+        let error = call_tool(&peer, "file_read", &json!({"path": "docs/missing.md"}))
+            .await
+            .expect_err("missing files must error");
+        assert!(error.to_string().contains("无法访问"));
+
+        let _ = std::fs::remove_dir_all(&docs);
+        let _ = std::fs::remove_dir_all(&assets);
     }
 }

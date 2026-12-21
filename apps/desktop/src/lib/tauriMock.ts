@@ -1,0 +1,1263 @@
+import { emit } from "@tauri-apps/api/event";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { resolveModelConfig } from "./modelConfig";
+import type {
+  AgentEvent,
+  Artifact,
+  AuditEntry,
+  Bootstrap,
+  CreateWorkspaceInput,
+  FetchModelsInput,
+  GitBranchInfo,
+  Message,
+  ModelConfig,
+  ModelProvider,
+  ModelProviderInput,
+  PublicSettings,
+  SearchHit,
+  SendMessageResult,
+  Session,
+  SessionDetail,
+  SettingsInput,
+  Task,
+  TaskStep,
+  ToolInfo,
+  UpdateWorkspaceInput,
+  VerifyModelProviderInput,
+  WebSearchProviderId,
+  Workspace,
+  WorkspaceEntry,
+  WorkspaceListing,
+  WorkspaceFile,
+  WorkspaceWriteResult,
+} from "./types";
+
+export interface MockApproval {
+  approvalId: string;
+  sessionId: string;
+  taskId: string;
+  stepId: string;
+  command: string;
+  cwd: string;
+  reason?: string | null;
+  approved?: boolean;
+}
+
+export interface MockState {
+  workspaces: Workspace[];
+  activeWorkspaceId: string | null;
+  modelProviders: ModelProvider[];
+  settings: PublicSettings;
+  sessions: Session[];
+  messages: Record<string, Message[]>;
+  tasks: Record<string, Task[]>;
+  artifacts: Record<string, Artifact[]>;
+  audit: Record<string, AuditEntry[]>;
+  files: Record<string, string>;
+  approvals: MockApproval[];
+  gitBranches: Record<string, { current: string; branches: string[] }>;
+  calls: { command: string; args: Record<string, unknown> }[];
+}
+
+declare global {
+  interface Window {
+    __openworkMock?: {
+      state: MockState;
+      emitEvent: (event: AgentEvent) => Promise<void>;
+      requestApproval: (request: Omit<MockApproval, "approved">) => Promise<void>;
+    };
+  }
+}
+
+const WORKSPACE_ID = "ws-demo";
+const WORKSPACE = "/Users/demo/workspace";
+const NOW = "2026-12-19T09:30:00.000Z";
+
+const TOOLS: ToolInfo[] = [
+  { name: "file_list", description: "列出工作区内的目录与文件" },
+  { name: "file_read", description: "读取工作区内的文本文件" },
+  { name: "file_write", description: "写入或创建文本文件" },
+  { name: "terminal_run", description: "在工作区运行终端命令（需审批）" },
+  { name: "web_search", description: "联网搜索网页并返回摘要与来源链接" },
+  { name: "web_fetch", description: "读取网页正文并转换为 Markdown" },
+];
+
+function offsetIso(seconds: number): string {
+  return new Date(Date.parse(NOW) + seconds * 1000).toISOString();
+}
+
+function createInitialState(): MockState {
+  const session1: Session = {
+    id: "s-1",
+    title: "整理工作区资料",
+    workspaceId: WORKSPACE_ID,
+    pinned: false,
+    createdAt: offsetIso(-3600),
+    updatedAt: offsetIso(-300),
+  };
+  const session2: Session = {
+    id: "s-2",
+    title: "写一份周报",
+    workspaceId: WORKSPACE_ID,
+    pinned: false,
+    createdAt: offsetIso(-86400),
+    updatedAt: offsetIso(-7200),
+  };
+
+  const workspace: Workspace = {
+    id: WORKSPACE_ID,
+    name: "演示工作区",
+    folders: [WORKSPACE],
+    icon: "folder",
+    color: "#1b5c4b",
+    pinned: false,
+    createdAt: offsetIso(-90000),
+    updatedAt: offsetIso(-90000),
+  };
+
+  const files: Record<string, string> = {
+    "工作区概要.md": "# 工作区概要\n\n- 项目：OpenWork 示例工作区\n- 维护人：演示用户\n",
+    "notes/todo.md": "# 待办\n\n- [ ] 整理周报素材\n- [ ] 归档旧文件\n",
+    "data/sales.csv": "产品,数量,单价,金额\n键盘,10,199,1990\n显示器,3,1299,3897\n",
+  };
+
+  const messages: Record<string, Message[]> = {
+    "s-1": [
+      {
+        seq: 1,
+        id: "m-1",
+        sessionId: "s-1",
+        role: "user",
+        content: "先帮我盘点一下工作区里的文件，再写一份摘要。",
+        createdAt: offsetIso(-3500),
+      },
+      {
+        seq: 2,
+        id: "m-2",
+        sessionId: "s-1",
+        taskId: "t-1",
+        role: "assistant",
+        content: "我先看一下工作区里的资料。",
+        toolCalls: [
+          {
+            id: "call_list",
+            type: "function",
+            function: { name: "file_list", arguments: '{"path":"."}' },
+          },
+        ],
+        createdAt: offsetIso(-3490),
+      },
+      {
+        seq: 3,
+        id: "m-2b",
+        sessionId: "s-1",
+        taskId: "t-1",
+        role: "tool",
+        content: "共 3 个文件",
+        toolCallId: "call_list",
+        name: "file_list",
+        createdAt: offsetIso(-3485),
+      },
+      {
+        seq: 4,
+        id: "m-2c",
+        sessionId: "s-1",
+        taskId: "t-1",
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: "call_read",
+            type: "function",
+            function: { name: "file_read", arguments: '{"path":"工作区概要.md"}' },
+          },
+        ],
+        createdAt: offsetIso(-3460),
+      },
+      {
+        seq: 5,
+        id: "m-2d",
+        sessionId: "s-1",
+        taskId: "t-1",
+        role: "tool",
+        content: "# 工作区概要",
+        toolCallId: "call_read",
+        name: "file_read",
+        createdAt: offsetIso(-3455),
+      },
+      {
+        seq: 6,
+        id: "m-2e",
+        sessionId: "s-1",
+        taskId: "t-1",
+        role: "assistant",
+        content:
+          "## 工作区概览\n\n已扫描工作区，共 3 个文件：\n\n- **工作区概要.md** — 项目摘要\n- **notes/todo.md** — 待办事项\n- **data/sales.csv** — 示例销售数据",
+        createdAt: offsetIso(-3420),
+      },
+    ],
+    "s-2": [
+      {
+        seq: 1,
+        id: "m-3",
+        sessionId: "s-2",
+        role: "user",
+        content: "帮我写一份本周周报。",
+        createdAt: offsetIso(-86000),
+      },
+      {
+        seq: 2,
+        id: "m-4",
+        sessionId: "s-2",
+        role: "assistant",
+        content: "本周完成了工作区初始化与模型接入，下周计划补充自动化测试。",
+        createdAt: offsetIso(-85900),
+      },
+    ],
+  };
+
+  const steps: TaskStep[] = [
+    {
+      seq: 1,
+      id: "st-1",
+      taskId: "t-1",
+      sessionId: "s-1",
+      kind: "tool",
+      name: "file_list",
+      status: "completed",
+      detail: { path: "." },
+      output: "共 3 个文件",
+      createdAt: offsetIso(-3490),
+    },
+    {
+      seq: 2,
+      id: "st-2",
+      taskId: "t-1",
+      sessionId: "s-1",
+      kind: "tool",
+      name: "file_read",
+      status: "completed",
+      detail: { path: "工作区概要.md" },
+      output: "# 工作区概要",
+      createdAt: offsetIso(-3460),
+    },
+  ];
+
+  const modelProviders: ModelProvider[] = [
+    {
+      id: "mp-1",
+      name: "演示模型服务",
+      apiType: "chat_completions",
+      baseUrl: "https://api.openai.com/v1",
+      hasApiKey: true,
+      apiKeyHint: "••••mock",
+      modelIds: ["mock-model", "mock-model-mini"],
+      modelNames: {},
+      modelConfigs: {
+        "mock-model": {
+          contextWindows: ["200K", "400K", "600K", "800K", "1M"],
+          defaultContextWindow: "200K",
+          capabilities: ["vision", "thinking"],
+          thinkingEfforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
+          thinkingEffort: "high",
+        },
+        "mock-model-mini": {
+          contextWindows: ["200K", "400K"],
+          defaultContextWindow: "200K",
+          capabilities: ["thinking"],
+          thinkingEfforts: ["low", "medium", "high"],
+          thinkingEffort: "medium",
+        },
+      },
+      createdAt: offsetIso(-90000),
+      updatedAt: offsetIso(-90000),
+    },
+  ];
+
+  return {
+    workspaces: [workspace],
+    activeWorkspaceId: WORKSPACE_ID,
+    modelProviders,
+    settings: {
+      baseUrl: "https://api.openai.com/v1",
+      model: "mock-model",
+      modelDisplayName: "mock-model",
+      activeProviderId: "mp-1",
+      hasApiKey: true,
+      apiKeyHint: "••••mock",
+      maxIterations: 12,
+      approvalMode: "ask",
+      webSearchEnabled: false,
+      webSearchProvider: "exa",
+      webSearchApiKeyHints: {},
+      configured: true,
+    },
+    sessions: [session1, session2],
+    messages,
+    tasks: {
+      "s-1": [
+        {
+          id: "t-1",
+          sessionId: "s-1",
+          title: "整理工作区资料",
+          status: "completed",
+          error: null,
+          model: "mock-model",
+          inputTokens: 2400,
+          outputTokens: 72,
+          cachedTokens: 1200,
+          reasoningTokens: 0,
+          generationMs: 500,
+          createdAt: offsetIso(-3500),
+          finishedAt: offsetIso(-3400),
+          steps,
+        },
+      ],
+      "s-2": [],
+    },
+    artifacts: {
+      "s-1": [
+        {
+          id: "a-1",
+          sessionId: "s-1",
+          taskId: "t-1",
+          name: "工作区概要.md",
+          path: `${WORKSPACE}/工作区概要.md`,
+          relativePath: "工作区概要.md",
+          size: 128,
+          mime: "text/markdown",
+          createdAt: offsetIso(-3400),
+        },
+      ],
+      "s-2": [],
+    },
+    audit: {
+      "s-1": [
+        {
+          seq: 1,
+          id: "aud-1",
+          sessionId: "s-1",
+          taskId: "t-1",
+          tool: "terminal_run",
+          command: "ls -la",
+          cwd: WORKSPACE,
+          decision: "allowed",
+          exitCode: 0,
+          durationMs: 42,
+          outputPreview: "total 24",
+          createdAt: offsetIso(-3480),
+        },
+      ],
+      "s-2": [],
+    },
+    files,
+    approvals: [],
+    gitBranches: {
+      [WORKSPACE_ID]: { current: "master", branches: ["master", "feature/composer-ui"] },
+    },
+    calls: [],
+  };
+}
+
+function listDirectory(files: Record<string, string>, dirPath: string): WorkspaceListing {
+  const normalized = dirPath.replace(/\/+$/, "");
+  const prefix = normalized ? `${normalized}/` : "";
+  const dirs = new Set<string>();
+  const entries: WorkspaceEntry[] = [];
+  for (const [filePath, content] of Object.entries(files)) {
+    if (!filePath.startsWith(prefix)) continue;
+    const rest = filePath.slice(prefix.length);
+    if (!rest) continue;
+    const slash = rest.indexOf("/");
+    if (slash === -1) {
+      entries.push({ name: rest, path: prefix + rest, kind: "file", size: content.length });
+    } else {
+      const dirName = rest.slice(0, slash);
+      if (!dirs.has(dirName)) {
+        dirs.add(dirName);
+        entries.push({ name: dirName, path: prefix + dirName, kind: "dir", size: null });
+      }
+    }
+  }
+  entries.sort((a, b) =>
+    a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "dir" ? -1 : 1,
+  );
+  return { path: dirPath, entries };
+}
+
+export function installTauriMock(): void {
+  const state = createInitialState();
+  let sequence = 100;
+  const nextId = (prefix: string) => `${prefix}-${++sequence}`;
+  const mockTerminals = new Map<string, { cwd: string; buffer: string }>();
+  const emitTerminalOutput = (id: string, data: string) =>
+    window.setTimeout(() => {
+      if (mockTerminals.has(id)) void emit("terminal-output", { id, data });
+    }, 0);
+
+  const requireSession = (sessionId: string): Session => {
+    const session = state.sessions.find((item) => item.id === sessionId);
+    if (!session) throw new Error(`会话不存在：${sessionId}`);
+    return session;
+  };
+
+  const saveSession = (session: Session) => {
+    const index = state.sessions.findIndex((item) => item.id === session.id);
+    if (index === -1) state.sessions.push(session);
+    else state.sessions[index] = session;
+  };
+
+  const saveTask = (task: Task) => {
+    const list = (state.tasks[task.sessionId] ??= []);
+    const index = list.findIndex((item) => item.id === task.id);
+    if (index === -1) list.push(task);
+    else list[index] = task;
+  };
+
+  const emitAgentEvent = (event: AgentEvent) => emit("agent-event", event);
+
+  const requestApproval = (request: Omit<MockApproval, "approved">) => {
+    if (!state.approvals.some((item) => item.approvalId === request.approvalId)) {
+      state.approvals.push({ ...request });
+    }
+    return emitAgentEvent({ type: "approvalRequested", ...request });
+  };
+
+  const pendingReplies = new Map<string, number[]>();
+
+  const scheduleReply = (
+    session: Session,
+    userMessage: Message,
+    task: Task,
+    assistantMessageId: string,
+  ) => {
+    const sessionId = session.id;
+    const echo = userMessage.content.slice(0, 24);
+    const fullReply = `好的，我来处理「${echo}」。\n\n这是本地模拟回复，用于验证流式输出、任务状态与消息落库流程。`;
+    const timers: number[] = [];
+    pendingReplies.set(task.id, timers);
+
+    timers.push(
+      window.setTimeout(() => {
+        void emitAgentEvent({
+          type: "assistantDelta",
+          sessionId,
+          taskId: task.id,
+          messageId: assistantMessageId,
+          delta: "好的，我来处理",
+        });
+      }, 120),
+    );
+
+    timers.push(
+      window.setTimeout(() => {
+        void emitAgentEvent({
+          type: "assistantDelta",
+          sessionId,
+          taskId: task.id,
+          messageId: assistantMessageId,
+          delta: `「${echo}」。`,
+        });
+      }, 240),
+    );
+
+    timers.push(
+      window.setTimeout(() => {
+        pendingReplies.delete(task.id);
+        const now = new Date().toISOString();
+        const assistantMessage: Message = {
+          seq: (state.messages[sessionId]?.length ?? 0) + 1,
+          id: assistantMessageId,
+          sessionId,
+          taskId: task.id,
+          role: "assistant",
+          content: fullReply,
+          createdAt: now,
+        };
+        (state.messages[sessionId] ??= []).push(assistantMessage);
+        const finishedTask: Task = {
+          ...task,
+          status: "completed",
+          finishedAt: now,
+          inputTokens: 1200,
+          outputTokens: 64,
+          cachedTokens: 900,
+          reasoningTokens: 0,
+          generationMs: 500,
+        };
+        saveTask(finishedTask);
+        const updatedSession = { ...session, updatedAt: now };
+        saveSession(updatedSession);
+
+        void emitAgentEvent({ type: "messageCreated", message: assistantMessage });
+        void emitAgentEvent({ type: "taskUpdated", task: finishedTask });
+        void emitAgentEvent({ type: "sessionUpdated", session: updatedSession });
+        void emitAgentEvent({
+          type: "runFinished",
+          sessionId,
+          taskId: task.id,
+          status: "completed",
+          error: null,
+        });
+      }, 420),
+    );
+  };
+
+  const syncActiveModelSettings = (): PublicSettings => {
+    const current = state.settings;
+    const activeProvider =
+      state.modelProviders.find(
+        (provider) =>
+          provider.id === current.activeProviderId && provider.modelIds.includes(current.model),
+      ) ??
+      state.modelProviders.find((provider) => provider.modelIds.includes(current.model)) ??
+      state.modelProviders[0];
+    if (!activeProvider) {
+      state.settings = {
+        ...current,
+        activeProviderId: null,
+        model: "",
+        modelDisplayName: "",
+        baseUrl: "",
+        hasApiKey: false,
+        apiKeyHint: null,
+        configured: false,
+      };
+    } else {
+      const model =
+        activeProvider.id === current.activeProviderId &&
+        activeProvider.modelIds.includes(current.model)
+          ? current.model
+          : (activeProvider.modelIds[0] ?? "");
+      state.settings = {
+        ...current,
+        activeProviderId: activeProvider.id,
+        model,
+        modelDisplayName: activeProvider.modelNames[model]?.trim() || model,
+        baseUrl: activeProvider.baseUrl,
+        hasApiKey: activeProvider.hasApiKey,
+        apiKeyHint: activeProvider.apiKeyHint ?? null,
+        configured: model.length > 0,
+      };
+    }
+    return { ...state.settings };
+  };
+
+  const str = (value: unknown): string => (typeof value === "string" ? value : "");
+
+  const handleCommand = (cmd: string, args: Record<string, unknown>): unknown => {
+    switch (cmd) {
+      case "get_bootstrap": {
+        const bootstrap: Bootstrap = {
+          appVersion: "0.1.0",
+          workspaces: [...state.workspaces],
+          activeWorkspaceId: state.activeWorkspaceId,
+          dbPath: "/Users/demo/Library/Application Support/com.openwork.desktop/openwork.sqlite3",
+          settings: { ...state.settings },
+          tools: TOOLS,
+          skills: [],
+        };
+        return bootstrap;
+      }
+      case "list_sessions":
+        return [...state.sessions];
+      case "create_session": {
+        const workspaceId = str(args.workspaceId) || null;
+        if (workspaceId && !state.workspaces.some((workspace) => workspace.id === workspaceId)) {
+          throw new Error("工作区不存在");
+        }
+        const now = new Date().toISOString();
+        const session: Session = {
+          id: nextId("s"),
+          title: str(args.title) || "新会话",
+          workspaceId,
+          pinned: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        state.sessions.unshift(session);
+        state.messages[session.id] = [];
+        state.tasks[session.id] = [];
+        state.artifacts[session.id] = [];
+        state.audit[session.id] = [];
+        return session;
+      }
+      case "open_session": {
+        const sessionId = str(args.sessionId);
+        const session = requireSession(sessionId);
+        const detail: SessionDetail = {
+          session,
+          messages: state.messages[sessionId] ?? [],
+          tasks: state.tasks[sessionId] ?? [],
+          artifacts: state.artifacts[sessionId] ?? [],
+          audit: state.audit[sessionId] ?? [],
+        };
+        return detail;
+      }
+      case "rename_session": {
+        const sessionId = str(args.sessionId);
+        const session = requireSession(sessionId);
+        const updated: Session = {
+          ...session,
+          title: str(args.title),
+          updatedAt: new Date().toISOString(),
+        };
+        saveSession(updated);
+        return updated;
+      }
+      case "set_session_pinned": {
+        const sessionId = str(args.sessionId);
+        const session = requireSession(sessionId);
+        const updated: Session = { ...session, pinned: args.pinned === true };
+        saveSession(updated);
+        return updated;
+      }
+      case "delete_session": {
+        const sessionId = str(args.sessionId);
+        state.sessions = state.sessions.filter((item) => item.id !== sessionId);
+        delete state.messages[sessionId];
+        delete state.tasks[sessionId];
+        delete state.artifacts[sessionId];
+        delete state.audit[sessionId];
+        return null;
+      }
+      case "compress_session": {
+        const sessionId = str(args.sessionId);
+        const session = requireSession(sessionId);
+        if (
+          (state.tasks[sessionId] ?? []).some(
+            (task) => task.status === "running" || task.status === "waiting_approval",
+          )
+        ) {
+          throw new Error("当前会话还有任务正在运行，请等待完成后再压缩");
+        }
+        const cutoff = session.contextCutoffSeq ?? 0;
+        const pending = (state.messages[sessionId] ?? []).filter((message) => message.seq > cutoff);
+        if (pending.length === 0) {
+          throw new Error(cutoff > 0 ? "当前上下文已是最新压缩状态" : "当前对话为空，无需压缩");
+        }
+        const updated: Session = {
+          ...session,
+          contextSummary: "此前对话的模拟压缩摘要",
+          contextCutoffSeq: Math.max(...pending.map((message) => message.seq)),
+          updatedAt: new Date().toISOString(),
+        };
+        saveSession(updated);
+        return updated;
+      }
+      case "send_message": {
+        const sessionId = str(args.sessionId);
+        const content = str(args.content);
+        const session = requireSession(sessionId);
+        const now = new Date().toISOString();
+        const untitled =
+          session.title.trim() === "" || session.title === "新对话" || session.title === "新会话";
+        const updatedSession: Session = {
+          ...session,
+          title: untitled ? content.trim().split(/\s+/).join(" ").slice(0, 24) || "新对话" : session.title,
+          updatedAt: now,
+        };
+        saveSession(updatedSession);
+
+        const messages = (state.messages[sessionId] ??= []);
+        const userMessage: Message = {
+          seq: messages.length + 1,
+          id: nextId("m"),
+          sessionId,
+          role: "user",
+          content,
+          createdAt: now,
+        };
+        messages.push(userMessage);
+
+        const task: Task = {
+          id: nextId("t"),
+          sessionId,
+          title: content.slice(0, 24),
+          status: "running",
+          error: null,
+          model: state.settings.modelDisplayName || state.settings.model || null,
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          reasoningTokens: 0,
+          generationMs: 0,
+          createdAt: now,
+          finishedAt: null,
+          steps: [],
+        };
+        saveTask(task);
+        void emitAgentEvent({ type: "taskUpdated", task });
+        scheduleReply(updatedSession, userMessage, task, nextId("m"));
+
+        const result: SendMessageResult = { session: updatedSession, message: userMessage, task };
+        return result;
+      }
+      case "cancel_task": {
+        const taskId = str(args.taskId);
+        const timers = pendingReplies.get(taskId);
+        if (!timers) return false;
+        for (const timer of timers) window.clearTimeout(timer);
+        pendingReplies.delete(taskId);
+        const sessionId =
+          Object.keys(state.tasks).find((id) =>
+            (state.tasks[id] ?? []).some((task) => task.id === taskId),
+          ) ?? "";
+        const task = (state.tasks[sessionId] ?? []).find((item) => item.id === taskId);
+        if (!task) return false;
+        const now = new Date().toISOString();
+        const cancelledTask: Task = {
+          ...task,
+          status: "cancelled",
+          finishedAt: now,
+          steps: task.steps.map((step) =>
+            step.status === "running" || step.status === "waiting_approval"
+              ? { ...step, status: "cancelled" }
+              : step,
+          ),
+        };
+        saveTask(cancelledTask);
+        state.approvals = state.approvals.filter((item) => item.taskId !== taskId);
+        void emitAgentEvent({ type: "taskUpdated", task: cancelledTask });
+        void emitAgentEvent({
+          type: "runFinished",
+          sessionId,
+          taskId,
+          status: "cancelled",
+          error: null,
+        });
+        return true;
+      }
+      case "respond_approval": {
+        const approvalId = str(args.approvalId);
+        const allow = args.allow === true;
+        const approval = state.approvals.find((item) => item.approvalId === approvalId);
+        if (!approval) {
+          void emitAgentEvent({
+            type: "approvalResolved",
+            approvalId,
+            sessionId: "",
+            taskId: "",
+            approved: allow,
+          });
+          return null;
+        }
+        approval.approved = allow;
+
+        const now = new Date().toISOString();
+        const task = (state.tasks[approval.sessionId] ?? []).find(
+          (item) => item.id === approval.taskId,
+        );
+        if (task) {
+          const steps = task.steps.map((step) =>
+            step.id === approval.stepId
+              ? {
+                  ...step,
+                  status: allow ? "completed" : "denied",
+                  output: allow ? "(模拟输出) 命令执行成功" : step.output,
+                }
+              : step,
+          );
+          const finishedTask: Task = { ...task, status: "completed", finishedAt: now, steps };
+          saveTask(finishedTask);
+
+          const auditList = (state.audit[approval.sessionId] ??= []);
+          const auditEntry: AuditEntry = {
+            seq: auditList.length + 1,
+            id: nextId("aud"),
+            sessionId: approval.sessionId,
+            taskId: approval.taskId,
+            tool: "terminal_run",
+            command: approval.command,
+            cwd: approval.cwd,
+            decision: allow ? "allowed" : "denied",
+            exitCode: allow ? 0 : null,
+            durationMs: allow ? 18 : null,
+            outputPreview: allow ? "(模拟输出) 命令执行成功" : null,
+            createdAt: now,
+          };
+          auditList.push(auditEntry);
+
+          void emitAgentEvent({
+            type: "approvalResolved",
+            approvalId,
+            sessionId: approval.sessionId,
+            taskId: approval.taskId,
+            approved: allow,
+          });
+          void emitAgentEvent({ type: "taskUpdated", task: finishedTask });
+          void emitAgentEvent({
+            type: "runFinished",
+            sessionId: approval.sessionId,
+            taskId: approval.taskId,
+            status: "completed",
+            error: null,
+          });
+        } else {
+          void emitAgentEvent({
+            type: "approvalResolved",
+            approvalId,
+            sessionId: approval.sessionId,
+            taskId: approval.taskId,
+            approved: allow,
+          });
+        }
+        return null;
+      }
+      case "save_settings": {
+        const input = (args.input ?? {}) as SettingsInput;
+        const webSearchApiKey = str(input.webSearchApiKey).trim();
+        const provider = (input.webSearchProvider ??
+          state.settings.webSearchProvider) as WebSearchProviderId;
+        const hints = { ...state.settings.webSearchApiKeyHints };
+        if (input.clearWebSearchApiKey) {
+          delete hints[provider];
+        } else if (webSearchApiKey) {
+          hints[provider] = `••••${webSearchApiKey.slice(-4)}`;
+        }
+        state.settings = {
+          ...state.settings,
+          maxIterations: input.maxIterations ?? state.settings.maxIterations,
+          approvalMode: input.approvalMode ?? state.settings.approvalMode,
+          webSearchEnabled: input.webSearchEnabled ?? state.settings.webSearchEnabled,
+          webSearchProvider: provider,
+          webSearchApiKeyHints: hints,
+        };
+        return { ...state.settings };
+      }
+      case "list_model_providers":
+        return state.modelProviders.map((provider) => ({ ...provider }));
+      case "list_mcp_servers":
+        return [];
+      case "save_mcp_server": {
+        const input = (args.input ?? {}) as Record<string, unknown>;
+        const now = new Date().toISOString();
+        const transport = str(input.transport) || "stdio";
+        return {
+          id: str(input.id) || nextId("mcp"),
+          name: str(input.name),
+          transport,
+          command: str(input.command),
+          args: Array.isArray(input.args) ? input.args.map(str) : [],
+          env: (input.env as Record<string, string>) ?? {},
+          url: str(input.url),
+          headers: (input.headers as Record<string, string>) ?? {},
+          enabled: input.enabled === undefined ? true : Boolean(input.enabled),
+          approvalPolicy: str(input.approvalPolicy) || "ask",
+          disabledTools: Array.isArray(input.disabledTools)
+            ? input.disabledTools.map(str)
+            : [],
+          createdAt: now,
+          updatedAt: now,
+          status: "connected",
+          lastError: null,
+          tools: [],
+        };
+      }
+      case "delete_mcp_server":
+        return null;
+      case "reconnect_mcp_server":
+        throw new Error("MCP 服务不存在或已被删除");
+      case "test_mcp_server":
+        return [];
+      case "list_skills":
+        return [];
+      case "set_skill_enabled":
+        return [];
+      case "open_skills_dir":
+        return null;
+      case "import_skills":
+        return { imported: [], skipped: [], errors: [] };
+      case "verify_model_provider": {
+        const input = (args.input ?? {}) as VerifyModelProviderInput;
+        const baseUrl = str(input.baseUrl).trim().replace(/\/+$/, "");
+        if (!/^https?:\/\//.test(baseUrl)) {
+          throw new Error("Base URL 需要以 http:// 或 https:// 开头");
+        }
+        const modelIds = (input.modelIds ?? []).map(str).filter(Boolean);
+        if (modelIds.length === 0) {
+          throw new Error("请至少选择一个 Model ID");
+        }
+        if (baseUrl.includes("invalid") || baseUrl.includes("unreachable")) {
+          throw new Error(`无法连接模型服务（${baseUrl}/models）：连接失败`);
+        }
+        if (str(input.apiKey) === "bad-key") {
+          throw new Error("连通性验证失败（HTTP 401）：API Key 无效，请检查 API Key");
+        }
+        return null;
+      }
+      case "fetch_provider_models": {
+        const input = (args.input ?? {}) as FetchModelsInput;
+        const baseUrl = str(input.baseUrl).trim();
+        if (!/^https?:\/\//.test(baseUrl)) {
+          throw new Error("Base URL 需要以 http:// 或 https:// 开头");
+        }
+        if (str(input.providerId) === "fail" || baseUrl.includes("invalid")) {
+          throw new Error("获取模型列表失败（HTTP 404）：模型列表接口不可用");
+        }
+        return input.apiType === "anthropic_messages"
+          ? ["claude-haiku-4-5", "claude-opus-4-1", "claude-sonnet-4-5"]
+          : ["deepseek-chat", "gpt-4o", "gpt-4o-mini", "qwen3.8-max"];
+      }
+      case "save_model_provider": {
+        const input = (args.input ?? {}) as ModelProviderInput;
+        const baseUrl = str(input.baseUrl)
+          .trim()
+          .replace(/\/+$/, "");
+        if (!/^https?:\/\//.test(baseUrl)) {
+          throw new Error("Base URL 需要以 http:// 或 https:// 开头");
+        }
+        if (
+          input.apiType !== "chat_completions" &&
+          input.apiType !== "responses" &&
+          input.apiType !== "anthropic_messages"
+        ) {
+          throw new Error("不支持的 API 类型");
+        }
+        const modelIds = (input.modelIds ?? [])
+          .map((modelId) => str(modelId).trim())
+          .filter((modelId, index, list) => modelId.length > 0 && list.indexOf(modelId) === index);
+        if (modelIds.length === 0) throw new Error("请至少添加一个 Model ID");
+        const modelNamesInput = input.modelNames ?? {};
+        const modelNames: Record<string, string> = {};
+        for (const modelId of modelIds) {
+          const name = str(modelNamesInput[modelId]).trim();
+          if (name) modelNames[modelId] = name;
+        }
+        const modelConfigsInput = input.modelConfigs ?? {};
+        const modelConfigs: Record<string, ModelConfig> = {};
+        for (const modelId of modelIds) {
+          const config = modelConfigsInput[modelId];
+          if (!config) continue;
+          modelConfigs[modelId] = resolveModelConfig(config);
+        }
+        const now = new Date().toISOString();
+        const apiKey = str(input.apiKey).trim();
+        const name = str(input.name).trim() || "自定义模型";
+        const existingIndex = input.id
+          ? state.modelProviders.findIndex((provider) => provider.id === input.id)
+          : -1;
+        if (existingIndex >= 0) {
+          const previous = state.modelProviders[existingIndex];
+          const hasApiKey = input.clearApiKey ? false : apiKey ? true : previous.hasApiKey;
+          const apiKeyHint = input.clearApiKey
+            ? null
+            : apiKey
+              ? `••••${apiKey.slice(-4)}`
+              : (previous.apiKeyHint ?? null);
+          state.modelProviders[existingIndex] = {
+            ...previous,
+            name,
+            apiType: input.apiType,
+            baseUrl,
+            hasApiKey,
+            apiKeyHint,
+            modelIds,
+            modelNames,
+            modelConfigs,
+            updatedAt: now,
+          };
+          return syncActiveModelSettings();
+        }
+        const provider: ModelProvider = {
+          id: nextId("mp"),
+          name,
+          apiType: input.apiType,
+          baseUrl,
+          hasApiKey: Boolean(apiKey),
+          apiKeyHint: apiKey ? `••••${apiKey.slice(-4)}` : null,
+          modelIds,
+          modelNames,
+          modelConfigs,
+          createdAt: now,
+          updatedAt: now,
+        };
+        state.modelProviders.push(provider);
+        state.settings = {
+          ...state.settings,
+          activeProviderId: provider.id,
+          model: modelIds[0],
+        };
+        return syncActiveModelSettings();
+      }
+      case "delete_model_provider": {
+        const providerId = str(args.providerId);
+        state.modelProviders = state.modelProviders.filter(
+          (provider) => provider.id !== providerId,
+        );
+        return syncActiveModelSettings();
+      }
+      case "set_active_model": {
+        const providerId = str(args.providerId);
+        const modelId = str(args.modelId);
+        const provider = state.modelProviders.find((item) => item.id === providerId);
+        if (!provider) throw new Error("模型配置不存在或已被删除");
+        if (!provider.modelIds.includes(modelId)) throw new Error("该 Model ID 不在当前配置中");
+        state.settings = { ...state.settings, activeProviderId: providerId, model: modelId };
+        return syncActiveModelSettings();
+      }
+      case "set_approval_mode": {
+        const mode = str(args.mode);
+        if (mode !== "ask" && mode !== "auto" && mode !== "full") {
+          throw new Error("未知的权限模式");
+        }
+        state.settings = { ...state.settings, approvalMode: mode };
+        return mode;
+      }
+      case "create_workspace": {
+        const input = (args.input ?? {}) as CreateWorkspaceInput;
+        const name = str(input.name).trim();
+        const folders = Array.isArray(input.folders) ? input.folders.map(str).filter(Boolean) : [];
+        if (!name) throw new Error("工作区名称不能为空");
+        if (folders.length === 0) throw new Error("请至少添加一个文件夹");
+        const now = new Date().toISOString();
+        const workspace: Workspace = {
+          id: nextId("ws"),
+          name,
+          folders,
+          icon: str(input.icon) || "folder",
+          color: str(input.color) || "#1b5c4b",
+          pinned: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        state.workspaces.push(workspace);
+        state.activeWorkspaceId = workspace.id;
+        return workspace;
+      }
+      case "update_workspace": {
+        const input = (args.input ?? {}) as UpdateWorkspaceInput;
+        const workspace = state.workspaces.find((item) => item.id === input.id);
+        if (!workspace) throw new Error("工作区不存在");
+        const name = str(input.name).trim();
+        if (!name) throw new Error("工作区名称不能为空");
+        const folders = Array.isArray(input.folders) ? input.folders.map(str).filter(Boolean) : [];
+        if (folders.length === 0) throw new Error("请至少添加一个文件夹");
+        const updated: Workspace = {
+          ...workspace,
+          name,
+          folders,
+          icon: str(input.icon) || workspace.icon,
+          color: str(input.color) || workspace.color,
+          updatedAt: new Date().toISOString(),
+        };
+        state.workspaces = state.workspaces.map((item) =>
+          item.id === updated.id ? updated : item,
+        );
+        return updated;
+      }
+      case "set_workspace_pinned": {
+        const workspaceId = str(args.workspaceId);
+        const workspace = state.workspaces.find((item) => item.id === workspaceId);
+        if (!workspace) throw new Error("工作区不存在");
+        const updated: Workspace = { ...workspace, pinned: args.pinned === true };
+        state.workspaces = state.workspaces.map((item) =>
+          item.id === updated.id ? updated : item,
+        );
+        return updated;
+      }
+      case "delete_workspace": {
+        const workspaceId = str(args.workspaceId);
+        if (!state.workspaces.some((item) => item.id === workspaceId)) {
+          throw new Error("工作区不存在");
+        }
+        state.workspaces = state.workspaces.filter((item) => item.id !== workspaceId);
+        state.sessions = state.sessions.map((session) =>
+          session.workspaceId === workspaceId ? { ...session, workspaceId: null } : session,
+        );
+        if (state.activeWorkspaceId === workspaceId) {
+          state.activeWorkspaceId = state.workspaces[0]?.id ?? null;
+        }
+        return null;
+      }
+      case "set_active_workspace": {
+        const workspaceId = str(args.workspaceId);
+        const workspace = state.workspaces.find((item) => item.id === workspaceId);
+        if (!workspace) throw new Error("工作区不存在");
+        state.activeWorkspaceId = workspace.id;
+        return workspace;
+      }
+      case "git_repo_info": {
+        const workspaceId = str(args.workspaceId);
+        const workspace = state.workspaces.find((item) => item.id === workspaceId);
+        if (!workspace) throw new Error("工作区不存在");
+        const branches = (state.gitBranches[workspaceId] ??= {
+          current: "master",
+          branches: ["master"],
+        });
+        const info: GitBranchInfo = {
+          isRepo: true,
+          current: branches.current,
+          branches: branches.branches,
+        };
+        return info;
+      }
+      case "git_checkout_branch": {
+        const workspaceId = str(args.workspaceId);
+        const branch = str(args.branch).trim();
+        const workspace = state.workspaces.find((item) => item.id === workspaceId);
+        if (!workspace) throw new Error("工作区不存在");
+        const branches = (state.gitBranches[workspaceId] ??= {
+          current: "master",
+          branches: ["master"],
+        });
+        if (!branches.branches.includes(branch)) throw new Error(`本地分支不存在：${branch}`);
+        branches.current = branch;
+        const info: GitBranchInfo = {
+          isRepo: true,
+          current: branches.current,
+          branches: branches.branches,
+        };
+        return info;
+      }
+      case "search_messages": {
+        const query = str(args.query).trim().toLowerCase();
+        const limit = typeof args.limit === "number" ? args.limit : 20;
+        const hits: SearchHit[] = [];
+        for (const session of state.sessions) {
+          for (const message of state.messages[session.id] ?? []) {
+            if (!query || !message.content.toLowerCase().includes(query)) continue;
+            const index = message.content.toLowerCase().indexOf(query);
+            hits.push({
+              sessionId: session.id,
+              sessionTitle: session.title,
+              messageId: message.id,
+              snippet: message.content.slice(Math.max(0, index - 12), index + 60),
+              createdAt: message.createdAt,
+            });
+            if (hits.length >= limit) return hits;
+          }
+        }
+        return hits;
+      }
+      case "list_artifacts":
+        return state.artifacts[str(args.sessionId)] ?? [];
+      case "list_tasks":
+        return state.tasks[str(args.sessionId)] ?? [];
+      case "list_audit":
+        return state.audit[str(args.sessionId)] ?? [];
+      case "list_workspace_dir": {
+        const path = str(args.path);
+        return listDirectory(state.files, path);
+      }
+      case "read_workspace_file": {
+        const path = str(args.path);
+        const content = state.files[path];
+        if (content === undefined) throw new Error(`文件不存在：${path}`);
+        const file: WorkspaceFile = { path, content, size: content.length };
+        return file;
+      }
+      case "write_workspace_file": {
+        const path = str(args.path);
+        const content = str(args.content);
+        if (state.files[path] === undefined) throw new Error(`文件不存在：${path}`);
+        state.files[path] = content;
+        const result: WorkspaceWriteResult = { path, size: content.length };
+        return result;
+      }
+      case "create_workspace_file": {
+        const path = str(args.path);
+        if (state.files[path] !== undefined) throw new Error(`文件已存在：${path}`);
+        state.files[path] = "";
+        const result: WorkspaceWriteResult = { path, size: 0 };
+        return result;
+      }
+      case "open_workspace_file":
+      case "open_workspace_in": {
+        if (cmd === "open_workspace_in") {
+          const workspaceId = str(args.workspaceId);
+          const target = str(args.target);
+          if (!state.workspaces.some((item) => item.id === workspaceId)) {
+            throw new Error("工作区不存在");
+          }
+          if (target !== "finder" && target !== "terminal") {
+            throw new Error(`不支持的打开方式：${target}`);
+          }
+        }
+        return null;
+      }
+      case "open_artifact":
+      case "reveal_artifact":
+      case "open_external":
+      case "browser_open":
+      case "browser_set_bounds":
+      case "browser_history":
+      case "browser_close":
+        return null;
+      case "terminal_create": {
+        const workspaceId = str(args.workspaceId) || state.activeWorkspaceId;
+        const workspace =
+          state.workspaces.find((item) => item.id === workspaceId) ?? state.workspaces[0];
+        const cwd = workspace?.folders[0] ?? "/Users/demo";
+        const id = nextId("term");
+        mockTerminals.set(id, { cwd, buffer: "" });
+        const name = cwd.split("/").filter(Boolean).pop() ?? "workspace";
+        window.setTimeout(() => {
+          if (!mockTerminals.has(id)) return;
+          void emit("terminal-output", {
+            id,
+            data: `\x1b[32mdemo@Mac\x1b[0m \x1b[34m${name}\x1b[0m % `,
+          });
+        }, 30);
+        return { id, cwd, shell: "/bin/zsh" };
+      }
+      case "terminal_write": {
+        const id = str(args.id);
+        const data = str(args.data);
+        const session = mockTerminals.get(id);
+        if (!session) throw new Error("终端会话不存在或已关闭");
+        let output = "";
+        for (const char of data) {
+          if (char === "\r") {
+            const command = session.buffer.trim();
+            session.buffer = "";
+            output += "\r\n";
+            if (command) output += `mock: ${command}\r\n`;
+            output += "$ ";
+          } else if (char === "\u007f") {
+            if (session.buffer) {
+              session.buffer = session.buffer.slice(0, -1);
+              output += "\b \b";
+            }
+          } else if (char === "\u0003") {
+            session.buffer = "";
+            output += "^C\r\n$ ";
+          } else {
+            session.buffer += char;
+            output += char;
+          }
+        }
+        if (output) emitTerminalOutput(id, output);
+        return null;
+      }
+      case "terminal_resize":
+        return null;
+      case "terminal_kill": {
+        const id = str(args.id);
+        mockTerminals.delete(id);
+        void emit("terminal-exit", { id });
+        return null;
+      }
+      case "plugin:dialog|open": {
+        const options = (args.options ?? args) as { directory?: boolean; multiple?: boolean };
+        if (options.directory) {
+          return options.multiple ? ["/Users/demo/project-a"] : "/Users/demo/project-a";
+        }
+        return null;
+      }
+      default:
+        throw new Error(`未模拟的 Tauri 命令：${cmd}`);
+    }
+  };
+
+  mockIPC(
+    (cmd, payload) => {
+      const args = (payload ?? {}) as Record<string, unknown>;
+      state.calls.push({ command: cmd, args });
+      return handleCommand(cmd, args);
+    },
+    { shouldMockEvents: true },
+  );
+
+  window.__openworkMock = { state, emitEvent: emitAgentEvent, requestApproval };
+}

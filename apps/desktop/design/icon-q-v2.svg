@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.6" y2="1">
+      <stop offset="0" stop-color="#2a7f66"/>
+      <stop offset="1" stop-color="#1b5c4b"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0" stop-color="#fffdf8"/>
+      <stop offset="1" stop-color="#f1ead9"/>
+    </linearGradient>
+    <radialGradient id="gold" cx="0.35" cy="0.3" r="0.8">
+      <stop offset="0" stop-color="#ffe2a8"/>
+      <stop offset="1" stop-color="#e7b569"/>
+    </radialGradient>
+    <radialGradient id="blush" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#f7a8a0" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#f7a8a0" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="leaf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5cc39d"/>
+      <stop offset="1" stop-color="#2f8a6c"/>
+    </linearGradient>
+  </defs>
+
+  <!-- tile -->
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+  <rect x="20" y="20" width="472" height="472" rx="100" fill="none" stroke="#ffffff" stroke-opacity="0.12" stroke-width="6"/>
+
+  <!-- ground shadow -->
+  <ellipse cx="256" cy="440" rx="126" ry="20" fill="#0d392e" opacity="0.45"/>
+
+  <!-- ahoge sprout: leaves + golden bobble -->
+  <path d="M238 150 C 232 104, 250 78, 282 66" fill="none" stroke="#0f352b" stroke-width="26" stroke-linecap="round"/>
+  <path d="M238 150 C 232 104, 250 78, 282 66" fill="none" stroke="#4bb08d" stroke-width="13" stroke-linecap="round"/>
+  <path d="M246 112 C 218 96, 190 98, 172 114 C 194 132, 224 132, 246 112 Z" fill="#0f352b"/>
+  <path d="M246 112 C 218 96, 190 98, 172 114 C 194 132, 224 132, 246 112 Z" fill="url(#leaf)"/>
+  <path d="M226 112 C 208 108, 196 110, 186 114" fill="none" stroke="#2a7a60" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="312" cy="64" r="34" fill="#0f352b"/>
+  <circle cx="312" cy="64" r="26" fill="url(#gold)"/>
+  <ellipse cx="304" cy="54" rx="9" ry="6" fill="#ffffff" opacity="0.7" transform="rotate(-25 304 54)"/>
+
+  <!-- waving left arm -->
+  <g transform="rotate(-36 116 250)">
+    <rect x="86" y="196" width="58" height="104" rx="29" fill="#0f352b"/>
+    <rect x="93" y="203" width="44" height="90" rx="22" fill="url(#paper)"/>
+  </g>
+
+  <!-- body group -->
+  <g transform="rotate(4 256 286)">
+    <!-- right arm resting -->
+    <g transform="rotate(-28 398 322)">
+      <rect x="366" y="286" width="60" height="96" rx="30" fill="#0f352b"/>
+      <rect x="373" y="293" width="46" height="82" rx="23" fill="url(#paper)"/>
+    </g>
+
+    <!-- card body -->
+    <rect x="136" y="146" width="240" height="282" rx="64" fill="#0f352b"/>
+    <rect x="149" y="159" width="214" height="256" rx="52" fill="url(#paper)"/>
+    <!-- top highlight -->
+    <path d="M176 182 C 198 168, 308 166, 336 182" fill="none" stroke="#ffffff" stroke-width="12" stroke-linecap="round" opacity="0.9"/>
+
+    <!-- eyebrows -->
+    <path d="M196 214 Q 214 202 232 210" fill="none" stroke="#12392e" stroke-width="9" stroke-linecap="round"/>
+    <path d="M280 210 Q 298 202 316 214" fill="none" stroke="#12392e" stroke-width="9" stroke-linecap="round"/>
+
+    <!-- blush -->
+    <ellipse cx="180" cy="338" rx="26" ry="17" fill="url(#blush)"/>
+    <ellipse cx="332" cy="338" rx="26" ry="17" fill="url(#blush)"/>
+
+    <!-- eyes -->
+    <ellipse cx="214" cy="282" rx="25" ry="30" fill="#12392e"/>
+    <ellipse cx="298" cy="282" rx="25" ry="30" fill="#12392e"/>
+    <circle cx="205" cy="270" r="9" fill="#ffffff"/>
+    <circle cx="289" cy="270" r="9" fill="#ffffff"/>
+    <path d="M226 292 l 3 7 l 7 3 l -7 3 l -3 7 l -3 -7 l -7 -3 l 7 -3 Z" fill="#ffffff" opacity="0.95"/>
+    <path d="M310 292 l 3 7 l 7 3 l -7 3 l -3 7 l -3 -7 l -7 -3 l 7 -3 Z" fill="#ffffff" opacity="0.95"/>
+
+    <!-- open happy smile -->
+    <path d="M234 328 Q 256 330 278 328 Q 274 362 256 362 Q 238 362 234 328 Z" fill="#12392e"/>
+    <path d="M242 348 Q 256 362 270 348 Q 256 354 242 348 Z" fill="#f08a86"/>
+  </g>
+
+  <!-- little sparkle -->
+  <path d="M420 176 l 7 18 l 18 7 l -18 7 l -7 18 l -7 -18 l -18 -7 l 18 -7 Z" fill="#ffe2a8" opacity="0.9"/>
+</svg>

@@ -29,6 +29,7 @@
   --animate-fade-up: fade-up 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
   --animate-fade-in: fade-in 0.18s ease-out both;
   --animate-scale-in: scale-in 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-signal-pulse: signal-pulse 2.8s ease-in-out infinite;
 }
 
 @keyframes fade-up {
@@ -86,6 +87,30 @@
   }
 }
 
+@keyframes grid-dot-pulse {
+  0%,
+  100% {
+    opacity: 0.18;
+    transform: scale(0.75);
+  }
+  35% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes signal-pulse {
+  0%,
+  100% {
+    opacity: 0.5;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.08;
+    transform: scale(1.9);
+  }
+}
+
 @layer base {
   html,
   body,
@@ -130,6 +155,20 @@
 }
 
 @layer utilities {
+  .empty-grid {
+    background-image: radial-gradient(rgba(31, 30, 27, 0.07) 1px, transparent 1px);
+    background-size: 20px 20px;
+    -webkit-mask-image: radial-gradient(ellipse 62% 55% at 50% 46%, #000 10%, transparent 100%);
+    mask-image: radial-gradient(ellipse 62% 55% at 50% 46%, #000 10%, transparent 100%);
+  }
+
+  .greeting-sheen {
+    background: linear-gradient(90deg, var(--color-ink) 35%, var(--color-brand) 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
   .scroll-thin {
     scrollbar-width: thin;
     scrollbar-color: rgba(116, 111, 102, 0.28) transparent;
@@ -351,7 +390,59 @@
   animation-delay: 0.32s;
 }
 
+.running-grid-dot {
+  animation: grid-dot-pulse 1.2s ease-in-out infinite;
+}
+
 .drag-none {
   -webkit-user-drag: none;
   user-select: none;
+}
+
+/* ---------- Context window range slider ---------- */
+
+.context-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 20px;
+  background: transparent;
+  outline: none;
+}
+
+.context-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--color-line);
+}
+
+.context-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 999px;
+  border: 2px solid #ffffff;
+  background: var(--color-brand);
+  box-shadow: 0 1px 4px rgba(20, 18, 14, 0.28);
+}
+
+.context-range:disabled::-webkit-slider-thumb {
+  background: var(--color-faint);
+  box-shadow: none;
+}
+
+.context-range::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--color-line);
+}
+
+.context-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 2px solid #ffffff;
+  background: var(--color-brand);
+  box-shadow: 0 1px 4px rgba(20, 18, 14, 0.28);
 }
