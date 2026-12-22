@@ -60,10 +60,12 @@ interface AppStore {
   workspaceDialogOpen: boolean;
   editingWorkspaceId: string | null;
   rightPanelOpen: boolean;
-  rightPanelTab: RightPanelTab;
+  rightPanelTab: RightPanelTab | null;
+  rightPanelTabs: RightPanelTab[];
   bottomTerminalOpen: boolean;
   terminalTheme: "light" | "dark";
   searchHits: SearchHit[] | null;
+  composerInsert: { id: number; text: string } | null;
   toast: ToastState | null;
 
   init: () => Promise<void>;
@@ -99,15 +101,16 @@ interface AppStore {
   deleteWorkspace: (workspaceId: string) => Promise<void>;
   switchWorkspace: (workspaceId: string) => Promise<void>;
   setSearchHits: (hits: SearchHit[] | null) => void;
+  insertComposer: (text: string) => void;
   handleEvent: (event: AgentEvent) => void;
   openSettings: () => void;
   closeSettings: () => void;
   openWorkspaceDialog: () => void;
   openWorkspaceEdit: (workspaceId: string) => void;
   closeWorkspaceDialog: () => void;
-  openRightPanel: (tab?: RightPanelTab) => void;
+  openRightPanel: (tab: RightPanelTab) => void;
   setRightPanelOpen: (open: boolean) => void;
-  setRightPanelTab: (tab: RightPanelTab) => void;
+  closeRightPanelTab: (tab: RightPanelTab) => void;
   toggleBottomTerminal: () => void;
   setTerminalTheme: (theme: "light" | "dark") => void;
   setSkills: (skills: SkillInfo[]) => void;
@@ -190,6 +193,12 @@ function mergeLiveTasks(fetched: Task[], existing: Task[]): Task[] {
   return [...map.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
+const CLOSED_RIGHT_PANEL = {
+  rightPanelOpen: false,
+  rightPanelTabs: [] as RightPanelTab[],
+  rightPanelTab: null,
+};
+
 const EMPTY_VIEW = {
   messages: [] as Message[],
   tasks: [] as Task[],
@@ -217,11 +226,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   settingsOpen: false,
   workspaceDialogOpen: false,
   editingWorkspaceId: null,
-  rightPanelOpen: false,
-  rightPanelTab: "files",
+  ...CLOSED_RIGHT_PANEL,
   bottomTerminalOpen: false,
   terminalTheme: "light",
   searchHits: null,
+  composerInsert: null,
   toast: null,
 
   init: async () => {
@@ -316,7 +325,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       draftWorkspaceId: null,
       ...EMPTY_VIEW,
       loadingSession: false,
-      rightPanelOpen: false,
+      ...CLOSED_RIGHT_PANEL,
       searchHits: null,
     });
   },
@@ -337,7 +346,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         draftWorkspaceId: workspaceId,
         ...EMPTY_VIEW,
         loadingSession: false,
-        rightPanelOpen: false,
+        ...CLOSED_RIGHT_PANEL,
         searchHits: null,
       });
     } catch (error) {
@@ -450,7 +459,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       delete runningTasks[sessionId];
       set({ sessions: remaining, runningTasks });
       if (get().activeSessionId === sessionId) {
-        set({ activeSessionId: null, draftWorkspaceId: null, ...EMPTY_VIEW, rightPanelOpen: false });
+        set({ activeSessionId: null, draftWorkspaceId: null, ...EMPTY_VIEW, ...CLOSED_RIGHT_PANEL });
         if (remaining.length > 0) {
           await get().openSession(remaining[0].id);
         }
@@ -623,7 +632,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         activeSessionId: null,
         draftWorkspaceId: workspace.id,
         ...EMPTY_VIEW,
-        rightPanelOpen: false,
+        ...CLOSED_RIGHT_PANEL,
         loadingSession: false,
         searchHits: null,
       });
@@ -698,7 +707,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
           draftWorkspaceId: nextActive?.id ?? null,
           ...EMPTY_VIEW,
           loadingSession: false,
-          rightPanelOpen: false,
+          ...CLOSED_RIGHT_PANEL,
           searchHits: null,
         });
       } else {
@@ -726,7 +735,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         draftWorkspaceId: workspace.id,
         ...EMPTY_VIEW,
         loadingSession: false,
-        rightPanelOpen: false,
+        ...CLOSED_RIGHT_PANEL,
         searchHits: null,
       });
       void get().refreshSkills();
@@ -742,6 +751,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setSearchHits: (hits) => set({ searchHits: hits }),
+
+  insertComposer: (text) =>
+    set((state) => ({
+      composerInsert: { id: (state.composerInsert?.id ?? 0) + 1, text },
+    })),
 
   handleEvent: (event) => {
     const state = get();
@@ -853,10 +867,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
   openRightPanel: (tab) =>
     set((state) => ({
       rightPanelOpen: true,
-      rightPanelTab: tab ?? state.rightPanelTab,
+      rightPanelTab: tab,
+      rightPanelTabs: state.rightPanelTabs.includes(tab)
+        ? state.rightPanelTabs
+        : [...state.rightPanelTabs, tab],
     })),
   setRightPanelOpen: (open) => set({ rightPanelOpen: open }),
-  setRightPanelTab: (tab) => set({ rightPanelTab: tab }),
+  closeRightPanelTab: (tab) =>
+    set((state) => {
+      const index = state.rightPanelTabs.indexOf(tab);
+      const tabs = state.rightPanelTabs.filter((id) => id !== tab);
+      return {
+        rightPanelTabs: tabs,
+        rightPanelTab: state.rightPanelTab === tab
+          ? tabs[index] ?? tabs[index - 1] ?? null
+          : state.rightPanelTab,
+      };
+    }),
   toggleBottomTerminal: () => set((state) => ({ bottomTerminalOpen: !state.bottomTerminalOpen })),
   setTerminalTheme: (theme) => set({ terminalTheme: theme }),
 

@@ -32,6 +32,7 @@ import type {
   UpdateWorkspaceInput,
   VerifyModelProviderInput,
   Workspace,
+  WorkspaceEntry,
   WorkspaceFile,
   WorkspaceListing,
   WorkspaceWriteResult,
@@ -126,8 +127,18 @@ export const api = {
     invoke<WorkspaceWriteResult>("write_workspace_file", { path, content }),
   createWorkspaceFile: (path: string) =>
     invoke<WorkspaceWriteResult>("create_workspace_file", { path }),
-  openWorkspaceFile: (path: string) =>
-    invoke<void>("open_workspace_file", { path }),
+  createWorkspaceDir: (path: string) =>
+    invoke<WorkspaceWriteResult>("create_workspace_dir", { path }),
+  renameWorkspaceFile: (path: string, newName: string) =>
+    invoke<WorkspaceWriteResult>("rename_workspace_file", { path, newName }),
+  deleteWorkspaceFile: (path: string) =>
+    invoke<void>("delete_workspace_file", { path }),
+  workspaceFileAbsPath: (path: string) =>
+    invoke<string>("workspace_file_abs_path", { path }),
+  searchWorkspaceFiles: (query: string) =>
+    invoke<WorkspaceEntry[]>("search_workspace_files", { query }),
+  openWorkspaceFile: (path: string, reveal = false) =>
+    invoke<void>("open_workspace_file", { path, reveal }),
   openWorkspaceIn: (workspaceId: string, target: "finder" | "terminal") =>
     invoke<void>("open_workspace_in", { workspaceId, target }),
   listenAgentEvents: (handler: (event: AgentEvent) => void): Promise<UnlistenFn> =>

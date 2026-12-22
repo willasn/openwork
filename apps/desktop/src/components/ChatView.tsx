@@ -110,6 +110,7 @@ export function ChatView() {
   const openSettings = useAppStore((state) => state.openSettings);
   const openWorkspaceDialog = useAppStore((state) => state.openWorkspaceDialog);
   const showToast = useAppStore((state) => state.showToast);
+  const composerInsert = useAppStore((state) => state.composerInsert);
 
   const [input, setInput] = useState("");
   const [composerHeight, setComposerHeight] = useState(140);
@@ -195,6 +196,15 @@ export function ChatView() {
     const timer = window.setTimeout(() => textareaRef.current?.focus(), 60);
     return () => window.clearTimeout(timer);
   }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!composerInsert) return;
+    setInput((prev) => {
+      const base = prev.trimEnd();
+      return base ? `${base} ${composerInsert.text} ` : `${composerInsert.text} `;
+    });
+    textareaRef.current?.focus();
+  }, [composerInsert]);
 
   const handleSend = () => {
     const content = input.trim();

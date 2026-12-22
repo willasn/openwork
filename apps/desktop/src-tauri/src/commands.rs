@@ -1779,12 +1779,172 @@ pub fn create_workspace_file(
 }
 
 #[tauri::command]
-pub fn open_workspace_file(state: State<'_, AppState>, path: String) -> AppResult<()> {
+pub fn create_workspace_dir(
+    state: State<'_, AppState>,
+    path: String,
+) -> AppResult<WorkspaceWriteResult> {
+    let normalized = path.trim().trim_end_matches('/');
+    if normalized.is_empty() {
+        return Err(AppError::msg("请填写文件夹名称"));
+    }
+    let (target, relative) =
+        mcp::resolve_for_write(&state.workspace, normalized).map_err(AppError::msg)?;
+    if target.exists() {
+        return Err(AppError::msg(format!("文件夹已存在：{relative}")));
+    }
+    std::fs::create_dir(&target)?;
+    Ok(WorkspaceWriteResult {
+        path: relative,
+        size: 0,
+    })
+}
+
+#[tauri::command]
+pub fn rename_workspace_file(
+    state: State<'_, AppState>,
+    path: String,
+    new_name: String,
+) -> AppResult<WorkspaceWriteResult> {
+    let name = new_name.trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(AppError::msg("请输入有效的名称"));
+    }
     let (target, _) = mcp::resolve_existing(&state.workspace, &path).map_err(AppError::msg)?;
-    if !target.is_file() {
+    let parent = target
+        .parent()
+        .ok_or_else(|| AppError::msg("无法定位所在目录"))?;
+    let dest = parent.join(name);
+    if dest.exists() {
+        return Err(AppError::msg(format!("同名项目已存在：{name}")));
+    }
+    std::fs::rename(&target, &dest)?;
+    let size = std::fs::metadata(&dest).map(|meta| meta.len()).unwrap_or(0);
+    let next_path = match path.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{name}"),
+        None => name.to_string(),
+    };
+    Ok(WorkspaceWriteResult {
+        path: next_path,
+        size,
+    })
+}
+
+#[tauri::command]
+pub fn delete_workspace_file(state: State<'_, AppState>, path: String) -> AppResult<()> {
+    let (target, _) = mcp::resolve_existing(&state.workspace, &path).map_err(AppError::msg)?;
+    if target.is_dir() {
+        std::fs::remove_dir_all(&target)?;
+    } else {
+        std::fs::remove_file(&target)?;
+    }
+    Ok(())
+}
+
+fn collect_search_entries(
+    dir: &Path,
+    root: &Path,
+    label: Option<&str>,
+    needle: &str,
+    limit: usize,
+    depth: u32,
+    out: &mut Vec<WorkspaceEntry>,
+) {
+    if depth > 10 || out.len() >= limit {
+        return;
+    }
+    let mut items: Vec<_> = match std::fs::read_dir(dir) {
+        Ok(reader) => reader.filter_map(|item| item.ok()).collect(),
+        Err(_) => return,
+    };
+    items.sort_by_key(|item| item.file_name().to_string_lossy().to_lowercase());
+    for item in items {
+        if out.len() >= limit {
+            return;
+        }
+        let name = item.file_name().to_string_lossy().to_string();
+        if name == ".git" || name == "node_modules" || name == ".DS_Store" {
+            continue;
+        }
+        let file_type = match item.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => continue,
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = item.path();
+        let rel = path
+            .strip_prefix(root)
+            .map(|value| value.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| name.clone());
+        let display = match label {
+            Some(label) => format!("{label}/{rel}"),
+            None => rel.clone(),
+        };
+        if file_type.is_file() && name.to_lowercase().contains(needle) {
+            out.push(WorkspaceEntry {
+                name,
+                path: display,
+                kind: "file".to_string(),
+                size: item.metadata().ok().map(|meta| meta.len()),
+            });
+        }
+        if file_type.is_dir() {
+            collect_search_entries(&path, root, label, needle, limit, depth + 1, out);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn search_workspace_files(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> AppResult<Vec<WorkspaceEntry>> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let roots = mcp::load_roots(&state.workspace).map_err(AppError::msg)?;
+    let limit = limit.unwrap_or(80).clamp(1, 200);
+    let multi = roots.len() > 1;
+    let mut results = Vec::new();
+    for root in &roots {
+        let label = if multi { Some(root.label.as_str()) } else { None };
+        collect_search_entries(&root.path, &root.path, label, &needle, limit, 0, &mut results);
+        if results.len() >= limit {
+            break;
+        }
+    }
+    results.sort_by(|a, b| {
+        let a_prefix = a.name.to_lowercase().starts_with(&needle);
+        let b_prefix = b.name.to_lowercase().starts_with(&needle);
+        b_prefix
+            .cmp(&a_prefix)
+            .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    results.truncate(limit);
+    Ok(results)
+}
+
+#[tauri::command]
+pub fn workspace_file_abs_path(state: State<'_, AppState>, path: String) -> AppResult<String> {
+    let (target, _) = mcp::resolve_existing(&state.workspace, &path).map_err(AppError::msg)?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn open_workspace_file(
+    state: State<'_, AppState>,
+    path: String,
+    reveal: Option<bool>,
+) -> AppResult<()> {
+    let (target, _) = mcp::resolve_existing(&state.workspace, &path).map_err(AppError::msg)?;
+    let reveal = reveal.unwrap_or(false);
+    if !target.is_file() && !(reveal && target.is_dir()) {
         return Err(AppError::msg("目标不是文件"));
     }
-    open_with_system(&target, false)
+    open_with_system(&target, reveal)
 }
 
 #[tauri::command]

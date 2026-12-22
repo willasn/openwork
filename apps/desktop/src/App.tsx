@@ -79,9 +79,16 @@ export default function App() {
   const [sidebarWidth, setSidebarWidth] = useState(268);
   const [automationsOpen, setAutomationsOpen] = useState(false);
   const [rightPanelWidth, setRightPanelWidth] = useState(360);
+  const [rightPanelMaximized, setRightPanelMaximized] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [resizing, setResizing] = useState<"sidebar" | "panel" | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+
+  const trackPanelHandle = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const y = Math.min(rect.height - 12, Math.max(12, event.clientY - rect.top));
+    event.currentTarget.style.setProperty("--sep-y", `${y}px`);
+  };
 
   useEffect(() => {
     let disposed = false;
@@ -165,6 +172,10 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (!rightPanelOpen) setRightPanelMaximized(false);
+  }, [rightPanelOpen]);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const modifier = event.metaKey || event.ctrlKey;
       if (!modifier) return;
@@ -220,27 +231,49 @@ export default function App() {
         {automationsOpen ? (
           <AutomationView />
         ) : (
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-[10px]">
-            <ChatView />
-            {bottomTerminalOpen && (
-              <div className="flex h-[300px] min-h-0 shrink-0 flex-col overflow-hidden rounded-[16px] bg-surface ring-1 ring-line/70">
-                <TerminalPanel workspaceId={activeWorkspaceId} />
+          <>
+            {!rightPanelMaximized && (
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-[10px]">
+                <ChatView />
+                {bottomTerminalOpen && (
+                  <div className="flex h-[300px] min-h-0 shrink-0 flex-col overflow-hidden rounded-[16px] bg-surface ring-1 ring-line/70">
+                    <TerminalPanel workspaceId={activeWorkspaceId} />
+                  </div>
+                )}
               </div>
             )}
-          </div>
-        )}
-        {rightPanelOpen && !automationsOpen && (
-          <>
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="调整右侧栏宽度"
-              onPointerDown={(event) => beginResize("panel", event)}
-              className="group relative z-20 -mx-[5px] w-2.5 shrink-0 cursor-col-resize touch-none select-none"
-            >
-              <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-transparent transition-colors group-hover:bg-brand/40 group-active:bg-brand/60" />
-            </div>
-            <RightSidebar />
+            {rightPanelOpen && !rightPanelMaximized && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="调整右侧栏宽度"
+                onPointerDown={(event) => beginResize("panel", event)}
+                onPointerMove={trackPanelHandle}
+                className="group relative z-20 -mx-[5px] w-2.5 shrink-0 cursor-col-resize touch-none select-none"
+              >
+                <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-line-strong/70" />
+                <div
+                  style={{
+                    top: "var(--sep-y, 50%)",
+                    background:
+                      "linear-gradient(to bottom, transparent, rgba(27,92,75,0.14) 28%, rgba(27,92,75,0.85) 50%, rgba(27,92,75,0.14) 72%, transparent)",
+                  }}
+                  className="pointer-events-none absolute left-1/2 h-[360px] w-px -translate-x-1/2 -translate-y-1/2 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-active:opacity-100"
+                />
+                <div
+                  style={{ top: "var(--sep-y, 50%)" }}
+                  className="pointer-events-none absolute left-1/2 flex -translate-x-1/2 -translate-y-1/2 flex-col gap-[3px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-active:opacity-100"
+                >
+                  <span className="h-[1.5px] w-2.5 rounded-full bg-brand/60" />
+                  <span className="h-[1.5px] w-2.5 rounded-full bg-brand/60" />
+                  <span className="h-[1.5px] w-2.5 rounded-full bg-brand/60" />
+                </div>
+              </div>
+            )}
+            <RightSidebar
+              maximized={rightPanelMaximized}
+              onToggleMaximize={() => setRightPanelMaximized((value) => !value)}
+            />
           </>
         )}
       </div>

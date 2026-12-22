@@ -26,9 +26,9 @@ test("启动后渲染会话、消息与右侧工作台", async ({ page }) => {
 
   await page.getByRole("button", { name: "打开右侧栏" }).click();
   const panel = page.getByRole("complementary", { name: "右侧栏" });
-  await expect(panel.getByRole("button", { name: "文件", exact: true })).toBeVisible();
-  await expect(panel.getByRole("button", { name: "浏览器", exact: true })).toBeVisible();
-  await expect(panel.getByRole("button", { name: "终端", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "打开内置浏览器" })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "打开终端" })).toBeVisible();
+  await panel.getByRole("button", { name: "打开工作区文件" }).click();
   await expect(panel.getByText("演示工作区")).toBeVisible();
   await expect(panel.getByRole("button", { name: /工作区概要\.md/ })).toBeVisible();
 });
@@ -477,14 +477,14 @@ test("设置中可切换搜索提供商并分别保存 API Key", async ({ page }
 test("右侧文件面板可读取并保存文件", async ({ page }) => {
   await page.getByTitle(/点击浏览工作区文件/).first().click();
   const panel = page.getByRole("complementary", { name: "右侧栏" });
-  await expect(panel.getByRole("button", { name: "文件", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "工作区文件", exact: true })).toBeVisible();
 
   await panel.getByRole("button", { name: /notes/ }).click();
   await expect(panel.getByRole("button", { name: /todo\.md/ })).toBeVisible();
 
   await panel.getByRole("button", { name: /工作区概要\.md/ }).click();
   const editor = panel.getByLabel("编辑 工作区概要.md");
-  await expect(editor).toHaveValue(/OpenWork 示例工作区/);
+  await expect(editor).toContainText("OpenWork 示例工作区");
 
   await editor.fill("# 工作区概要\n\n已通过模拟环境更新");
   await panel.getByRole("button", { name: "保存文件" }).click();
@@ -627,16 +627,54 @@ test("点击加号新建工作区后可切换并显示空任务列表", async ({
   await expect(page.getByRole("button", { name: /整理工作区资料/ }).first()).toBeVisible();
 });
 
+test("工具标签可切换、收起并保护未保存的修改", async ({ page }) => {
+  const panel = page.getByRole("complementary", { name: "右侧栏" });
+  const mod = await page.evaluate(() => navigator.platform.startsWith("Mac") ? "Meta" : "Control");
+  await page.keyboard.press(`${mod}+Alt+e`);
+  await panel.getByRole("button", { name: /工作区概要\.md/ }).click();
+  const editor = panel.getByLabel("编辑 工作区概要.md");
+  await editor.fill("保留未保存的修改");
+  await page.keyboard.press(`${mod}+t`);
+  await expect(panel.getByLabel("浏览器地址")).toBeVisible();
+  await panel.getByRole("button", { name: "打开工具" }).click();
+  await page.keyboard.press("Escape");
+  await expect(panel.getByRole("menu")).toBeHidden();
+  await panel.getByRole("button", { name: "打开工具" }).click();
+  await panel.getByRole("menuitem", { name: "工作区文件" }).click();
+  await expect(panel.getByRole("button", { name: "工作区文件", exact: true })).toHaveCount(1);
+  await panel.getByRole("button", { name: "关闭右侧栏" }).click();
+  await page.getByRole("button", { name: "打开右侧栏" }).click();
+  await expect(editor).toContainText("保留未保存的修改");
+  await panel.getByRole("button", { name: "关闭工作区文件标签" }).click();
+  await panel.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(editor).toContainText("保留未保存的修改");
+  await panel.getByRole("button", { name: "关闭工作区文件标签" }).click();
+  await panel.getByRole("button", { name: "保存并关闭" }).click();
+  await expect(panel.getByLabel("浏览器地址")).toBeVisible();
+  const saved = await page.evaluate(
+    () => (window as MockWindow).__openworkMock.state.files["工作区概要.md"],
+  );
+  expect(saved).toBe("保留未保存的修改");
+  await panel.getByRole("button", { name: "关闭浏览器标签" }).click();
+  await expect(panel.getByRole("button", { name: "打开工作区文件" })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "打开工具" })).toBeHidden();
+  await page.keyboard.press(`${mod}+Shift+j`);
+  await expect(panel.locator(".xterm")).toBeVisible();
+  await panel.getByRole("button", { name: "关闭终端标签" }).click();
+  await expect(panel.getByRole("button", { name: "打开终端" })).toBeVisible();
+});
+
 test("右侧栏可在文件、浏览器与终端之间切换", async ({ page }) => {
   await expect(page.getByRole("button", { name: "打开右侧栏" })).toBeVisible();
   await page.getByRole("button", { name: "打开右侧栏" }).click();
   await expect(page.getByRole("button", { name: "收起右侧栏" })).toBeVisible();
   const panel = page.getByRole("complementary", { name: "右侧栏" });
 
-  await expect(panel.getByRole("button", { name: "文件", exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: "打开工作区文件" }).click();
   await expect(panel.getByText("演示工作区")).toBeVisible();
 
-  await panel.getByRole("button", { name: "浏览器", exact: true }).click();
+  await panel.getByRole("button", { name: "打开工具" }).click();
+  await panel.getByRole("menuitem", { name: "浏览器" }).click();
   await expect(panel.getByText("输入网址开始浏览")).toBeVisible();
   await panel.getByLabel("浏览器地址").fill("example.com");
   await panel.getByLabel("浏览器地址").press("Enter");
@@ -647,9 +685,10 @@ test("右侧栏可在文件、浏览器与终端之间切换", async ({ page }) 
   });
   expect(browserCall?.url).toBe("https://example.com/");
 
-  await panel.getByRole("button", { name: "终端", exact: true }).click();
+  await panel.getByRole("button", { name: "打开工具" }).click();
+  await panel.getByRole("menuitem", { name: "终端" }).click();
   await expect(page.locator(".xterm")).toBeVisible();
-  await expect(page.locator("span[title='/Users/demo/workspace']")).toBeVisible();
+  await expect(panel.getByRole("tab").locator("span[title='/Users/demo/workspace']")).toBeVisible();
   await page.locator(".xterm").click();
   await page.keyboard.type("echo hi");
   await page.keyboard.press("Enter");
@@ -685,7 +724,7 @@ test("右侧栏可在文件、浏览器与终端之间切换", async ({ page }) 
   await expect(page.locator(".xterm").nth(2)).toBeHidden();
   await page.getByRole("button", { name: "关闭分屏" }).click();
   await expect(page.locator(".xterm")).toHaveCount(2);
-  await panel.getByRole("button", { name: "关闭终端" }).click();
+  await panel.getByRole("button", { name: "关闭终端", exact: true }).click();
   await expect(panel.getByRole("tab")).toHaveCount(1);
   await expect(page.locator(".xterm")).toHaveCount(1);
   await page.getByRole("button", { name: "切换到深色终端" }).click();

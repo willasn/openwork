@@ -54,6 +54,7 @@ export interface MockState {
   artifacts: Record<string, Artifact[]>;
   audit: Record<string, AuditEntry[]>;
   files: Record<string, string>;
+  dirs: string[];
   approvals: MockApproval[];
   gitBranches: Record<string, { current: string; branches: string[] }>;
   calls: { command: string; args: Record<string, unknown> }[];
@@ -351,6 +352,7 @@ function createInitialState(): MockState {
       "s-2": [],
     },
     files,
+    dirs: [],
     approvals: [],
     gitBranches: {
       [WORKSPACE_ID]: { current: "master", branches: ["master", "feature/composer-ui"] },
@@ -359,11 +361,26 @@ function createInitialState(): MockState {
   };
 }
 
-function listDirectory(files: Record<string, string>, dirPath: string): WorkspaceListing {
+function listDirectory(
+  files: Record<string, string>,
+  extraDirs: string[],
+  dirPath: string,
+): WorkspaceListing {
   const normalized = dirPath.replace(/\/+$/, "");
   const prefix = normalized ? `${normalized}/` : "";
   const dirs = new Set<string>();
   const entries: WorkspaceEntry[] = [];
+  for (const dirPathEntry of extraDirs) {
+    if (!dirPathEntry.startsWith(prefix)) continue;
+    const rest = dirPathEntry.slice(prefix.length);
+    if (!rest) continue;
+    const slash = rest.indexOf("/");
+    const dirName = slash === -1 ? rest : rest.slice(0, slash);
+    if (dirName && !dirs.has(dirName)) {
+      dirs.add(dirName);
+      entries.push({ name: dirName, path: prefix + dirName, kind: "dir", size: null });
+    }
+  }
   for (const [filePath, content] of Object.entries(files)) {
     if (!filePath.startsWith(prefix)) continue;
     const rest = filePath.slice(prefix.length);
@@ -1138,7 +1155,23 @@ export function installTauriMock(): void {
         return state.audit[str(args.sessionId)] ?? [];
       case "list_workspace_dir": {
         const path = str(args.path);
-        return listDirectory(state.files, path);
+        return listDirectory(state.files, state.dirs, path);
+      }
+      case "search_workspace_files": {
+        const query = str(args.query).trim().toLowerCase();
+        if (!query) return [];
+        return Object.keys(state.files)
+          .filter((path) => path.toLowerCase().includes(query))
+          .slice(0, 80)
+          .map((path) => {
+            const content = state.files[path];
+            return {
+              name: path.slice(path.lastIndexOf("/") + 1),
+              path,
+              kind: "file",
+              size: content.length,
+            };
+          });
       }
       case "read_workspace_file": {
         const path = str(args.path);
@@ -1162,7 +1195,104 @@ export function installTauriMock(): void {
         const result: WorkspaceWriteResult = { path, size: 0 };
         return result;
       }
-      case "open_workspace_file":
+      case "create_workspace_dir": {
+        const path = str(args.path).trim().replace(/\/+$/, "");
+        if (!path) throw new Error("请填写文件夹名称");
+        const exists =
+          state.dirs.includes(path) ||
+          Object.keys(state.files).some((item) => item.startsWith(`${path}/`));
+        if (exists) throw new Error(`文件夹已存在：${path}`);
+        state.dirs.push(path);
+        return { path, size: 0 };
+      }
+      case "rename_workspace_file": {
+        const path = str(args.path);
+        const newName = str(args.newName).trim();
+        if (
+          !newName ||
+          newName === "." ||
+          newName === ".." ||
+          newName.includes("/") ||
+          newName.includes("\\")
+        ) {
+          throw new Error("请输入有效的名称");
+        }
+        const nextPath = path.includes("/")
+          ? `${path.slice(0, path.lastIndexOf("/"))}/${newName}`
+          : newName;
+        const hasDir = (target: string) =>
+          state.dirs.includes(target) ||
+          Object.keys(state.files).some((item) => item.startsWith(`${target}/`));
+        if (state.files[path] !== undefined) {
+          if (state.files[nextPath] !== undefined || hasDir(nextPath)) {
+            throw new Error(`同名项目已存在：${newName}`);
+          }
+          const content = state.files[path];
+          delete state.files[path];
+          state.files[nextPath] = content;
+          return { path: nextPath, size: content.length };
+        }
+        if (!hasDir(path)) throw new Error(`文件不存在：${path}`);
+        if (state.files[nextPath] !== undefined || hasDir(nextPath)) {
+          throw new Error(`同名项目已存在：${newName}`);
+        }
+        const prefix = `${path}/`;
+        const nextPrefix = `${nextPath}/`;
+        const movedFiles = Object.entries(state.files).filter(([item]) =>
+          item.startsWith(prefix),
+        );
+        for (const [item, content] of movedFiles) {
+          delete state.files[item];
+          state.files[`${nextPrefix}${item.slice(prefix.length)}`] = content;
+        }
+        const movedDirs = state.dirs.filter(
+          (item) => item === path || item.startsWith(prefix),
+        );
+        state.dirs = state.dirs.filter((item) => item !== path && !item.startsWith(prefix));
+        for (const item of movedDirs) {
+          state.dirs.push(item === path ? nextPath : `${nextPrefix}${item.slice(prefix.length)}`);
+        }
+        return { path: nextPath, size: 0 };
+      }
+      case "delete_workspace_file": {
+        const path = str(args.path);
+        if (state.files[path] !== undefined) {
+          delete state.files[path];
+          return null;
+        }
+        const prefix = `${path}/`;
+        const hasDir =
+          state.dirs.includes(path) ||
+          Object.keys(state.files).some((item) => item.startsWith(prefix));
+        if (!hasDir) throw new Error(`文件不存在：${path}`);
+        for (const item of Object.keys(state.files)) {
+          if (item.startsWith(prefix)) delete state.files[item];
+        }
+        state.dirs = state.dirs.filter((item) => item !== path && !item.startsWith(prefix));
+        return null;
+      }
+      case "workspace_file_abs_path": {
+        const path = str(args.path);
+        const exists =
+          state.files[path] !== undefined ||
+          state.dirs.includes(path) ||
+          Object.keys(state.files).some((item) => item.startsWith(`${path}/`));
+        if (!exists) throw new Error(`文件不存在：${path}`);
+        const workspace =
+          state.workspaces.find((item) => item.id === state.activeWorkspaceId) ?? state.workspaces[0];
+        return `${workspace?.folders[0] ?? "/Users/demo/project-a"}/${path}`;
+      }
+      case "open_workspace_file": {
+        const path = str(args.path);
+        const reveal = args.reveal === true;
+        const isDir =
+          state.dirs.includes(path) ||
+          Object.keys(state.files).some((item) => item.startsWith(`${path}/`));
+        if (state.files[path] === undefined && !(reveal && isDir)) {
+          throw new Error(`文件不存在：${path}`);
+        }
+        return null;
+      }
       case "open_workspace_in": {
         if (cmd === "open_workspace_in") {
           const workspaceId = str(args.workspaceId);
