@@ -84,7 +84,7 @@ export function FileOpenMenu({ onOpen }: FileOpenMenuProps) {
 
   return (
     <div ref={rootRef} className="relative shrink-0">
-      <div className="flex h-7 items-stretch overflow-hidden rounded-lg border border-line bg-white">
+      <div className="flex h-7 items-stretch overflow-hidden rounded-lg border border-line bg-surface">
         <button
           type="button"
           aria-label={mode === "manager" ? `在${managerLabel}中显示` : "用系统默认应用打开"}

@@ -6,6 +6,7 @@
   "scripts": {
     "desktop:dev": "pnpm --filter openwork-desktop tauri dev",
     "desktop:dev:headless": "pnpm --filter openwork-desktop dev:headless",
+    "desktop:dev:nowatch": "pnpm --filter openwork-desktop dev:nowatch",
     "desktop:dev:backend": "pnpm --filter openwork-desktop dev:backend",
     "desktop:build": "pnpm --filter openwork-desktop tauri build",
     "desktop:check": "pnpm --filter openwork-desktop build",

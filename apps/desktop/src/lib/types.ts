@@ -18,8 +18,69 @@ export interface Workspace {
   icon: string;
   color: string;
   pinned?: boolean;
+  ruleProvider?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface RuleProviderInfo {
+  id: string;
+  label: string;
+  directory: string;
+}
+
+export interface RuleBrief {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface RuleView {
+  id: string;
+  name: string;
+  fileName: string;
+  source: string;
+  label: string;
+  scope: "global" | "workspace" | string;
+  rootLabel?: string | null;
+  relPath: string;
+  trigger: "always" | "glob" | "model_decision" | "manual" | string;
+  globs: string[];
+  description: string;
+  enabled: boolean;
+  raw: string;
+  truncated: boolean;
+  path: string;
+}
+
+export interface MemoryView {
+  scope: "user" | "project" | string;
+  rootLabel?: string | null;
+  path: string;
+  content: string;
+  enabled: boolean;
+}
+
+export interface RulesState {
+  provider: string;
+  providers: RuleProviderInfo[];
+  detected: string[];
+  rules: RuleView[];
+  memory: MemoryView[];
+  manualRules: RuleBrief[];
+}
+
+export interface SaveRuleInput {
+  id?: string | null;
+  name?: string | null;
+  content: string;
+}
+
+export interface SaveMemoryInput {
+  scope: "user" | "project";
+  rootLabel?: string | null;
+  content?: string | null;
+  enabled?: boolean | null;
 }
 
 export interface GitBranchInfo {
@@ -84,9 +145,11 @@ export interface Message {
   taskId?: string | null;
   role: MessageRole;
   content: string;
+  reasoning?: string | null;
   toolCalls?: OpenAiToolCall[] | null;
   toolCallId?: string | null;
   name?: string | null;
+  attachments?: { mime: string; path: string }[] | null;
   createdAt: string;
 }
 
@@ -115,9 +178,18 @@ export interface Task {
   cachedTokens?: number;
   reasoningTokens?: number;
   generationMs?: number;
+  firstTokenMs?: number;
   createdAt: string;
   finishedAt?: string | null;
   steps: TaskStep[];
+  fileChanges?: FileChange[];
+  todos?: Todo[];
+}
+
+export interface Todo {
+  id: string;
+  content: string;
+  status: "pending" | "in_progress" | "completed" | string;
 }
 
 export interface Artifact {
@@ -141,6 +213,7 @@ export interface AuditEntry {
   command: string;
   cwd: string;
   decision: "allowed" | "denied" | string;
+  ruleSource?: string | null;
   exitCode?: number | null;
   durationMs?: number | null;
   outputPreview?: string | null;
@@ -220,6 +293,59 @@ export interface SkillImportResult {
 
 export type ApprovalMode = "ask" | "auto" | "full";
 
+export type PermissionAction = "allow" | "ask" | "deny";
+
+export interface PermissionCommandRule {
+  pattern: string;
+  decision: PermissionAction;
+}
+
+export interface PermissionPathRule {
+  scope: string;
+  decision: PermissionAction;
+}
+
+export interface PermissionConfig {
+  version: number;
+  mode: ApprovalMode | string;
+  tools: Record<string, PermissionAction>;
+  commandRules: PermissionCommandRule[];
+  pathRules: PermissionPathRule[];
+}
+
+export interface PythonEnvironment {
+  program: string;
+  version: string;
+  libraries: string[];
+  missingLibraries: string[];
+}
+
+export interface RuntimeEnvironment {
+  os: string;
+  arch: string;
+  shell: string;
+  node: string | null;
+  python: PythonEnvironment | null;
+  git: string | null;
+}
+
+export interface ProcessInfo {
+  id: string;
+  taskId: string;
+  sessionId: string;
+  label: string;
+  command: string;
+  cwd: string;
+  status: "running" | "exited" | string;
+  exitCode?: number | null;
+  startedAt: string;
+  keepAlive: boolean;
+}
+
+export interface AgentProcess extends ProcessInfo {
+  output: string;
+}
+
 export type ApiType = "chat_completions" | "responses" | "anthropic_messages";
 
 export type ModelCapability = "vision" | "thinking";
@@ -275,6 +401,8 @@ export interface VerifyModelProviderInput {
   providerId?: string;
 }
 
+export type ThemeMode = "light" | "dark" | "system";
+
 export type WebSearchProviderId =
   | "exa"
   | "tavily"
@@ -290,11 +418,12 @@ export interface PublicSettings {
   activeProviderId?: string | null;
   hasApiKey: boolean;
   apiKeyHint?: string | null;
-  maxIterations: number;
   approvalMode: ApprovalMode;
+  theme: ThemeMode;
   webSearchEnabled: boolean;
   webSearchProvider: WebSearchProviderId;
   webSearchApiKeyHints: Partial<Record<WebSearchProviderId, string>>;
+  computerControlEnabled: boolean;
   configured: boolean;
 }
 
@@ -306,6 +435,7 @@ export interface Bootstrap {
   settings: PublicSettings;
   tools: ToolInfo[];
   skills: SkillInfo[];
+  manualRules: RuleBrief[];
 }
 
 export interface SessionDetail {
@@ -314,6 +444,25 @@ export interface SessionDetail {
   tasks: Task[];
   artifacts: Artifact[];
   audit: AuditEntry[];
+  fileChanges: FileChange[];
+}
+
+export interface HistoryStats {
+  count: number;
+  bytes: number;
+}
+
+export interface FileChange {
+  path: string;
+  added: number;
+  removed: number;
+  deleted?: boolean;
+  reversible?: boolean;
+}
+
+export interface QueuedMessage {
+  id: string;
+  content: string;
 }
 
 export interface SendMessageResult {
@@ -323,12 +472,13 @@ export interface SendMessageResult {
 }
 
 export interface SettingsInput {
-  maxIterations?: number;
   approvalMode?: ApprovalMode;
+  theme?: ThemeMode;
   webSearchEnabled?: boolean;
   webSearchProvider?: WebSearchProviderId;
   webSearchApiKey?: string;
   clearWebSearchApiKey?: boolean;
+  computerControlEnabled?: boolean;
 }
 
 export type AgentEvent =
@@ -341,6 +491,13 @@ export type AgentEvent =
       messageId: string;
       delta: string;
     }
+  | {
+      type: "assistantReasoningDelta";
+      sessionId: string;
+      taskId: string;
+      messageId: string;
+      delta: string;
+    }
   | { type: "taskUpdated"; task: Task }
   | {
       type: "approvalRequested";
@@ -348,13 +505,15 @@ export type AgentEvent =
       sessionId: string;
       taskId: string;
       stepId: string;
-      kind?: "terminal" | "mcp" | string;
+      kind?: "terminal" | "mcp" | "file" | "computer" | string;
       command: string;
       cwd: string;
       reason?: string | null;
       mcpServer?: string | null;
       mcpTool?: string | null;
       mcpArguments?: string | null;
+      toolName?: string | null;
+      ruleSource?: string | null;
     }
   | {
       type: "approvalResolved";
@@ -364,6 +523,26 @@ export type AgentEvent =
       approved: boolean;
     }
   | { type: "artifactCreated"; artifact: Artifact }
+  | {
+      type: "todoUpdated";
+      sessionId: string;
+      taskId: string;
+      todos: Todo[];
+    }
+  | {
+      type: "processUpdated";
+      sessionId: string;
+      taskId: string;
+      process: ProcessInfo;
+      delta?: string | null;
+      cursor?: number;
+    }
+  | {
+      type: "fileChangesUpdated";
+      sessionId: string;
+      taskId: string;
+      files: FileChange[];
+    }
   | {
       type: "runFinished";
       sessionId: string;
@@ -415,13 +594,15 @@ export interface ApprovalRequest {
   sessionId: string;
   taskId: string;
   stepId: string;
-  kind?: "terminal" | "mcp" | string;
+  kind?: "terminal" | "mcp" | "file" | "computer" | string;
   command: string;
   cwd: string;
   reason?: string | null;
   mcpServer?: string | null;
   mcpTool?: string | null;
   mcpArguments?: string | null;
+  toolName?: string | null;
+  ruleSource?: string | null;
 }
 
 export interface BrowserBounds {

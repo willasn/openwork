@@ -1,6 +1,9 @@
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { applyTheme, getStoredTheme } from "./lib/theme";
 import "./index.css";
+
+applyTheme(getStoredTheme());
 
 async function bootstrap() {
   if (import.meta.env.DEV && import.meta.env.VITE_TAURI_MOCK === "1") {

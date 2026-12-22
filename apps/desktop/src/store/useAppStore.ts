@@ -2,21 +2,26 @@ import { create } from "zustand";
 import { api } from "../lib/api";
 import type {
   AgentEvent,
+  AgentProcess,
   ApprovalMode,
   ApprovalRequest,
   Artifact,
   AuditEntry,
   Bootstrap,
   CreateWorkspaceInput,
+  FileChange,
   Message,
   ModelConfig,
   ModelProvider,
   ModelProviderInput,
+  QueuedMessage,
+  RuleBrief,
   SearchHit,
   Session,
   SettingsInput,
   SkillInfo,
   Task,
+  ThemeMode,
   ThinkingEffort,
   UpdateWorkspaceInput,
   Workspace,
@@ -24,12 +29,13 @@ import type {
 import { resolveModelConfig } from "../lib/modelConfig";
 import { errorMessage, isTaskActive } from "../lib/utils";
 
-export type RightPanelTab = "files" | "browser" | "terminal";
+export type RightPanelTab = "files" | "browser" | "terminal" | "processes";
 
 interface StreamingState {
   taskId: string;
   messageId: string;
   content: string;
+  reasoning: string;
 }
 
 interface ToastState {
@@ -50,6 +56,11 @@ interface AppStore {
   tasks: Task[];
   artifacts: Artifact[];
   audit: AuditEntry[];
+  fileChanges: FileChange[];
+  processes: AgentProcess[];
+  workspaceRevision: number;
+  queuedMessages: Record<string, QueuedMessage[]>;
+  fileFocusRequest: { id: number; path: string } | null;
   streaming: Record<string, StreamingState>;
   runningTasks: Record<string, string>;
   approvals: ApprovalRequest[];
@@ -74,14 +85,28 @@ interface AppStore {
   startDraft: () => void;
   startDraftInWorkspace: (workspaceId: string) => Promise<void>;
   setDraftWorkspace: (workspaceId: string | null) => void;
-  sendMessage: (content: string) => Promise<void>;
+  sendMessage: (content: string, targetSessionId?: string) => Promise<void>;
+  enqueueMessage: (content: string) => void;
+  removeQueuedMessage: (sessionId: string, id: string) => void;
+  steerQueuedMessage: (sessionId: string, id: string) => Promise<void>;
+  requestOpenWorkspaceFile: (path: string) => void;
+  clearFileFocusRequest: () => void;
+  revertTaskFiles: (taskId: string, path?: string) => Promise<void>;
   stopRun: () => Promise<void>;
+  stopProcess: (processId: string) => Promise<void>;
   removeSession: (sessionId: string) => Promise<void>;
+  clearHistory: () => Promise<void>;
   renameSession: (sessionId: string, title: string) => Promise<void>;
   pinSession: (sessionId: string, pinned: boolean) => Promise<void>;
   compressContext: (sessionId: string) => Promise<void>;
-  respondApproval: (approvalId: string, allow: boolean) => Promise<void>;
+  respondApproval: (
+    approvalId: string,
+    allow: boolean,
+    remember?: "session" | "always" | null,
+  ) => Promise<void>;
+  resumeTask: (taskId: string) => Promise<void>;
   saveSettings: (input: SettingsInput) => Promise<void>;
+  setTheme: (theme: ThemeMode) => Promise<void>;
   loadModelProviders: () => Promise<void>;
   saveModelProvider: (
     input: ModelProviderInput,
@@ -115,6 +140,8 @@ interface AppStore {
   setTerminalTheme: (theme: "light" | "dark") => void;
   setSkills: (skills: SkillInfo[]) => void;
   refreshSkills: () => Promise<void>;
+  setManualRules: (rules: RuleBrief[]) => void;
+  refreshManualRules: () => Promise<void>;
   showToast: (message: string, tone?: "info" | "error") => void;
   clearToast: () => void;
 }
@@ -204,6 +231,8 @@ const EMPTY_VIEW = {
   tasks: [] as Task[],
   artifacts: [] as Artifact[],
   audit: [] as AuditEntry[],
+  fileChanges: [] as FileChange[],
+  processes: [] as AgentProcess[],
 };
 
 let toastCounter = 0;
@@ -217,6 +246,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   activeSessionId: null,
   draftWorkspaceId: null,
   ...EMPTY_VIEW,
+  workspaceRevision: 0,
+  queuedMessages: {},
+  fileFocusRequest: null,
   streaming: {},
   runningTasks: {},
   approvals: [],
@@ -281,9 +313,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
         tasks: mergeLiveTasks(detail.tasks, current.tasks),
         artifacts: detail.artifacts.length > 0 ? detail.artifacts : current.artifacts,
         audit: detail.audit.length > 0 ? detail.audit : current.audit,
+        fileChanges: detail.fileChanges ?? [],
         runningTasks,
         loadingSession: false,
       });
+      void api
+        .listAgentProcesses(sessionId)
+        .then((processes) => {
+          if (get().activeSessionId === sessionId) set({ processes });
+        })
+        .catch(() => {});
     } catch (error) {
       if (get().activeSessionId === sessionId) {
         set({ loadingSession: false });
@@ -312,6 +351,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
           b.createdAt.localeCompare(a.createdAt),
         ),
         audit: detail.audit,
+        fileChanges: detail.fileChanges ?? [],
         runningTasks,
       });
     } catch {
@@ -376,7 +416,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     })();
   },
 
-  sendMessage: async (content) => {
+  sendMessage: async (content, targetSessionId) => {
     const trimmed = content.trim();
     const before = get();
     if (!trimmed || before.sending) return;
@@ -388,7 +428,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({ sending: true });
     let createdSessionId: string | null = null;
     try {
-      let sessionId = before.activeSessionId;
+      let sessionId = targetSessionId ?? before.activeSessionId;
       if (!sessionId) {
         const session = await api.createSession(undefined, before.draftWorkspaceId);
         createdSessionId = session.id;
@@ -399,6 +439,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
           ...EMPTY_VIEW,
         });
         sessionId = session.id;
+      }
+      if (get().activeSessionId === sessionId) {
+        set({ fileChanges: [] });
       }
       const result = await api.sendMessage(sessionId, trimmed);
       const current = get();
@@ -451,6 +494,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  stopProcess: async (processId) => {
+    try {
+      const info = await api.stopAgentProcess(processId);
+      set((state) => ({
+        processes: state.processes.map((item) =>
+          item.id === processId ? { ...item, ...info } : item,
+        ),
+      }));
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
   removeSession: async (sessionId) => {
     try {
       await api.deleteSession(sessionId);
@@ -467,6 +523,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch (error) {
       get().showToast(errorMessage(error), "error");
     }
+  },
+
+  clearHistory: async () => {
+    await api.clearHistory();
+    set({
+      sessions: [],
+      streaming: {},
+      runningTasks: {},
+      approvals: [],
+      queuedMessages: {},
+    });
+    get().startDraft();
   },
 
   renameSession: async (sessionId, title) => {
@@ -505,11 +573,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  respondApproval: async (approvalId, allow) => {
+  respondApproval: async (approvalId, allow, remember) => {
     try {
-      await api.respondApproval(approvalId, allow);
+      await api.respondApproval(approvalId, allow, remember ?? null);
     } catch (error) {
       set({ approvals: get().approvals.filter((item) => item.approvalId !== approvalId) });
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  resumeTask: async (taskId) => {
+    try {
+      const task = await api.resumeTask(taskId);
+      set((state) => ({
+        tasks: upsertTask(state.tasks, task),
+        runningTasks: { ...state.runningTasks, [task.sessionId]: task.id },
+      }));
+    } catch (error) {
       get().showToast(errorMessage(error), "error");
     }
   },
@@ -518,9 +598,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const settings = await api.saveSettings(input);
     const bootstrap = get().bootstrap;
     if (bootstrap) {
-      set({ bootstrap: { ...bootstrap, settings }, settingsOpen: false });
+      set({ bootstrap: { ...bootstrap, settings } });
     }
     get().showToast("设置已保存", "info");
+  },
+
+  setTheme: async (theme) => {
+    const previous = get().bootstrap;
+    if (!previous || previous.settings.theme === theme) return;
+    set({ bootstrap: { ...previous, settings: { ...previous.settings, theme } } });
+    try {
+      const settings = await api.saveSettings({ theme });
+      const bootstrap = get().bootstrap;
+      if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
+    } catch (error) {
+      set({ bootstrap: previous });
+      get().showToast(errorMessage(error), "error");
+    }
   },
 
   loadModelProviders: async () => {
@@ -757,6 +851,77 @@ export const useAppStore = create<AppStore>((set, get) => ({
       composerInsert: { id: (state.composerInsert?.id ?? 0) + 1, text },
     })),
 
+  enqueueMessage: (content) => {
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    const sessionId = get().activeSessionId;
+    if (!sessionId) return;
+    const item: QueuedMessage = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      content: trimmed,
+    };
+    set((state) => ({
+      queuedMessages: {
+        ...state.queuedMessages,
+        [sessionId]: [...(state.queuedMessages[sessionId] ?? []), item],
+      },
+    }));
+  },
+
+  removeQueuedMessage: (sessionId, id) =>
+    set((state) => {
+      const next = (state.queuedMessages[sessionId] ?? []).filter((item) => item.id !== id);
+      const queuedMessages = { ...state.queuedMessages };
+      if (next.length > 0) queuedMessages[sessionId] = next;
+      else delete queuedMessages[sessionId];
+      return { queuedMessages };
+    }),
+
+  steerQueuedMessage: async (sessionId, id) => {
+    const state = get();
+    const item = (state.queuedMessages[sessionId] ?? []).find((entry) => entry.id === id);
+    if (!item) return;
+    if (!state.runningTasks[sessionId]) {
+      get().removeQueuedMessage(sessionId, id);
+      await get().sendMessage(item.content, sessionId);
+      return;
+    }
+    try {
+      await api.steerMessage(sessionId, item.content);
+      get().removeQueuedMessage(sessionId, id);
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  requestOpenWorkspaceFile: (path) =>
+    set((state) => ({
+      rightPanelOpen: true,
+      rightPanelTab: "files",
+      rightPanelTabs: state.rightPanelTabs.includes("files")
+        ? state.rightPanelTabs
+        : [...state.rightPanelTabs, "files"],
+      fileFocusRequest: { id: (state.fileFocusRequest?.id ?? 0) + 1, path },
+    })),
+
+  clearFileFocusRequest: () => set({ fileFocusRequest: null }),
+
+  revertTaskFiles: async (taskId, path) => {
+    const sessionId = get().activeSessionId;
+    try {
+      if (path) {
+        await api.revertFileChange(taskId, path);
+      } else {
+        await api.revertTaskFiles(taskId);
+      }
+      if (sessionId) await get().reloadActive(sessionId);
+      set((state) => ({ workspaceRevision: state.workspaceRevision + 1 }));
+      get().showToast(path ? "已还原该文件" : "已撤销本次文件修改", "info");
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
   handleEvent: (event) => {
     const state = get();
     switch (event.type) {
@@ -779,12 +944,32 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       case "assistantDelta": {
         const current = state.streaming[event.sessionId];
-        const content =
-          current && current.messageId === event.messageId ? current.content + event.delta : event.delta;
+        const same = current && current.messageId === event.messageId;
         set({
           streaming: {
             ...state.streaming,
-            [event.sessionId]: { taskId: event.taskId, messageId: event.messageId, content },
+            [event.sessionId]: {
+              taskId: event.taskId,
+              messageId: event.messageId,
+              content: (same ? current.content : "") + event.delta,
+              reasoning: same ? current.reasoning : "",
+            },
+          },
+        });
+        break;
+      }
+      case "assistantReasoningDelta": {
+        const current = state.streaming[event.sessionId];
+        const same = current && current.messageId === event.messageId;
+        set({
+          streaming: {
+            ...state.streaming,
+            [event.sessionId]: {
+              taskId: event.taskId,
+              messageId: event.messageId,
+              content: same ? current.content : "",
+              reasoning: (same ? current.reasoning : "") + event.delta,
+            },
           },
         });
         break;
@@ -821,6 +1006,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
           mcpServer: event.mcpServer,
           mcpTool: event.mcpTool,
           mcpArguments: event.mcpArguments,
+          toolName: event.toolName,
+          ruleSource: event.ruleSource,
         };
         set({ approvals: [...state.approvals, request] });
         break;
@@ -836,6 +1023,37 @@ export const useAppStore = create<AppStore>((set, get) => ({
         set({ artifacts: upsertArtifact(state.artifacts, event.artifact) });
         break;
       }
+      case "processUpdated": {
+        if (event.sessionId !== state.activeSessionId) break;
+        const existing = state.processes.find((item) => item.id === event.process.id);
+        const output = ((existing?.output ?? "") + (event.delta ?? "")).slice(-60000);
+        const nextItem: AgentProcess = { ...event.process, output };
+        set({
+          processes: existing
+            ? state.processes.map((item) => (item.id === event.process.id ? nextItem : item))
+            : [...state.processes, nextItem],
+        });
+        break;
+      }
+      case "todoUpdated": {
+        if (event.sessionId !== state.activeSessionId) break;
+        set({
+          tasks: state.tasks.map((task) =>
+            task.id === event.taskId ? { ...task, todos: event.todos } : task,
+          ),
+        });
+        break;
+      }
+      case "fileChangesUpdated": {
+        if (event.sessionId !== state.activeSessionId) break;
+        set({
+          fileChanges: event.files,
+          tasks: state.tasks.map((task) =>
+            task.id === event.taskId ? { ...task, fileChanges: event.files } : task,
+          ),
+        });
+        break;
+      }
       case "runFinished": {
         const streaming = { ...state.streaming };
         const current = streaming[event.sessionId];
@@ -849,6 +1067,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
         });
         if (state.activeSessionId === event.sessionId) {
           void get().reloadActive(event.sessionId);
+        }
+        if (event.status !== "cancelled") {
+          const sendNextQueued = () => {
+            const latest = get();
+            if (latest.sending) {
+              window.setTimeout(sendNextQueued, 150);
+              return;
+            }
+            const next = latest.queuedMessages[event.sessionId]?.[0];
+            if (!next) return;
+            if (!latest.bootstrap?.settings.configured) return;
+            latest.removeQueuedMessage(event.sessionId, next.id);
+            void latest.sendMessage(next.content, event.sessionId);
+          };
+          window.setTimeout(sendNextQueued, 0);
         }
         break;
       }
@@ -899,6 +1132,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (bootstrap) set({ bootstrap: { ...bootstrap, skills } });
     } catch {
       // Skills refresh is best-effort; the next settings visit reloads them.
+    }
+  },
+
+  setManualRules: (manualRules) => {
+    const bootstrap = get().bootstrap;
+    if (bootstrap) set({ bootstrap: { ...bootstrap, manualRules } });
+  },
+
+  refreshManualRules: async () => {
+    try {
+      const bootstrap = get().bootstrap;
+      if (!bootstrap) return;
+      const manualRules = await api.listManualRules(bootstrap.activeWorkspaceId);
+      const latest = get().bootstrap;
+      if (latest) set({ bootstrap: { ...latest, manualRules } });
+    } catch {
+      // Manual rules auto-complete is best-effort.
     }
   },
 

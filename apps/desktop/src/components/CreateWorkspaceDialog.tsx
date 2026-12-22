@@ -134,7 +134,7 @@ export function CreateWorkspaceDialog() {
           <div className="space-y-5 rounded-xl border border-line/70 bg-panel/70 p-5">
             <div>
               <div className="mb-2 text-[13px] font-semibold text-ink">文件所在位置</div>
-              <div className="flex h-11 items-center gap-2.5 rounded-xl border border-line bg-white px-3.5 text-[13px] font-medium text-ink">
+              <div className="flex h-11 items-center gap-2.5 rounded-xl border border-line bg-surface px-3.5 text-[13px] font-medium text-ink">
                 <Monitor className="size-4 shrink-0 text-muted" strokeWidth={1.8} />
                 <span>此电脑</span>
                 <ChevronDown className="ml-auto size-4 shrink-0 text-faint" strokeWidth={1.9} />
@@ -143,7 +143,7 @@ export function CreateWorkspaceDialog() {
 
             <div>
               <div className="mb-2 text-[13px] font-semibold text-ink">源文件夹</div>
-              <div className="rounded-xl border border-dashed border-line-strong bg-white p-2.5">
+              <div className="rounded-xl border border-dashed border-line-strong bg-surface p-2.5">
                 <button
                   type="button"
                   onClick={() => void pickFolders()}
@@ -179,7 +179,7 @@ export function CreateWorkspaceDialog() {
                           type="button"
                           onClick={() => removeFolder(folder)}
                           aria-label={`移除 ${baseName(folder)}`}
-                          className="shrink-0 rounded-md p-0.5 text-faint transition hover:bg-white hover:text-danger"
+                          className="shrink-0 rounded-md p-0.5 text-faint transition hover:bg-surface hover:text-danger"
                         >
                           <X className="size-3.5" strokeWidth={1.9} />
                         </button>
@@ -213,7 +213,7 @@ export function CreateWorkspaceDialog() {
                 }}
                 placeholder="输入名称…"
                 spellCheck={false}
-                className="w-full rounded-xl border border-line bg-white px-3.5 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                className="w-full rounded-xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
               />
             </div>
 
@@ -233,8 +233,8 @@ export function CreateWorkspaceDialog() {
                       className={cn(
                         "flex size-9 items-center justify-center rounded-lg border transition",
                         selected
-                          ? "border-brand bg-white text-ink ring-2 ring-brand/20"
-                          : "border-transparent bg-canvas text-muted hover:bg-white hover:text-ink",
+                          ? "border-brand bg-surface text-ink ring-2 ring-brand/20"
+                          : "border-transparent bg-canvas text-muted hover:bg-surface hover:text-ink",
                       )}
                     >
                       <Icon className="size-4" strokeWidth={1.8} />
@@ -259,8 +259,8 @@ export function CreateWorkspaceDialog() {
                       className={cn(
                         "flex size-9 items-center justify-center rounded-lg border transition",
                         selected
-                          ? "border-brand bg-white ring-2 ring-brand/20"
-                          : "border-transparent bg-canvas hover:bg-white",
+                          ? "border-brand bg-surface ring-2 ring-brand/20"
+                          : "border-transparent bg-canvas hover:bg-surface",
                       )}
                     >
                       <span
@@ -295,7 +295,7 @@ export function CreateWorkspaceDialog() {
               "inline-flex items-center gap-1.5 rounded-xl px-5 py-2 text-[13px] font-semibold text-white transition",
               canSubmit
                 ? "bg-brand shadow-[0_8px_20px_-10px_rgba(27,92,75,0.8)] hover:bg-brand-strong"
-                : "bg-[#b9c9c3]",
+                : "bg-line-strong",
             )}
           >
             {submitting && <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />}

@@ -21,7 +21,7 @@ export function Modal({ onClose, dismissable = true, className, children }: Moda
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-5" role="dialog" aria-modal="true">
       <div
-        className="absolute inset-0 animate-fade-in bg-ink/35 backdrop-blur-[3px]"
+        className="absolute inset-0 animate-fade-in bg-black/35 backdrop-blur-[3px]"
         onClick={() => {
           if (dismissable) onClose?.();
         }}

@@ -7,6 +7,7 @@ import {
 } from "react";
 import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
 import { api } from "./lib/api";
+import { applyTheme, watchSystemTheme } from "./lib/theme";
 import { useAppStore } from "./store/useAppStore";
 import { ApprovalDialog } from "./components/ApprovalDialog";
 import { ChatView } from "./components/ChatView";
@@ -76,6 +77,7 @@ export default function App() {
   const activeWorkspaceId = useAppStore(
     (state) => state.bootstrap?.activeWorkspaceId ?? null,
   );
+  const theme = useAppStore((state) => state.bootstrap?.settings.theme ?? null);
   const [sidebarWidth, setSidebarWidth] = useState(268);
   const [automationsOpen, setAutomationsOpen] = useState(false);
   const [rightPanelWidth, setRightPanelWidth] = useState(360);
@@ -174,6 +176,17 @@ export default function App() {
   useEffect(() => {
     if (!rightPanelOpen) setRightPanelMaximized(false);
   }, [rightPanelOpen]);
+
+  useEffect(() => {
+    if (!theme) return;
+    const sync = () => {
+      const resolved = applyTheme(theme);
+      useAppStore.getState().setTerminalTheme(resolved);
+    };
+    sync();
+    if (theme !== "system") return;
+    return watchSystemTheme(sync);
+  }, [theme]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

@@ -2,37 +2,53 @@ import { useEffect, useMemo, useState, type ComponentType } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeft,
+  BookOpen,
+  Copy,
   Cpu,
   FileJson,
   FolderOpen,
   Globe,
+  History,
   Loader2,
+  Monitor,
+  Moon,
+  MousePointer2,
+  Palette,
   Pencil,
   Plug,
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Sun,
   Trash2,
   Upload,
 } from "lucide-react";
 import { AddModelDialog } from "./AddModelDialog";
 import { McpImportDialog } from "./McpImportDialog";
 import { McpServerDialog } from "./McpServerDialog";
+import { RulesPanel } from "./RulesPanel";
 import { api } from "../lib/api";
 import { THINKING_EFFORT_OPTIONS, resolveModelConfig } from "../lib/modelConfig";
 import type {
+  HistoryStats,
   McpServerInput,
   McpServerView,
   ModelConfig,
   ModelProvider,
+  PermissionAction,
+  PermissionConfig,
+  RuntimeEnvironment,
+  ThemeMode,
   ThinkingEffort,
   WebSearchProviderId,
 } from "../lib/types";
 import {
   cn,
   errorMessage,
+  formatBytes,
   WEB_SEARCH_PROVIDERS,
   webSearchProviderMeta,
 } from "../lib/utils";
@@ -45,7 +61,16 @@ const API_TYPE_LABELS: Record<string, string> = {
   anthropic_messages: "Anthropic Messages API",
 };
 
-type SectionId = "model" | "workspace" | "mcp" | "skills" | "runtime";
+type SectionId =
+  | "model"
+  | "workspace"
+  | "mcp"
+  | "skills"
+  | "rules"
+  | "permissions"
+  | "runtime"
+  | "theme"
+  | "history";
 
 interface SectionItem {
   id: SectionId;
@@ -70,13 +95,121 @@ const SECTIONS: SectionItem[] = [
     icon: Sparkles,
   },
   {
+    id: "rules",
+    label: "规则与记忆",
+    keywords: "规则 记忆 rule rules memory agents trae qoder opencode codebuddy claude 约束",
+    icon: BookOpen,
+  },
+  {
+    id: "permissions",
+    label: "权限",
+    keywords: "权限 审批 规则 allow ask deny 命令 规则 permissions 安全",
+    icon: ShieldCheck,
+  },
+  {
     id: "runtime",
     label: "运行与工具",
     keywords:
-      "运行 工具 轮次 内置工具 mcp 联网 搜索 web exa tavily parallel firecrawl perplexity tinyfish",
+      "运行 工具 内置工具 mcp 联网 搜索 web exa tavily parallel firecrawl perplexity tinyfish 本地 环境 python node git shell 电脑控制 截屏 屏幕 鼠标 键盘 桌面 computer",
     icon: SlidersHorizontal,
   },
+  {
+    id: "theme",
+    label: "主题",
+    keywords: "主题 外观 浅色 深色 暗色 亮色 夜间 跟随系统 theme dark light appearance",
+    icon: Palette,
+  },
+  {
+    id: "history",
+    label: "本地历史",
+    keywords: "本地 历史 缓存 清理 history cache 会话 消息 删除",
+    icon: History,
+  },
 ];
+
+const THEME_OPTIONS: {
+  id: ThemeMode;
+  label: string;
+  icon: ComponentType<{ className?: string; strokeWidth?: number }>;
+}[] = [
+  { id: "light", label: "浅色", icon: Sun },
+  { id: "dark", label: "深色", icon: Moon },
+  { id: "system", label: "跟随系统", icon: Monitor },
+];
+
+const PERMISSION_TOOL_ROWS: { key: string; label: string }[] = [
+  { key: "file_write", label: "写入文件" },
+  { key: "edit", label: "编辑文件" },
+  { key: "file_move", label: "移动 / 重命名" },
+  { key: "file_copy", label: "复制文件" },
+  { key: "file_mkdir", label: "创建目录" },
+  { key: "file_delete", label: "删除文件" },
+  { key: "terminal_run", label: "终端命令" },
+  { key: "process_start", label: "后台进程" },
+  { key: "web_search", label: "联网搜索" },
+  { key: "web_fetch", label: "网页读取" },
+  { key: "screen_capture", label: "截屏" },
+  { key: "mouse_*", label: "鼠标操作（通配）" },
+  { key: "window_focus", label: "激活窗口" },
+  { key: "key_press", label: "键盘按键" },
+  { key: "type_text", label: "输入文本" },
+  { key: "mcp:*", label: "外部 MCP 工具（通配）" },
+];
+
+const PERMISSION_OPTIONS = [
+  { value: "default", label: "跟随审批模式" },
+  { value: "allow", label: "允许 allow" },
+  { value: "ask", label: "询问 ask" },
+  { value: "deny", label: "禁止 deny" },
+];
+
+const OS_LABELS: Record<string, string> = {
+  windows: "Windows",
+  macos: "macOS",
+  linux: "Linux",
+};
+
+function osLabel(os: string) {
+  return OS_LABELS[os] ?? os;
+}
+
+function environmentText(env: RuntimeEnvironment): string {
+  const lines = [
+    `系统：${osLabel(env.os)} (${env.arch})`,
+    `Shell：${env.shell}`,
+    `Node：${env.node ?? "未安装"}`,
+    `Python：${env.python ? `${env.python.version}（${env.python.program}）` : "未安装"}`,
+  ];
+  if (env.python) {
+    const parts = [];
+    if (env.python.libraries.length > 0) {
+      parts.push(`已安装：${env.python.libraries.join("、")}`);
+    }
+    if (env.python.missingLibraries.length > 0) {
+      parts.push(`未安装：${env.python.missingLibraries.join("、")}`);
+    }
+    if (parts.length > 0) lines.push(`Office 库：${parts.join("；")}`);
+  }
+  lines.push(`Git：${env.git ?? "未安装"}`);
+  return lines.join("\n");
+}
+
+function MissingTag() {
+  return (
+    <span className="rounded-full bg-amber-soft px-2 py-0.5 text-[10.5px] font-medium text-amber">
+      未安装
+    </span>
+  );
+}
+
+function EnvRow({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="flex items-start gap-4 px-4 py-3">
+      <span className="w-14 shrink-0 text-[12.5px] font-medium text-ink">{label}</span>
+      <div className="min-w-0 flex-1">{children}</div>
+    </div>
+  );
+}
 
 function ContextWindowSlider({
   modelLabel,
@@ -156,16 +289,21 @@ export function SettingsDialog() {
   const deleteModelProvider = useAppStore((state) => state.deleteModelProvider);
   const saveModelProvider = useAppStore((state) => state.saveModelProvider);
   const closeSettings = useAppStore((state) => state.closeSettings);
+  const clearHistory = useAppStore((state) => state.clearHistory);
   const saveSettings = useAppStore((state) => state.saveSettings);
+  const setTheme = useAppStore((state) => state.setTheme);
   const setSkills = useAppStore((state) => state.setSkills);
   const showToast = useAppStore((state) => state.showToast);
   const openWorkspaceDialog = useAppStore((state) => state.openWorkspaceDialog);
   const settings = bootstrap?.settings;
+  const theme = settings?.theme ?? "light";
   const workspaces = bootstrap?.workspaces ?? [];
   const activeWorkspaceId = bootstrap?.activeWorkspaceId ?? null;
 
-  const [maxIterations, setMaxIterations] = useState(String(settings?.maxIterations ?? 12));
   const [webSearchEnabled, setWebSearchEnabled] = useState(settings?.webSearchEnabled ?? false);
+  const [computerControlEnabled, setComputerControlEnabled] = useState(
+    settings?.computerControlEnabled ?? false,
+  );
   const [webSearchProvider, setWebSearchProvider] = useState<WebSearchProviderId>(
     settings?.webSearchProvider ?? "exa",
   );
@@ -190,10 +328,82 @@ export function SettingsDialog() {
   const [expandedMcpId, setExpandedMcpId] = useState<string | null>(null);
   const [skillsLoading, setSkillsLoading] = useState(false);
   const skills = bootstrap?.skills ?? [];
+  const [permissions, setPermissions] = useState<PermissionConfig | null>(null);
+  const [permissionsLoading, setPermissionsLoading] = useState(false);
+  const [permissionsSaving, setPermissionsSaving] = useState(false);
+  const [permissionsError, setPermissionsError] = useState<string | null>(null);
+  const [runtimeEnv, setRuntimeEnv] = useState<RuntimeEnvironment | null>(null);
+  const [runtimeEnvLoading, setRuntimeEnvLoading] = useState(false);
+  const [runtimeEnvRefreshing, setRuntimeEnvRefreshing] = useState(false);
+  const [runtimeEnvError, setRuntimeEnvError] = useState<string | null>(null);
+  const [historyStats, setHistoryStats] = useState<HistoryStats | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyClearing, setHistoryClearing] = useState(false);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
 
   useEffect(() => {
     void loadModelProviders();
   }, [loadModelProviders]);
+
+  useEffect(() => {
+    if (section !== "permissions" || permissions) return;
+    let cancelled = false;
+    setPermissionsLoading(true);
+    api
+      .getPermissions()
+      .then((config) => {
+        if (!cancelled) {
+          setPermissions(config);
+          setPermissionsError(null);
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled) setPermissionsError(errorMessage(caught));
+      })
+      .finally(() => {
+        if (!cancelled) setPermissionsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section, permissions]);
+
+  const refreshRuntimeEnv = async () => {
+    setRuntimeEnvRefreshing(true);
+    setRuntimeEnvError(null);
+    try {
+      setRuntimeEnv(await api.getRuntimeEnvironment(true));
+    } catch (caught) {
+      setRuntimeEnvError(errorMessage(caught));
+    } finally {
+      setRuntimeEnvRefreshing(false);
+    }
+  };
+
+  const copyRuntimeEnv = async () => {
+    if (!runtimeEnv) return;
+    try {
+      await api.writeClipboard(environmentText(runtimeEnv));
+      showToast("环境信息已复制", "info");
+    } catch (caught) {
+      showToast(errorMessage(caught), "error");
+    }
+  };
+
+  const savePermissions = async () => {
+    if (!permissions) return;
+    setPermissionsSaving(true);
+    setPermissionsError(null);
+    try {
+      const saved = await api.savePermissions(permissions);
+      setPermissions(saved);
+      showToast("权限规则已保存", "info");
+    } catch (caught) {
+      setPermissionsError(errorMessage(caught));
+    } finally {
+      setPermissionsSaving(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -347,6 +557,63 @@ export function SettingsDialog() {
     ? section
     : (visibleSections[0]?.id ?? section);
 
+  useEffect(() => {
+    if (activeSection !== "history") return;
+    let cancelled = false;
+    setConfirmClearHistory(false);
+    setHistoryLoading(true);
+    api
+      .getHistoryStats()
+      .then((stats) => {
+        if (!cancelled) setHistoryStats(stats);
+      })
+      .catch((caught) => {
+        if (!cancelled) showToast(errorMessage(caught), "error");
+      })
+      .finally(() => {
+        if (!cancelled) setHistoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSection, showToast]);
+
+  const handleClearHistory = async () => {
+    setHistoryClearing(true);
+    try {
+      await clearHistory();
+      setHistoryStats({ count: 0, bytes: 0 });
+      setConfirmClearHistory(false);
+      showToast("本地历史已清理", "info");
+    } catch (caught) {
+      showToast(errorMessage(caught), "error");
+    } finally {
+      setHistoryClearing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeSection !== "runtime" || runtimeEnv) return;
+    let cancelled = false;
+    setRuntimeEnvLoading(true);
+    api
+      .getRuntimeEnvironment()
+      .then((env) => {
+        if (cancelled) return;
+        setRuntimeEnv(env);
+        setRuntimeEnvError(null);
+        setRuntimeEnvLoading(false);
+      })
+      .catch((caught) => {
+        if (cancelled) return;
+        setRuntimeEnvError(errorMessage(caught));
+        setRuntimeEnvLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSection, runtimeEnv]);
+
   const changeContextWindow = async (
     provider: ModelProvider,
     modelId: string,
@@ -442,22 +709,20 @@ export function SettingsDialog() {
     event.preventDefault();
     if (activeSection !== "runtime") return;
     setError(null);
-    const iterations = Number(maxIterations);
-    if (!Number.isFinite(iterations) || iterations < 1 || iterations > 30) {
-      setError("工具轮次需要是 1–30 之间的整数");
-      return;
-    }
     setSaving(true);
     try {
       await saveSettings({
-        maxIterations: Math.floor(iterations),
         webSearchEnabled,
         webSearchProvider,
         webSearchApiKey: webSearchKey.trim() || undefined,
         clearWebSearchApiKey: clearWebSearchKey,
+        computerControlEnabled,
       });
+      setWebSearchKey("");
+      setClearWebSearchKey(false);
     } catch (caught) {
       setError(errorMessage(caught));
+    } finally {
       setSaving(false);
     }
   };
@@ -476,7 +741,7 @@ export function SettingsDialog() {
               type="button"
               onClick={closeSettings}
               disabled={saving}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[12.5px] font-medium text-ink-soft transition hover:bg-white/70 hover:text-ink disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[12.5px] font-medium text-ink-soft transition hover:bg-surface/70 hover:text-ink disabled:opacity-60"
             >
               <ArrowLeft className="size-3.5" strokeWidth={1.9} />
               返回应用
@@ -491,7 +756,7 @@ export function SettingsDialog() {
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="搜索设置…"
                 aria-label="搜索设置"
-                className="w-full rounded-xl border border-transparent bg-white/55 py-2 pl-8 pr-3 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-line-strong/70 focus:bg-white"
+                className="w-full rounded-xl border border-transparent bg-surface/55 py-2 pl-8 pr-3 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-line-strong/70 focus:bg-surface"
               />
             </div>
           </div>
@@ -511,8 +776,8 @@ export function SettingsDialog() {
                   className={cn(
                     "flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition",
                     active
-                      ? "bg-[#e2e0d9] font-semibold text-ink"
-                      : "font-medium text-ink-soft hover:bg-white/55",
+                      ? "bg-rail-strong font-semibold text-ink"
+                      : "font-medium text-ink-soft hover:bg-surface/55",
                   )}
                 >
                   <Icon
@@ -547,7 +812,7 @@ export function SettingsDialog() {
                     <button
                       type="button"
                       onClick={() => setAddOpen(true)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
                     >
                       <Plus className="size-3.5" strokeWidth={2} />
                       添加模型
@@ -702,7 +967,7 @@ export function SettingsDialog() {
                                                     "h-6 rounded-lg border px-2 text-[11px] transition",
                                                     selected
                                                       ? "border-brand bg-brand font-medium text-white"
-                                                      : "border-line bg-white text-muted hover:border-line-strong hover:text-ink-soft",
+                                                      : "border-line bg-surface text-muted hover:border-line-strong hover:text-ink-soft",
                                                   )}
                                                 >
                                                   {option.label}
@@ -731,7 +996,7 @@ export function SettingsDialog() {
                     <button
                       type="button"
                       onClick={openWorkspaceDialog}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
                     >
                       <Plus className="size-3.5" strokeWidth={2} />
                       新建工作区
@@ -772,7 +1037,7 @@ export function SettingsDialog() {
                                   {workspace.folders.map((folder) => (
                                     <div
                                       key={folder}
-                                      className="break-all rounded-lg border border-line bg-white px-2.5 py-1.5 font-mono text-[11.5px] leading-[1.6] text-ink-soft"
+                                      className="break-all rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-[11.5px] leading-[1.6] text-ink-soft"
                                     >
                                       {folder}
                                     </div>
@@ -811,7 +1076,7 @@ export function SettingsDialog() {
                         }}
                         aria-label="刷新 MCP 服务"
                         title="刷新"
-                        className="rounded-lg border border-line bg-white p-1.5 text-ink-soft transition hover:bg-canvas"
+                        className="rounded-lg border border-line bg-surface p-1.5 text-ink-soft transition hover:bg-canvas"
                       >
                         <RefreshCw
                           className={`size-3.5 ${mcpLoading ? "animate-spin" : ""}`}
@@ -821,7 +1086,7 @@ export function SettingsDialog() {
                       <button
                         type="button"
                         onClick={() => setMcpImportOpen(true)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
                       >
                         <FileJson className="size-3.5" strokeWidth={1.9} />
                         导入 JSON
@@ -829,7 +1094,7 @@ export function SettingsDialog() {
                       <button
                         type="button"
                         onClick={() => setMcpDialogOpen(true)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
                       >
                         <Plus className="size-3.5" strokeWidth={2} />
                         添加服务
@@ -1075,7 +1340,7 @@ export function SettingsDialog() {
                         onClick={() => void refreshSkills()}
                         aria-label="刷新技能"
                         title="刷新"
-                        className="rounded-lg border border-line bg-white p-1.5 text-ink-soft transition hover:bg-canvas"
+                        className="rounded-lg border border-line bg-surface p-1.5 text-ink-soft transition hover:bg-canvas"
                       >
                         <RefreshCw
                           className={`size-3.5 ${skillsLoading ? "animate-spin" : ""}`}
@@ -1085,7 +1350,7 @@ export function SettingsDialog() {
                       <button
                         type="button"
                         onClick={() => void handleImportSkills()}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
                       >
                         <Upload className="size-3.5" strokeWidth={1.9} />
                         导入技能
@@ -1098,7 +1363,7 @@ export function SettingsDialog() {
                             .then(() => refreshSkills())
                             .catch((caught) => showToast(errorMessage(caught), "error"));
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-white px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
                       >
                         <FolderOpen className="size-3.5" strokeWidth={1.8} />
                         打开技能目录
@@ -1171,34 +1436,12 @@ export function SettingsDialog() {
                 </section>
               )}
 
+              {activeSection === "rules" && <RulesPanel />}
+
               {activeSection === "runtime" && (
                 <section className="mt-7">
                   <h3 className="mb-2.5 text-[13px] font-semibold text-ink">运行与内置工具</h3>
                   <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
-                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-                      <div className="flex min-w-0 items-start gap-3">
-                        <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas text-muted">
-                          <SlidersHorizontal className="size-3.5" strokeWidth={1.8} />
-                        </span>
-                        <div>
-                          <div className="text-[13px] font-medium text-ink">
-                            单次任务最多工具轮次
-                          </div>
-                          <div className="mt-1 text-[11.5px] leading-[1.65] text-muted">
-                            达到上限后任务会暂停，发送「继续」即可接着完成。
-                          </div>
-                        </div>
-                      </div>
-                      <input
-                        type="number"
-                        min={1}
-                        max={30}
-                        value={maxIterations}
-                        onChange={(event) => setMaxIterations(event.target.value)}
-                        className="w-20 shrink-0 rounded-xl border border-line bg-white px-2.5 py-2 text-center text-[12.5px] text-ink outline-none focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
-                      />
-                    </div>
-
                     <div className="flex items-start justify-between gap-4 px-4 py-3.5">
                       <div className="flex min-w-0 items-start gap-3">
                         <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas text-muted">
@@ -1219,7 +1462,7 @@ export function SettingsDialog() {
                                   setWebSearchKey("");
                                   setClearWebSearchKey(false);
                                 }}
-                                className="w-full rounded-lg border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none transition focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                                className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none transition focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
                               >
                                 {WEB_SEARCH_PROVIDERS.map((provider) => (
                                   <option key={provider.id} value={provider.id}>
@@ -1241,7 +1484,7 @@ export function SettingsDialog() {
                                         : `${providerMeta.name} API Key（可选，留空使用免 Key 额度）`
                                   }
                                   onChange={(event) => setWebSearchKey(event.target.value)}
-                                  className="min-w-0 flex-1 rounded-lg border border-line bg-white px-2.5 py-1.5 text-[12px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                                  className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
                                 />
                                 {providerKeyHint && !clearWebSearchKey && (
                                   <button
@@ -1286,6 +1529,38 @@ export function SettingsDialog() {
                       </button>
                     </div>
 
+                    <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+                      <div className="flex min-w-0 items-start gap-3">
+                        <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas text-muted">
+                          <MousePointer2 className="size-3.5" strokeWidth={1.8} />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[13px] font-medium text-ink">电脑控制</div>
+                          <div className="mt-1 text-[11.5px] leading-[1.65] text-muted">
+                            允许 Agent 截屏、切换窗口并模拟鼠标键盘操作本机；点击与输入等操作按审批模式确认。
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={computerControlEnabled}
+                        aria-label="电脑控制"
+                        onClick={() => setComputerControlEnabled((value) => !value)}
+                        className={cn(
+                          "relative mt-0.5 h-5 w-9 shrink-0 rounded-full transition",
+                          computerControlEnabled ? "bg-brand" : "bg-line-strong",
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(20,18,14,0.25)] transition",
+                            computerControlEnabled ? "left-[18px]" : "left-0.5",
+                          )}
+                        />
+                      </button>
+                    </div>
+
                     <div className="px-4 py-3.5">
                       <div className="mb-2 flex items-center justify-between gap-3">
                         <span className="text-[13px] font-medium text-ink">内置工具</span>
@@ -1313,6 +1588,395 @@ export function SettingsDialog() {
                       </div>
                     </div>
                   </div>
+
+                  <div className="mb-2.5 mt-7 flex items-center justify-between gap-3">
+                    <h3 className="text-[13px] font-semibold text-ink">本地运行环境</h3>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void copyRuntimeEnv()}
+                        disabled={!runtimeEnv}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-50"
+                      >
+                        <Copy className="size-3.5" strokeWidth={1.9} />
+                        复制诊断信息
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void refreshRuntimeEnv()}
+                        disabled={runtimeEnvRefreshing || runtimeEnvLoading}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={cn(
+                            "size-3.5",
+                            (runtimeEnvRefreshing || runtimeEnvLoading) && "animate-spin",
+                          )}
+                          strokeWidth={1.9}
+                        />
+                        重新检测
+                      </button>
+                    </div>
+                  </div>
+                  <div className="overflow-hidden rounded-2xl border border-line bg-surface">
+                    {runtimeEnvLoading && !runtimeEnv ? (
+                      <div className="flex items-center gap-2 px-4 py-5 text-[12.5px] text-muted">
+                        <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+                        正在检测…
+                      </div>
+                    ) : runtimeEnv ? (
+                      <>
+                        <div className="divide-y divide-line/70">
+                          <EnvRow label="系统">
+                            <span className="font-mono text-[11.5px] text-ink-soft">
+                              {osLabel(runtimeEnv.os)} · {runtimeEnv.arch}
+                            </span>
+                          </EnvRow>
+                          <EnvRow label="Shell">
+                            <span className="break-all font-mono text-[11.5px] text-ink-soft">
+                              {runtimeEnv.shell}
+                            </span>
+                          </EnvRow>
+                          <EnvRow label="Node">
+                            {runtimeEnv.node ? (
+                              <span className="font-mono text-[11.5px] text-ink-soft">
+                                {runtimeEnv.node}
+                              </span>
+                            ) : (
+                              <MissingTag />
+                            )}
+                          </EnvRow>
+                          <EnvRow label="Python">
+                            {runtimeEnv.python ? (
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-mono text-[11.5px] text-ink-soft">
+                                    {runtimeEnv.python.version}
+                                  </span>
+                                  <span className="font-mono text-[10.5px] text-faint">
+                                    {runtimeEnv.python.program}
+                                  </span>
+                                </div>
+                                {(runtimeEnv.python.libraries.length > 0 ||
+                                  runtimeEnv.python.missingLibraries.length > 0) && (
+                                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                    {runtimeEnv.python.libraries.map((lib) => (
+                                      <span
+                                        key={lib}
+                                        className="rounded-md bg-brand-soft px-1.5 py-0.5 text-[10.5px] font-medium text-brand"
+                                      >
+                                        {lib}
+                                      </span>
+                                    ))}
+                                    {runtimeEnv.python.missingLibraries.map((lib) => (
+                                      <span
+                                        key={lib}
+                                        className="rounded-md border border-dashed border-line px-1.5 py-0.5 text-[10.5px] text-faint"
+                                      >
+                                        {lib} 未安装
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <MissingTag />
+                            )}
+                          </EnvRow>
+                          <EnvRow label="Git">
+                            {runtimeEnv.git ? (
+                              <span className="font-mono text-[11.5px] text-ink-soft">
+                                {runtimeEnv.git}
+                              </span>
+                            ) : (
+                              <MissingTag />
+                            )}
+                          </EnvRow>
+                        </div>
+                        {runtimeEnvError && (
+                          <div className="border-t border-line/70 px-4 py-2.5 text-[11.5px] text-danger">
+                            {runtimeEnvError}
+                          </div>
+                        )}
+                      </>
+                    ) : runtimeEnvError ? (
+                      <div className="px-4 py-5 text-[12px] text-danger">{runtimeEnvError}</div>
+                    ) : null}
+                  </div>
+                </section>
+              )}
+
+              {activeSection === "theme" && (
+                <section className="mt-7">
+                  <h3 className="mb-2.5 text-[13px] font-semibold text-ink">主题</h3>
+                  <div className="grid max-w-[460px] grid-cols-3 gap-2.5">
+                    {THEME_OPTIONS.map((option) => {
+                      const Icon = option.icon;
+                      const active = theme === option.id;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => void setTheme(option.id)}
+                          className={cn(
+                            "flex flex-col items-center gap-2 rounded-xl border px-3 py-4 text-[12.5px] font-medium transition",
+                            active
+                              ? "border-brand bg-brand-soft text-brand"
+                              : "border-line bg-surface text-ink-soft hover:border-line-strong hover:text-ink",
+                          )}
+                        >
+                          <Icon className="size-4.5" strokeWidth={1.8} />
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {activeSection === "history" && (
+                <section className="mt-7">
+                  <h3 className="mb-2.5 text-[13px] font-semibold text-ink">本地历史</h3>
+                  <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
+                    <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+                      <div className="flex min-w-0 items-start gap-3">
+                        <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas text-muted">
+                          <History className="size-3.5" strokeWidth={1.8} />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[13px] font-medium text-ink">本地历史缓存</div>
+                          <div className="mt-1 text-[11.5px] leading-[1.65] text-muted">
+                            {historyStats
+                              ? `${historyStats.count} 条，约 ${formatBytes(historyStats.bytes)}`
+                              : historyLoading
+                                ? "正在统计…"
+                                : "—"}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+                      <div className="flex min-w-0 items-start gap-3">
+                        <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas text-muted">
+                          <Trash2 className="size-3.5" strokeWidth={1.8} />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[13px] font-medium text-ink">清理历史</div>
+                          <div className="mt-1 text-[11.5px] leading-[1.65] text-muted">
+                            删除本机保存的全部会话与消息。
+                          </div>
+                        </div>
+                      </div>
+                      {confirmClearHistory ? (
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={historyClearing}
+                            onClick={() => setConfirmClearHistory(false)}
+                            className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-muted transition hover:bg-canvas hover:text-ink disabled:opacity-60"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            disabled={historyClearing}
+                            onClick={() => void handleClearHistory()}
+                            className="inline-flex items-center gap-1 rounded-lg bg-danger px-2 py-1 text-[11.5px] font-medium text-white transition hover:brightness-95 disabled:opacity-60"
+                          >
+                            {historyClearing && (
+                              <Loader2 className="size-3 animate-spin" strokeWidth={2.2} />
+                            )}
+                            确认清理
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={historyClearing || !historyStats || historyStats.count === 0}
+                          onClick={() => setConfirmClearHistory(true)}
+                          className="shrink-0 rounded-lg border border-line bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:border-danger/30 hover:bg-danger-soft hover:text-danger disabled:cursor-default disabled:opacity-50 disabled:hover:border-line disabled:hover:bg-white disabled:hover:text-ink-soft"
+                        >
+                          清理历史
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {activeSection === "permissions" && (
+                <section className="mt-7 space-y-5">
+                  <div>
+                    <h3 className="mb-2.5 text-[13px] font-semibold text-ink">工具权限</h3>
+                    {permissionsLoading || !permissions ? (
+                      <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface px-4 py-5 text-[12.5px] text-muted">
+                        {permissionsLoading && (
+                          <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+                        )}
+                        正在载入权限规则…
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
+                        {PERMISSION_TOOL_ROWS.map((row) => (
+                          <div
+                            key={row.key}
+                            className="flex items-center justify-between gap-4 px-4 py-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[12.5px] font-medium text-ink">{row.label}</div>
+                              <div className="mt-0.5 font-mono text-[10.5px] text-faint">
+                                {row.key}
+                              </div>
+                            </div>
+                            <select
+                              aria-label={`${row.key} 权限`}
+                              value={permissions.tools[row.key] ?? "default"}
+                              onChange={(event) => {
+                                const value = event.target.value;
+                                setPermissions((prev) => {
+                                  if (!prev) return prev;
+                                  const tools = { ...prev.tools };
+                                  if (value === "default") delete tools[row.key];
+                                  else tools[row.key] = value as PermissionAction;
+                                  return { ...prev, tools };
+                                });
+                              }}
+                              className="shrink-0 rounded-lg border border-line bg-surface px-2 py-1.5 text-[12px] text-ink outline-none transition focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                            >
+                              {PERMISSION_OPTIONS.map((option) => (
+                                <option key={option.value} value={option.value}>
+                                  {option.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {permissions && (
+                    <div>
+                      <div className="mb-2.5 flex items-center justify-between gap-3">
+                        <h3 className="text-[13px] font-semibold text-ink">命令规则</h3>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPermissions((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    commandRules: [
+                                      ...prev.commandRules,
+                                      { pattern: "", decision: "ask" },
+                                    ],
+                                  }
+                                : prev,
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:bg-canvas"
+                        >
+                          <Plus className="size-3.5" strokeWidth={2} />
+                          添加规则
+                        </button>
+                      </div>
+                      <p className="mb-2 text-[11.5px] leading-[1.6] text-muted">
+                        按正则匹配完整命令；禁止规则不可被“完全访问”模式绕过。
+                      </p>
+                      {permissions.commandRules.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-line bg-panel/50 px-4 py-4 text-center text-[12px] text-faint">
+                          还没有命令规则
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {permissions.commandRules.map((rule, index) => (
+                            <div
+                              key={index}
+                              className="flex items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2"
+                            >
+                              <input
+                                value={rule.pattern}
+                                placeholder="例如 ^git (status|diff|log)"
+                                aria-label="命令规则正则"
+                                onChange={(event) =>
+                                  setPermissions((prev) => {
+                                    if (!prev) return prev;
+                                    const commandRules = prev.commandRules.map((item, i) =>
+                                      i === index ? { ...item, pattern: event.target.value } : item,
+                                    );
+                                    return { ...prev, commandRules };
+                                  })
+                                }
+                                className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-[11.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                              />
+                              <select
+                                aria-label="规则决策"
+                                value={rule.decision}
+                                onChange={(event) =>
+                                  setPermissions((prev) => {
+                                    if (!prev) return prev;
+                                    const commandRules = prev.commandRules.map((item, i) =>
+                                      i === index
+                                        ? { ...item, decision: event.target.value as PermissionAction }
+                                        : item,
+                                    );
+                                    return { ...prev, commandRules };
+                                  })
+                                }
+                                className="shrink-0 rounded-lg border border-line bg-surface px-2 py-1.5 text-[12px] text-ink outline-none transition focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                              >
+                                <option value="allow">允许</option>
+                                <option value="ask">询问</option>
+                                <option value="deny">禁止</option>
+                              </select>
+                              <button
+                                type="button"
+                                title="删除规则"
+                                aria-label="删除规则"
+                                onClick={() =>
+                                  setPermissions((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          commandRules: prev.commandRules.filter(
+                                            (_, i) => i !== index,
+                                          ),
+                                        }
+                                      : prev,
+                                  )
+                                }
+                                className="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted transition hover:bg-danger-soft hover:text-danger"
+                              >
+                                <Trash2 className="size-3.5" strokeWidth={1.8} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {permissionsError && (
+                    <div className="text-[12px] leading-[1.6] text-danger">{permissionsError}</div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="min-w-0 text-[11.5px] leading-[1.6] text-faint">
+                      保存到应用数据目录的 permissions.json；审批弹窗里的“始终允许”也会写入这里。
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void savePermissions()}
+                      disabled={!permissions || permissionsSaving}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-[12.5px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(27,92,75,0.8)] transition hover:bg-brand-strong disabled:opacity-60"
+                    >
+                      {permissionsSaving && (
+                        <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />
+                      )}
+                      保存权限规则
+                    </button>
+                  </div>
                 </section>
               )}
             </div>
@@ -1328,7 +1992,7 @@ export function SettingsDialog() {
                   type="button"
                   onClick={closeSettings}
                   disabled={saving}
-                  className="rounded-xl border border-line bg-white px-4 py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
+                  className="rounded-xl border border-line bg-surface px-4 py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
                 >
                   取消
                 </button>

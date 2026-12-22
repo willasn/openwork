@@ -90,7 +90,14 @@ pub struct TerminalExitPayload {
 fn default_shell() -> String {
     #[cfg(windows)]
     {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".to_string())
+        if let Some(path) = std::env::var_os("PATH") {
+            for name in ["pwsh.exe", "powershell.exe"] {
+                if std::env::split_paths(&path).any(|dir| dir.join(name).is_file()) {
+                    return name.to_string();
+                }
+            }
+        }
+        "powershell.exe".to_string()
     }
     #[cfg(not(windows))]
     {
@@ -107,6 +114,20 @@ fn home_dir() -> Option<PathBuf> {
         .ok()
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
+}
+
+fn normalize_cwd(cwd: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = cwd.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    cwd
 }
 
 fn resolve_cwd(state: &AppState, workspace_id: Option<&str>) -> PathBuf {
@@ -176,6 +197,7 @@ impl TerminalManager {
         cols: u16,
         rows: u16,
     ) -> AppResult<TerminalInfo> {
+        let cwd = normalize_cwd(cwd);
         let shell = default_shell();
         let SpawnedTerminal {
             master,
@@ -312,6 +334,41 @@ pub fn terminal_resize(
 pub fn terminal_kill(state: State<'_, AppState>, id: String) -> AppResult<()> {
     state.terminals.kill(&id);
     Ok(())
+}
+
+#[tauri::command]
+pub fn clipboard_read() -> AppResult<String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|error| AppError::msg(format!("读取剪贴板失败：{error}")))?;
+    clipboard
+        .get_text()
+        .map_err(|error| AppError::msg(format!("读取剪贴板失败：{error}")))
+}
+
+#[tauri::command]
+pub fn clipboard_write(text: String) -> AppResult<()> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|error| AppError::msg(format!("写入剪贴板失败：{error}")))?;
+    clipboard
+        .set_text(text)
+        .map_err(|error| AppError::msg(format!("写入剪贴板失败：{error}")))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn strips_verbatim_prefix_from_cwd() {
+        assert_eq!(
+            normalize_cwd(PathBuf::from(r"\\?\C:\work\erp")),
+            PathBuf::from(r"C:\work\erp")
+        );
+        assert_eq!(
+            normalize_cwd(PathBuf::from(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

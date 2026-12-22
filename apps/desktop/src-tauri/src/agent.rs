@@ -1,28 +1,47 @@
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use futures_util::future::join_all;
 use serde_json::{Value, json};
+use similar::{ChangeTag, TextDiff};
 use tokio::process::Command;
 use tokio::sync::watch;
 
+use crate::computer;
 use crate::error::{AppError, AppResult};
 use crate::llm::{self, ProviderConfig, ToolCall};
 use crate::mcp;
 use crate::mcp_manager;
 use crate::models::*;
+use crate::permissions::{self, Decision};
+use crate::rules::{self, RuleRegistry, RuleTrigger, MEMORY_TOOL, RULE_TOOL_READ};
 use crate::skills::{self, SkillRegistry, SKILL_TOOL_LIST_FILES, SKILL_TOOL_READ};
+use crate::snapshots;
 use crate::state::{AppState, PendingApproval};
 use crate::webfetch;
 use crate::websearch;
 
-const MAX_ITERATIONS_CAP: u32 = 30;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
+const AUTO_COMPACT_PERCENT: u64 = 80;
+const REPEATED_TOOL_ROUND_LIMIT: u32 = 3;
+const COMPACT_SYSTEM_PROMPT: &str = "你是对话上下文压缩助手。请将用户与助手的对话（含工具结果）压缩为简洁、准确、可继续工作的中文摘要。保留目标与约束、关键结论与数据、重要文件路径和命令、已完成事项与待办。只输出摘要正文，不要寒暄，不要编造未出现的信息。";
+const AUTO_COMPACT_CONTINUE_PROMPT: &str =
+    "对话上下文已自动压缩，此前内容见系统提示中的摘要。请继续完成当前任务。";
 const TERMINAL_TIMEOUT: Duration = Duration::from_secs(120);
 const MODEL_TOOL_OUTPUT_CHARS: usize = 12_000;
 const STEP_OUTPUT_CHARS: usize = 4_000;
 const MAX_EXTERNAL_TOOLS: usize = 120;
+const EXPLORE_MAX_ROUNDS: usize = 8;
+const EXPLORE_TOOL_OUTPUT_CHARS: usize = 8_000;
+const MENTION_MAX_FILES: usize = 3;
+const MENTION_FILE_CHARS: usize = 4_000;
+const EXPLORE_SYSTEM_PROMPT: &str = "你是 OpenWork 的只读探索子代理。请只使用只读工具（file_list、file_read、grep、glob，以及可用的 web_search、web_fetch）高效调查给定问题：优先用 grep/glob 缩小范围，再分段 file_read 关键片段；不要写文件或执行终端命令。信息足够后直接用简洁的中文结论回答，并给出依据的文件路径与行号。";
+const GENERAL_SYSTEM_PROMPT: &str = "你是 OpenWork 的通用子代理。请在隔离上下文中独立完成父代理交给你的子任务：可使用文件、终端、进程、网页与外部工具（写文件/执行命令仍受同样的权限审批约束），不要创建新的子代理。完成后用简洁的中文汇报结果、产物路径与关键结论。";
+const GENERAL_MAX_ROUNDS: usize = 12;
+const SUBAGENT_OUTPUT_CHARS: usize = 12_000;
 
 pub type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 
@@ -47,8 +66,11 @@ fn read_setting(db: &crate::db::Db, key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-pub fn provider_config(db: &crate::db::Db) -> AppResult<ProviderConfig> {
-    if let Some((provider, model)) = db.active_model_provider()? {
+pub fn provider_config(
+    config: &crate::config::ConfigStore,
+    db: &crate::db::Db,
+) -> AppResult<ProviderConfig> {
+    if let Some((provider, model)) = config.active_model_provider()? {
         let base_url = provider.base_url.trim().trim_end_matches('/').to_string();
         if !base_url.is_empty() && !model.trim().is_empty() {
             let model = model.trim().to_string();
@@ -59,6 +81,16 @@ pub fn provider_config(db: &crate::db::Db) -> AppResult<ProviderConfig> {
                 .filter(|name| !name.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| model.clone());
+            let thinking_effort = provider
+                .model_configs
+                .get(&model)
+                .filter(|config| config.capabilities.iter().any(|cap| cap == "thinking"))
+                .map(|config| config.thinking_effort.trim().to_string())
+                .filter(|effort| !effort.is_empty());
+            let vision = provider
+                .model_configs
+                .get(&model)
+                .is_some_and(|config| config.capabilities.iter().any(|cap| cap == "vision"));
             return Ok(ProviderConfig {
                 api_type: provider.api_type,
                 base_url,
@@ -66,6 +98,8 @@ pub fn provider_config(db: &crate::db::Db) -> AppResult<ProviderConfig> {
                 model,
                 model_display_name,
                 session_id: String::new(),
+                thinking_effort,
+                vision,
             });
         }
     }
@@ -86,6 +120,8 @@ pub fn provider_config(db: &crate::db::Db) -> AppResult<ProviderConfig> {
         model_display_name: model.clone(),
         model,
         session_id: String::new(),
+        thinking_effort: None,
+        vision: false,
     })
 }
 
@@ -124,20 +160,8 @@ const RISKY_BINARIES: &[&str] = &[
     "scp", "rsync", "ftp", "telnet", "osascript", "crontab", "systemctl", "brew",
 ];
 
-fn is_risky_command(command: &str) -> bool {
+pub fn is_risky_command(command: &str) -> bool {
     let lower = command.to_lowercase();
-    let tokens: Vec<&str> = lower
-        .split(|c: char| {
-            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '`' | '$' | '<' | '>')
-        })
-        .filter(|token| !token.is_empty())
-        .collect();
-    if tokens
-        .iter()
-        .any(|token| RISKY_BINARIES.contains(token))
-    {
-        return true;
-    }
     if lower.contains("~")
         || lower.contains("../")
         || lower.contains("..\\")
@@ -146,19 +170,249 @@ fn is_risky_command(command: &str) -> bool {
     {
         return true;
     }
-    tokens.iter().any(|token| {
-        let path = token.trim_matches(|c| c == '"' || c == '\'');
-        path.starts_with('/') && path != "/dev/null"
-    })
+    let tokens: Vec<&str> = lower
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '`' | '$' | '<' | '>')
+        })
+        .map(|token| token.trim_matches(|c| matches!(c, '"' | '\'' | ',')))
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens
+        .iter()
+        .any(|token| RISKY_BINARIES.contains(token))
+    {
+        return true;
+    }
+    tokens.iter().any(|token| looks_like_absolute_path(token))
 }
 
-pub fn max_iterations(db: &crate::db::Db) -> u32 {
-    db.get_setting("max_iterations")
+/// 绝对路径判断只接受纯路径字符，避免把节点脚本里的正则字面量（如 `/^model/`、`/gm`）误判成越界路径。
+fn looks_like_absolute_path(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() || rest.ends_with('/') || token == "/dev/null" {
+        return false;
+    }
+    if !rest
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~'))
+    {
+        return false;
+    }
+    rest.contains('/')
+        || matches!(
+            rest,
+            "etc" | "root" | "home" | "usr" | "bin" | "sbin" | "var" | "tmp" | "opt" | "proc"
+                | "sys" | "dev" | "boot" | "mnt" | "srv" | "run" | "users"
+        )
+}
+
+fn parse_context_window_tokens(label: &str) -> u64 {
+    let upper = label.trim().to_ascii_uppercase();
+    let (number, scale) = if let Some(number) = upper.strip_suffix('K') {
+        (number, 1_000u64)
+    } else if let Some(number) = upper.strip_suffix('M') {
+        (number, 1_000_000u64)
+    } else {
+        (upper.as_str(), 1u64)
+    };
+    number
+        .trim()
+        .parse::<f64>()
         .ok()
-        .flatten()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(DEFAULT_MAX_ITERATIONS)
-        .clamp(1, MAX_ITERATIONS_CAP)
+        .map(|value| (value * scale as f64).round() as u64)
+        .filter(|tokens| *tokens > 0)
+        .unwrap_or(200_000)
+}
+
+fn context_window_limit(config: &crate::config::ConfigStore) -> u64 {
+    if let Ok(Some((provider, model))) = config.active_model_provider()
+        && let Some(model_config) = provider.model_configs.get(&model)
+    {
+        return parse_context_window_tokens(&model_config.default_context_window);
+    }
+    200_000
+}
+
+fn estimate_request_tokens(messages: &[Value], tools: &[Value]) -> u64 {
+    let mut tokens = 0u64;
+    for message in messages {
+        if let Some(content) = message.get("content").and_then(Value::as_str) {
+            tokens += llm::estimate_text_tokens(content);
+        }
+        if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                tokens += llm::estimate_text_tokens(&call.to_string());
+            }
+        }
+    }
+    for tool in tools {
+        tokens += llm::estimate_text_tokens(&tool.to_string());
+    }
+    tokens
+}
+
+fn tool_call_signature(calls: &[ToolCall]) -> String {
+    calls
+        .iter()
+        .map(|call| format!("{}({})", call.name, call.arguments.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn prompt_with_summary(base: &str, summary: Option<&str>) -> String {
+    match summary.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(summary) => format!("{base}\n\n## 此前对话摘要\n{summary}"),
+        None => base.to_string(),
+    }
+}
+
+pub fn render_context_transcript(summary: Option<&str>, messages: &[Message]) -> String {
+    let summary_block = summary
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("【此前对话摘要】\n{value}"))
+        .unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    for message in messages {
+        match message.role.as_str() {
+            "user" => {
+                let content = truncate_chars(message.content.trim(), 4000);
+                if !content.is_empty() {
+                    parts.push(format!("用户：\n{content}"));
+                }
+            }
+            "assistant" => {
+                let mut section = truncate_chars(message.content.trim(), 4000);
+                if let Some(calls) = message.tool_calls.as_ref().and_then(Value::as_array) {
+                    for call in calls {
+                        let name = call
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let arguments = call
+                            .pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if !section.is_empty() {
+                            section.push('\n');
+                        }
+                        section.push_str(&format!(
+                            "调用工具 {name}({})",
+                            truncate_chars(arguments, 800)
+                        ));
+                    }
+                }
+                if !section.trim().is_empty() {
+                    parts.push(format!("助手：\n{}", truncate_chars(&section, 4000)));
+                }
+            }
+            "tool" => {
+                let content = truncate_chars(message.content.trim(), 2500);
+                if !content.is_empty() {
+                    let name = message.name.as_deref().unwrap_or("工具");
+                    parts.push(format!("工具结果（{name}）：\n{content}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = parts.join("\n\n");
+    let summary_len = summary_block.chars().count();
+    let max_body = 60_000usize.saturating_sub(summary_len + 2);
+    let body = if body.chars().count() > max_body {
+        let skip = body.chars().count() - max_body;
+        body.chars().skip(skip).collect::<String>()
+    } else {
+        body
+    };
+    match (summary_block.is_empty(), body.is_empty()) {
+        (true, _) => body,
+        (false, true) => summary_block,
+        (false, false) => format!("{summary_block}\n\n{body}"),
+    }
+}
+
+pub async fn summarize_conversation(
+    client: &reqwest::Client,
+    provider: &ProviderConfig,
+    transcript: &str,
+) -> AppResult<String> {
+    let payload = vec![
+        json!({"role": "system", "content": COMPACT_SYSTEM_PROMPT}),
+        json!({"role": "user", "content": format!("请压缩以下对话内容：\n\n{transcript}")}),
+    ];
+    let collected = Arc::new(Mutex::new(String::new()));
+    let sink = collected.clone();
+    let outcome = llm::stream_chat(client, provider, &payload, &[], move |delta| {
+        if let llm::StreamDelta::Content(text) = delta {
+            sink.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push_str(&text);
+        }
+    })
+    .await?;
+    let streamed = collected
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let raw = if outcome.content.trim().is_empty() {
+        streamed
+    } else {
+        outcome.content
+    };
+    let summary = truncate_chars(raw.trim(), 12_000);
+    if summary.is_empty() {
+        return Err(AppError::msg("模型返回了空的压缩结果，请稍后重试"));
+    }
+    Ok(summary)
+}
+
+async fn auto_compact_session_context(
+    sink: &EventSink,
+    state: &AppState,
+    client: &reqwest::Client,
+    provider: &ProviderConfig,
+    session_id: &str,
+) -> AppResult<bool> {
+    let session = state
+        .db
+        .get_session(session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let cutoff = session.context_cutoff_seq;
+    let messages: Vec<Message> = state
+        .db
+        .list_messages(session_id)?
+        .into_iter()
+        .filter(|message| message.seq > cutoff)
+        .collect();
+    if messages.is_empty() {
+        return Ok(false);
+    }
+    let transcript = render_context_transcript(session.context_summary.as_deref(), &messages);
+    if transcript.trim().is_empty() {
+        return Ok(false);
+    }
+    let summary = summarize_conversation(client, provider, &transcript).await?;
+    let cutoff_seq = messages
+        .iter()
+        .map(|message| message.seq)
+        .max()
+        .unwrap_or(cutoff);
+    let updated = state
+        .db
+        .set_session_context(session_id, &summary, cutoff_seq)?;
+    emit(
+        sink,
+        AgentEvent::SessionUpdated {
+            session: updated,
+        },
+    );
+    Ok(true)
 }
 
 fn approval_prompt(mode: ApprovalMode) -> &'static str {
@@ -190,35 +444,66 @@ fn system_prompt(
     roots: &[WorkspaceRoot],
     mode: ApprovalMode,
     web_search_enabled: bool,
+    computer_control_enabled: bool,
     skill_prompt: Option<&str>,
 ) -> String {
-    let base = system_prompt_base(roots, mode, web_search_enabled);
+    let base = system_prompt_base(roots, mode, web_search_enabled, computer_control_enabled);
     match skill_prompt {
         Some(section) if !section.trim().is_empty() => format!("{base}\n\n{section}"),
         _ => base,
     }
 }
 
-fn system_prompt_base(roots: &[WorkspaceRoot], mode: ApprovalMode, web_search_enabled: bool) -> String {
+const COMPUTER_PROMPT: &str = "操作图形界面时：先用 screen_capture 看清当前屏幕，用 window_list / window_focus 找到并切换到目标窗口；鼠标工具坐标直接使用最近一次截屏的截图坐标（非主屏要传对应的 monitor 编号），工具会自动换算；每次点击、输入或拖拽后重新截屏确认结果；找不到元素时不要盲目点击，操作未生效先查明原因再重试。";
+
+fn system_prompt_base(
+    roots: &[WorkspaceRoot],
+    mode: ApprovalMode,
+    web_search_enabled: bool,
+    computer_control_enabled: bool,
+) -> String {
     let today = chrono::Local::now().format("%Y-%m-%d");
     if roots.is_empty() {
-        if web_search_enabled {
-            return format!(
-                "你是 OpenWork，一个本地优先的 AI 办公 Agent 工作台。请帮助用户把工作真正做完，产出可直接使用的文件或结论。\n\n\
-当前任务未指定工作区，本次没有文件或终端工具可用，但可以使用 web_search 搜索网页、web_fetch 读取网页正文。请根据对话内容和工具结果回答，不要声称读取、写入文件或执行了命令。\n\
-当前日期：{today}\n\n\
-工作方式：\n\
-1. 默认使用用户的语言回复；默认中文。回复清晰、直接，最终结果用 Markdown 排版。\n\
-2. 遇到需要实时信息、外部资料或你不确定的事实时，先用 web_search 搜索；需要核对来源原文或读取用户给出的链接时，用 web_fetch 抓取正文；回答中保留来源链接，不要编造链接或来源。\n\
-3. 若任务需要访问本地文件或执行命令，请说明需要先在输入框选择工作区。"
-            );
-        }
-        return "你是 OpenWork，一个本地优先的 AI 办公 Agent 工作台。请帮助用户把工作真正做完，产出可直接使用的文件或结论。\n\n\
+        if !web_search_enabled && !computer_control_enabled {
+            return "你是 OpenWork，一个本地优先的 AI 办公 Agent 工作台。请帮助用户把工作真正做完，产出可直接使用的文件或结论。\n\n\
 当前任务未指定工作区，本次没有文件或终端工具可用。请直接根据对话内容回答或协助用户，不要声称读取、写入文件或执行了命令。\n\n\
 工作方式：\n\
 1. 默认使用用户的语言回复；默认中文。回复清晰、直接，最终结果用 Markdown 排版。\n\
 2. 若任务需要访问本地文件或执行命令，请说明需要先在输入框选择工作区。"
-            .to_string();
+                .to_string();
+        }
+        let mut available = Vec::new();
+        if web_search_enabled {
+            available.push("可以使用 web_search 搜索网页、web_fetch 读取网页正文");
+        }
+        if computer_control_enabled {
+            available.push("可以使用电脑控制工具查看并操作本机桌面");
+        }
+        let mut steps = vec![
+            "1. 默认使用用户的语言回复；默认中文。回复清晰、直接，最终结果用 Markdown 排版。"
+                .to_string(),
+        ];
+        if web_search_enabled {
+            steps.push(format!(
+                "{}. 遇到需要实时信息、外部资料或你不确定的事实时，先用 web_search 搜索；需要核对来源原文或读取用户给出的链接时，用 web_fetch 抓取正文；回答中保留来源链接，不要编造链接或来源。",
+                steps.len() + 1
+            ));
+        }
+        if computer_control_enabled {
+            steps.push(format!("{}. {COMPUTER_PROMPT}", steps.len() + 1));
+        }
+        steps.push(format!(
+            "{}. 若任务需要访问本地文件或执行命令，请说明需要先在输入框选择工作区。",
+            steps.len() + 1
+        ));
+        return format!(
+            "你是 OpenWork，一个本地优先的 AI 办公 Agent 工作台。请帮助用户把工作真正做完，产出可直接使用的文件或结论。\n\n\
+当前任务未指定工作区，本次没有文件或终端工具可用，但{}。请根据对话内容和工具结果回答，不要声称读取、写入文件或执行了命令。\n\
+当前日期：{today}\n\n\
+工作方式：\n{}",
+            available.join("；"),
+            steps.join("\n")
+        );
     }
     let workspace_desc = if roots.len() == 1 {
         format!("当前工作区目录：{}", roots[0].path.display())
@@ -238,11 +523,19 @@ fn system_prompt_base(roots: &[WorkspaceRoot], mode: ApprovalMode, web_search_en
         ));
         lines.join("\n")
     };
-    let tools_desc = if web_search_enabled {
-        "你拥有内置工具：file_list、file_read、file_write、terminal_run、web_search、web_fetch。需要了解资料时先读文件；需要交付文件时用 file_write 写入工作区（使用上面说明的相对路径）。"
+    let web_tools_note = if web_search_enabled {
+        "、web_search、web_fetch"
     } else {
-        "你拥有内置工具：file_list、file_read、file_write、terminal_run。需要了解资料时先读文件；需要交付文件时用 file_write 写入工作区（使用上面说明的相对路径）。"
+        ""
     };
+    let computer_tools_note = if computer_control_enabled {
+        "、screen_capture、window_list、window_focus、mouse_move、mouse_click、mouse_drag、mouse_scroll、key_press、type_text"
+    } else {
+        ""
+    };
+    let tools_desc = format!(
+        "你拥有内置工具：file_list、file_read、file_write、edit、file_move、file_copy、file_delete、file_mkdir、grep、glob、explore、task、task_status、todo_write、process_start、process_output、process_input、process_signal、process_stop、process_list、terminal_run{web_tools_note}{computer_tools_note}。找文件名用 glob，搜内容用 grep（可用 glob/type 过滤，output_mode 控制只返回文件或计数）；file_read 返回带行号内容并支持 start_line/end_line 分段续读，也可直接读取图片、PDF（page_start/page_end）与 DOCX/XLSX/PPTX 摘要；修改已有文件优先用 edit（old 片段必须带足够上下文保证唯一，支持多条 edits 与 replace_all），新建或整文件重写才用 file_write；移动、复制、删除、建目录用 file_move、file_copy、file_delete、file_mkdir（删除需用户审批，非空目录递归需 recursive=true）；大范围调查可交给 explore 子代理，独立子任务用 task（subagent_type=explore 只读 / general 可执行写操作，需要并发时 background=true 后用 task_status 查询）；多步骤任务（预计 3 步以上）先用 todo_write 建立计划并在每步完成后更新；需要长期运行的服务（开发服务器、watch、REPL、交互式脚本）用 process_start 后台启动，再配合 process_output 按 cursor 增量读取、process_input 交互输入、process_signal/process_stop 结束；交付文件用 file_write。"
+    );
     let mut steps = vec![
         "1. 默认使用用户的语言回复；默认中文。回复清晰、直接，最终结果用 Markdown 排版。"
             .to_string(),
@@ -254,9 +547,21 @@ fn system_prompt_base(roots: &[WorkspaceRoot], mode: ApprovalMode, web_search_en
                 .to_string(),
         );
     }
+    if computer_control_enabled {
+        steps.push(format!("{}. {COMPUTER_PROMPT}", steps.len() + 1));
+    }
     let approval = approval_prompt(mode);
+    let shell_note = if cfg!(target_os = "windows") {
+        "终端是 Windows 的 cmd，请使用 cmd/PowerShell 语法，不要使用 grep、ls、cat 等 Unix 命令。"
+    } else {
+        "终端为 sh。"
+    };
     steps.push(format!(
-        "{}. 需要运行脚本、转换/生成 Office 文档（如通过 python-docx、python-pptx、openpyxl）、处理数据或批量操作时，用 terminal_run。{approval}",
+        "{}. 仅在需要运行脚本、转换/生成 Office 文档（如通过 python-docx、python-pptx、openpyxl）、处理数据或批量操作时才用 terminal_run；{shell_note}{approval}",
+        steps.len() + 1
+    ));
+    steps.push(format!(
+        "{}. 同一轮里可以并行发起多个独立的只读检索（grep/glob/file_read/explore）；用户消息里的 @路径 是工作区文件提及，会自动附带文件内容；回答「架构是什么」「项目是干嘛的」这类问题时，先用 glob/grep 收集关键证据，信息足够就直接给出结论；不要写临时脚本验证已经能直接读到的内容，也不要在问题已能回答时继续扩展调查。",
         steps.len() + 1
     ));
     steps.push(format!(
@@ -280,10 +585,166 @@ fn system_prompt_base(roots: &[WorkspaceRoot], mode: ApprovalMode, web_search_en
     )
 }
 
+fn extract_rule_mentions(content: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in content.split_whitespace() {
+        let Some(rest) = raw.strip_prefix('#') else {
+            continue;
+        };
+        let trimmed = rest
+            .trim_start_matches('#')
+            .trim_end_matches(|c: char| {
+                matches!(
+                    c,
+                    ',' | '，'
+                        | '。'
+                        | '.'
+                        | '；'
+                        | ';'
+                        | ':'
+                        | '：'
+                        | ')'
+                        | '）'
+                        | '、'
+                        | '！'
+                        | '!'
+                        | '?'
+                        | '？'
+                        | ']'
+                        | '】'
+                )
+            });
+        if trimmed.is_empty() || out.iter().any(|item| item == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+fn extract_file_mentions(content: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in content.split_whitespace() {
+        let Some(rest) = raw.strip_prefix('@') else {
+            continue;
+        };
+        let trimmed = rest.trim_end_matches(|c: char| {
+            matches!(
+                c,
+                ',' | '，'
+                    | '。'
+                    | '.'
+                    | '；'
+                    | ';'
+                    | ':'
+                    | '：'
+                    | ')'
+                    | '）'
+                    | '、'
+                    | '！'
+                    | '!'
+                    | '?'
+                    | '？'
+                    | ']'
+                    | '】'
+            )
+        });
+        if trimmed.is_empty() || out.iter().any(|item| item == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+/// Expands `@relative/path` mentions in user messages into attached file contents.
+fn expand_file_mentions(roots: &[WorkspaceRoot], messages: &mut [Value]) {
+    if roots.is_empty() {
+        return;
+    }
+    let mut budget = MENTION_MAX_FILES;
+    for message in messages.iter_mut() {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(content) = message.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        if content.contains("[用户 @ 提及的文件]") {
+            continue;
+        }
+        let mut sections: Vec<String> = Vec::new();
+        for mention in extract_file_mentions(content) {
+            if budget == 0 {
+                break;
+            }
+            let Ok((_, target, display)) = mcp::resolve_existing_in(roots, &mention) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&target) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > mcp::MAX_READ_BYTES {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&target) else {
+                continue;
+            };
+            budget -= 1;
+            sections.push(format!(
+                "### {display}\n{}",
+                truncate_chars(text.trim_end(), MENTION_FILE_CHARS)
+            ));
+        }
+        if sections.is_empty() {
+            continue;
+        }
+        let expanded = format!("{content}\n\n[用户 @ 提及的文件]\n{}", sections.join("\n\n"));
+        message["content"] = Value::String(expanded);
+    }
+}
+
+const MAX_INLINE_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+
+fn tool_message_content(tool_message: &Message) -> Value {
+    let attachments = tool_message.attachments.as_deref().unwrap_or(&[]);
+    if attachments.is_empty() {
+        return Value::String(tool_message.content.clone());
+    }
+    let mut parts = vec![json!({"type": "text", "text": tool_message.content})];
+    for attachment in attachments {
+        let Ok(metadata) = std::fs::metadata(&attachment.path) else {
+            continue;
+        };
+        if metadata.len() > MAX_INLINE_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&attachment.path) else {
+            continue;
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": {"url": format!("data:{};base64,{}", attachment.mime, encoded)}
+        }));
+    }
+    if parts.len() == 1 {
+        Value::String(tool_message.content.clone())
+    } else {
+        Value::Array(parts)
+    }
+}
+
 /// Converts persisted chat history into sanitized OpenAI-compatible messages.
 /// Any assistant tool_call without a matching tool result gets a synthetic result so
 /// a previously interrupted run can never poison the next turn.
-pub fn build_llm_history(history: &[Message], system: &str) -> Vec<Value> {
+/// When `include_reasoning` is set, assistant messages carry their stored
+/// `reasoning_content` back; DeepSeek requires it whenever the request sends tools.
+pub fn build_llm_history(
+    history: &[Message],
+    system: &str,
+    include_reasoning: bool,
+) -> Vec<Value> {
     let mut out = vec![json!({"role": "system", "content": system})];
     let mut index = 0;
     while index < history.len() {
@@ -300,8 +761,21 @@ pub fn build_llm_history(history: &[Message], system: &str) -> Vec<Value> {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                let reasoning = include_reasoning
+                    .then(|| {
+                        message
+                            .reasoning
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                    })
+                    .flatten();
                 if calls.is_empty() {
-                    out.push(json!({"role": "assistant", "content": message.content}));
+                    let mut assistant = json!({"role": "assistant", "content": message.content});
+                    if let Some(reasoning) = reasoning {
+                        assistant["reasoning_content"] = json!(reasoning);
+                    }
+                    out.push(assistant);
                     index += 1;
                     continue;
                 }
@@ -312,6 +786,9 @@ pub fn build_llm_history(history: &[Message], system: &str) -> Vec<Value> {
                 };
                 let mut assistant = json!({"role": "assistant", "content": content});
                 assistant["tool_calls"] = Value::Array(calls.clone());
+                if let Some(reasoning) = reasoning {
+                    assistant["reasoning_content"] = json!(reasoning);
+                }
                 out.push(assistant);
 
                 let required: Vec<String> = calls
@@ -328,7 +805,7 @@ pub fn build_llm_history(history: &[Message], system: &str) -> Vec<Value> {
                         out.push(json!({
                             "role": "tool",
                             "tool_call_id": call_id,
-                            "content": tool_message.content
+                            "content": tool_message_content(tool_message)
                         }));
                         answered.insert(call_id);
                     }
@@ -458,10 +935,26 @@ fn register_artifact(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct TokenUsage {
+    input: i64,
+    output: i64,
+    cached: i64,
+    reasoning: i64,
+}
+
+impl TokenUsage {
+    fn is_empty(&self) -> bool {
+        self.input == 0 && self.output == 0 && self.cached == 0 && self.reasoning == 0
+    }
+}
+
 struct ToolOutcome {
     model_text: String,
     step_status: String,
     step_output: String,
+    attachments: Vec<MessageAttachment>,
+    usage: TokenUsage,
 }
 
 impl ToolOutcome {
@@ -470,6 +963,22 @@ impl ToolOutcome {
             model_text,
             step_status: "completed".to_string(),
             step_output,
+            attachments: Vec::new(),
+            usage: TokenUsage::default(),
+        }
+    }
+
+    fn success_with_attachments(
+        model_text: String,
+        step_output: String,
+        attachments: Vec<MessageAttachment>,
+    ) -> Self {
+        Self {
+            model_text,
+            step_status: "completed".to_string(),
+            step_output,
+            attachments,
+            usage: TokenUsage::default(),
         }
     }
 
@@ -478,12 +987,31 @@ impl ToolOutcome {
             step_output: model_text.clone(),
             model_text,
             step_status: step_status.to_string(),
+            attachments: Vec::new(),
+            usage: TokenUsage::default(),
         }
+    }
+
+    fn with_usage(mut self, usage: TokenUsage) -> Self {
+        self.usage = usage;
+        self
     }
 }
 
 fn truncate_text(text: &str, max_chars: usize) -> String {
     truncate_chars(text, max_chars)
+}
+
+fn decode_terminal_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    if cfg!(target_os = "windows") {
+        let (decoded, _, _) = encoding_rs::GBK.decode(bytes);
+        decoded.into_owned()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
 }
 
 async fn run_terminal(
@@ -523,69 +1051,81 @@ async fn run_terminal(
     let cwd_display = cwd.to_string_lossy().to_string();
 
     let mode = approval_mode(&state.db);
-    let requires_approval = match mode {
-        ApprovalMode::Ask => true,
-        ApprovalMode::Auto => is_risky_command(&command),
-        ApprovalMode::Full => false,
-    };
-    let approved = if requires_approval {
-        let approval_id = new_id();
-        let (sender, receiver) = tokio::sync::oneshot::channel::<bool>();
-        {
-            let mut guard = state.approvals.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                approval_id.clone(),
-                PendingApproval {
-                    task_id: task_id.to_string(),
-                    sender,
-                },
-            );
+    let decision = state
+        .permissions
+        .decide("terminal_run", raw_args, mode);
+    let (approved, rule_source) = match decision {
+        Decision::Allow { rule_source } => (true, rule_source),
+        Decision::Deny {
+            reason: deny_reason,
+            rule_source,
+        } => {
+            let audit_id = state
+                .db
+                .insert_audit(NewAudit {
+                    session_id,
+                    task_id: Some(task_id),
+                    tool: "terminal_run",
+                    command: &command,
+                    cwd: &cwd_display,
+                    decision: "denied",
+                    rule_source: Some(&rule_source),
+                })
+                .unwrap_or_default();
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    None,
+                    0,
+                    &truncate_chars(&deny_reason, 400),
+                );
+            }
+            let _ = state
+                .db
+                .set_step_status(step_id, "denied", Some(&deny_reason));
+            let _ = emit_task(sink, state, task_id);
+            return ToolOutcome {
+                model_text: format!(
+                    "该命令被安全规则禁止执行：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
+                ),
+                step_status: "denied".to_string(),
+                step_output: deny_reason,
+                attachments: Vec::new(),
+                usage: TokenUsage::default(),
+            };
         }
-
-        let _ = state
-            .db
-            .set_step_status(step_id, TASK_WAITING_APPROVAL, None);
-        let _ = state
-            .db
-            .set_task_status(task_id, TASK_WAITING_APPROVAL, None);
-        let _ = emit_task(sink, state, task_id);
-        emit(
-            sink,
-            AgentEvent::ApprovalRequested {
-                approval_id: approval_id.clone(),
-                session_id: session_id.to_string(),
-                task_id: task_id.to_string(),
-                step_id: step_id.to_string(),
-                kind: "terminal".to_string(),
-                command: command.clone(),
-                cwd: cwd_display.clone(),
-                reason,
-                mcp_server: None,
-                mcp_tool: None,
-                mcp_arguments: None,
-            },
-        );
-
-        let approved = match tokio::time::timeout(APPROVAL_TIMEOUT, receiver).await {
-            Ok(Ok(true)) => true,
-            _ => false,
-        };
-        if !approved {
-            let mut guard = state.approvals.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&approval_id);
+        Decision::Ask {
+            reason: decide_reason,
+            rule_source,
+        } => {
+            let (allowed, remember) = request_approval(
+                sink,
+                state,
+                session_id,
+                task_id,
+                step_id,
+                "terminal",
+                "terminal_run",
+                command.clone(),
+                cwd_display.clone(),
+                reason.or(Some(decide_reason)),
+                Some(rule_source.clone()),
+                None,
+            )
+            .await;
+            let rule_source = if allowed {
+                match remember_scope(&remember) {
+                    Some(scope) => state
+                        .permissions
+                        .remember("terminal_run", Some(&command), scope)
+                        .unwrap_or(rule_source),
+                    None => rule_source,
+                }
+            } else {
+                rule_source
+            };
+            (allowed, rule_source)
         }
-        emit(
-            sink,
-            AgentEvent::ApprovalResolved {
-                approval_id,
-                session_id: session_id.to_string(),
-                task_id: task_id.to_string(),
-                approved,
-            },
-        );
-        approved
-    } else {
-        true
     };
 
     let audit_id = state
@@ -597,6 +1137,7 @@ async fn run_terminal(
             command: &command,
             cwd: &cwd_display,
             decision: if approved { "allowed" } else { "denied" },
+            rule_source: Some(&rule_source),
         })
         .unwrap_or_default();
 
@@ -612,6 +1153,8 @@ async fn run_terminal(
                     .to_string(),
             step_status: "denied".to_string(),
             step_output: "用户拒绝执行".to_string(),
+            attachments: Vec::new(),
+            usage: TokenUsage::default(),
         };
     }
 
@@ -622,7 +1165,10 @@ async fn run_terminal(
     let started = Instant::now();
     let mut command_builder = if cfg!(target_os = "windows") {
         let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(&command);
+        // Windows 默认 GBK 代码页，先切到 UTF-8 再执行，避免中文输出乱码回传给模型。
+        cmd.arg("/C").arg(format!("chcp 65001>nul & {command}"));
+        cmd.env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8");
         cmd
     } else {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
@@ -630,6 +1176,15 @@ async fn run_terminal(
         cmd.arg("-c").arg(&command);
         cmd
     };
+    command_builder.env_clear();
+    for (key, value) in permissions::sanitized_env_vars() {
+        command_builder.env(key, value);
+    }
+    if cfg!(target_os = "windows") {
+        command_builder
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8");
+    }
     command_builder
         .current_dir(&cwd)
         .stdin(std::process::Stdio::null())
@@ -660,10 +1215,10 @@ async fn run_terminal(
         Ok(Ok(output)) => {
             let duration_ms = started.elapsed().as_millis() as i64;
             let exit_code = output.status.code().map(|code| code as i64);
-            let stdout = String::from_utf8_lossy(&output.stdout)
+            let stdout = decode_terminal_output(&output.stdout)
                 .trim_end()
                 .to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr)
+            let stderr = decode_terminal_output(&output.stderr)
                 .trim_end()
                 .to_string();
             let mut combined = String::new();
@@ -680,6 +1235,10 @@ async fn run_terminal(
             if combined.trim().is_empty() {
                 combined = "（命令没有输出）".to_string();
             }
+            combined = permissions::redact_secrets(
+                &combined,
+                &permissions::collect_secrets(&state.db, &state.config),
+            );
             let code_label = match exit_code {
                 Some(code) => code.to_string(),
                 None => {
@@ -712,6 +1271,8 @@ async fn run_terminal(
                     model_text,
                     step_status: "failed".to_string(),
                     step_output,
+                    attachments: Vec::new(),
+                    usage: TokenUsage::default(),
                 }
             }
         }
@@ -746,6 +1307,7 @@ async fn run_terminal(
     }
 }
 
+#[derive(Clone)]
 struct ExternalToolRoute {
     exposed_name: String,
     server_id: String,
@@ -754,13 +1316,1266 @@ struct ExternalToolRoute {
     approval_policy: String,
 }
 
+#[derive(Clone)]
+struct BaselineRecord {
+    original: Option<String>,
+    baseline_exists: bool,
+    snapshot_path: Option<String>,
+}
+
+impl BaselineRecord {
+    fn reversible(&self) -> bool {
+        self.snapshot_path.as_deref() != Some(snapshots::SKIPPED_SNAPSHOT)
+    }
+}
+
+#[derive(Default)]
+struct TaskFileChanges {
+    /// State before the first modification in this task, keyed by display path.
+    baselines: HashMap<String, BaselineRecord>,
+    files: HashMap<String, FileChange>,
+}
+
+struct FileWriteBaseline {
+    target: PathBuf,
+    display: String,
+}
+
+struct BackgroundTaskState {
+    status: String,
+    output: String,
+}
+
+#[derive(Clone)]
 struct TaskTools {
     workspace: mcp::WorkspaceDirs,
     peer: rmcp::service::Peer<rmcp::RoleClient>,
     client: reqwest::Client,
+    provider: ProviderConfig,
+    web_search_enabled: bool,
     external: Vec<ExternalToolRoute>,
-    skills: SkillRegistry,
+    skills: Arc<SkillRegistry>,
     skill_tools_enabled: bool,
+    rules: Arc<RuleRegistry>,
+    rule_tools_enabled: bool,
+    touched_paths: Arc<Mutex<HashSet<String>>>,
+    manual_rules: Arc<Mutex<HashSet<String>>>,
+    file_changes: Arc<Mutex<TaskFileChanges>>,
+    depth: u8,
+    reads: Arc<Mutex<HashMap<String, (u64, u128)>>>,
+    background: Arc<Mutex<HashMap<String, BackgroundTaskState>>>,
+}
+
+impl TaskTools {
+    fn with_depth(&self, depth: u8) -> Self {
+        let mut child = self.clone();
+        child.depth = depth;
+        child
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TaskBudget {
+    max_rounds: u32,
+    max_wall_seconds: u64,
+    max_total_tokens: u64,
+}
+
+impl TaskBudget {
+    fn exceeded(&self, rounds: u32, elapsed: Duration, tokens: u64) -> bool {
+        rounds >= self.max_rounds
+            || elapsed.as_secs() > self.max_wall_seconds
+            || (self.max_total_tokens > 0 && tokens > self.max_total_tokens)
+    }
+
+    fn near_limit(&self, rounds: u32, elapsed: Duration, tokens: u64) -> bool {
+        rounds * 10 >= self.max_rounds * 8
+            || elapsed.as_secs() * 10 >= self.max_wall_seconds * 8
+            || (self.max_total_tokens > 0 && tokens * 10 >= self.max_total_tokens * 8)
+    }
+}
+
+fn task_budget(db: &crate::db::Db, context_limit: u64) -> TaskBudget {
+    let parse = |key: &str| -> Option<u64> {
+        db.get_setting(key)
+            .ok()
+            .flatten()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+    };
+    TaskBudget {
+        max_rounds: parse("task_max_rounds").unwrap_or(40).min(500) as u32,
+        max_wall_seconds: parse("task_max_wall_seconds").unwrap_or(600),
+        max_total_tokens: parse("task_max_total_tokens").unwrap_or_else(|| context_limit.saturating_mul(4)),
+    }
+}
+
+fn diff_line_counts(old: &str, new: &str) -> (u32, u32) {
+    if old == new {
+        return (0, 0);
+    }
+    let diff = TextDiff::from_lines(old, new);
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Insert => added += 1,
+            ChangeTag::Delete => removed += 1,
+            ChangeTag::Equal => {}
+        }
+    }
+    (added, removed)
+}
+
+fn capture_file_baseline(
+    workspace: &mcp::WorkspaceDirs,
+    tool_name: &str,
+    path_arg: &str,
+) -> Option<FileWriteBaseline> {
+    let roots = mcp::load_roots(workspace).ok()?;
+    let (target, display) = if tool_name == "file_write" {
+        mcp::resolve_for_write_in(&roots, path_arg).ok()?
+    } else {
+        let (_, target, display) = mcp::resolve_existing_in(&roots, path_arg).ok()?;
+        (target, display)
+    };
+    Some(FileWriteBaseline { target, display })
+}
+
+fn ensure_baseline_snapshot(
+    snapshots_root: &Path,
+    task_id: &str,
+    file_changes: &Arc<Mutex<TaskFileChanges>>,
+    baseline: &FileWriteBaseline,
+) {
+    let already_captured = {
+        let guard = file_changes.lock().unwrap_or_else(|e| e.into_inner());
+        guard.baselines.contains_key(&baseline.display)
+    };
+    if already_captured {
+        return;
+    }
+    let captured = snapshots::capture(snapshots_root, task_id, &baseline.display, &baseline.target);
+    let record = BaselineRecord {
+        original: captured.original_text,
+        baseline_exists: captured.baseline_exists,
+        snapshot_path: captured.snapshot_path,
+    };
+    let mut guard = file_changes.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .baselines
+        .entry(baseline.display.clone())
+        .or_insert(record);
+}
+
+fn record_file_change(
+    sink: &EventSink,
+    state: &AppState,
+    file_changes: &Arc<Mutex<TaskFileChanges>>,
+    session_id: &str,
+    task_id: &str,
+    baseline: &FileWriteBaseline,
+    deleted: bool,
+) {
+    let new_content = if deleted {
+        String::new()
+    } else {
+        mcp::read_text_file(&baseline.target).unwrap_or_default()
+    };
+    let (added, removed, files, record) = {
+        let mut guard = file_changes.lock().unwrap_or_else(|e| e.into_inner());
+        let record = guard
+            .baselines
+            .get(&baseline.display)
+            .cloned()
+            .unwrap_or_else(|| BaselineRecord {
+                original: None,
+                baseline_exists: baseline.target.exists() && !deleted,
+                snapshot_path: Some(snapshots::SKIPPED_SNAPSHOT.to_string()),
+            });
+        let old_content = record.original.clone().unwrap_or_default();
+        let (added, removed) = diff_line_counts(&old_content, &new_content);
+        let change = FileChange {
+            path: baseline.display.clone(),
+            added,
+            removed,
+            deleted,
+            reversible: record.reversible(),
+        };
+        guard.files.insert(baseline.display.clone(), change);
+        let mut files: Vec<FileChange> = guard.files.values().cloned().collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        (added, removed, files, record)
+    };
+    let _ = state.db.upsert_file_change(
+        task_id,
+        session_id,
+        &baseline.display,
+        added,
+        removed,
+        deleted,
+        record.baseline_exists,
+        record.snapshot_path.as_deref(),
+    );
+    emit(
+        sink,
+        AgentEvent::FileChangesUpdated {
+            session_id: session_id.to_string(),
+            task_id: task_id.to_string(),
+            files,
+        },
+    );
+}
+
+fn drain_steer_messages(
+    sink: &EventSink,
+    state: &AppState,
+    session_id: &str,
+    task_id: &str,
+) -> AppResult<usize> {
+    let steers = state.take_steers(task_id);
+    let mut inserted = 0usize;
+    for content in steers {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let message = state.db.insert_message(NewMessage {
+            session_id,
+            task_id: None,
+            role: "user",
+            content: trimmed,
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+        })?;
+        emit(sink, AgentEvent::MessageCreated { message });
+        inserted += 1;
+    }
+    if inserted > 0 {
+        let _ = state.db.touch_session(session_id);
+        if let Ok(Some(session)) = state.db.get_session(session_id) {
+            emit(sink, AgentEvent::SessionUpdated { session });
+        }
+    }
+    Ok(inserted)
+}
+
+fn explore_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "explore",
+            "description": "把独立的只读调查交给子代理在隔离上下文中完成并返回简明结论，适合需要多轮搜索/阅读多个文件的问题；多个独立调查可在同一轮并行调用 explore。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "要调查的问题或目标，尽量具体"
+                    }
+                },
+                "required": ["question"]
+            }
+        }
+    })
+}
+
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "file_list"
+            | "file_read"
+            | "grep"
+            | "glob"
+            | "web_search"
+            | "web_fetch"
+            | "explore"
+            | SKILL_TOOL_READ
+            | SKILL_TOOL_LIST_FILES
+            | RULE_TOOL_READ
+    )
+}
+
+fn todo_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "todo_write",
+            "description": "全量设置当前任务的待办计划（Todo 列表）。多步骤任务（预计 3 步以上）先用它建立计划，每完成一步更新状态；每次调用会用传入列表替换旧列表。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "description": "按顺序排列的待办项",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "description": "可选稳定 id，省略时自动生成"},
+                                "content": {"type": "string", "description": "待办内容"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "状态"}
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["todos"]
+            }
+        }
+    })
+}
+
+fn task_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "task",
+            "description": "把独立子任务交给隔离上下文的子代理完成并返回摘要：subagent_type=explore 只读调查，general 继承父级工具集（写操作/终端仍受同样的权限审批约束）。background=true 时立即返回子任务 id，可用 task_status 查询结果；子代理不能再创建子代理。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "3-5 词的任务摘要"},
+                    "prompt": {"type": "string", "description": "交给子代理的完整指令与背景"},
+                    "subagent_type": {"type": "string", "enum": ["explore", "general"], "description": "子代理类型，默认 explore"},
+                    "background": {"type": "boolean", "description": "是否后台运行，默认 false"}
+                },
+                "required": ["description", "prompt"]
+            }
+        }
+    })
+}
+
+fn env_probe_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "env_probe",
+            "description": "复查当前运行环境（OS、shell、node/python/git 版本与 Office 相关 Python 库），结果与系统提示中的环境块一致。",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    })
+}
+
+fn task_status_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "task_status",
+            "description": "查询后台子任务（task 的 background=true）的状态与结果。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "后台子任务 id"}
+                },
+                "required": ["id"]
+            }
+        }
+    })
+}
+
+fn run_todo_write(
+    sink: &EventSink,
+    state: &AppState,
+    session_id: &str,
+    task_id: &str,
+    args: &Value,
+) -> ToolOutcome {
+    let Some(items) = args.get("todos").and_then(Value::as_array) else {
+        return ToolOutcome::failed("todo_write 缺少 todos 数组".to_string(), "failed");
+    };
+    if items.len() > 50 {
+        return ToolOutcome::failed("todo 数量过多（上限 50）".to_string(), "failed");
+    }
+    let mut todos: Vec<Todo> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let content = item
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if content.is_empty() {
+            continue;
+        }
+        let status = match item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .trim()
+        {
+            "in_progress" => "in_progress",
+            "completed" => "completed",
+            _ => "pending",
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("todo-{}", index + 1));
+        todos.push(Todo {
+            id,
+            content: truncate_chars(content, 300),
+            status: status.to_string(),
+        });
+    }
+    match state.db.set_task_todos(task_id, &todos) {
+        Ok(saved) => {
+            emit(
+                sink,
+                AgentEvent::TodoUpdated {
+                    session_id: session_id.to_string(),
+                    task_id: task_id.to_string(),
+                    todos: saved.clone(),
+                },
+            );
+            let _ = emit_task(sink, state, task_id);
+            let mut text = format!("已更新任务计划（{} 项）：", saved.len());
+            for todo in &saved {
+                let mark = match todo.status.as_str() {
+                    "completed" => "[x]",
+                    "in_progress" => "[>]",
+                    _ => "[ ]",
+                };
+                text.push_str(&format!("\n{mark} {} {}", todo.content, todo.status));
+            }
+            ToolOutcome::success(truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS), truncate_text(&text, STEP_OUTPUT_CHARS))
+        }
+        Err(error) => ToolOutcome::failed(format!("保存任务计划失败：{error}"), "failed"),
+    }
+}
+
+fn run_task_status(tools: &TaskTools, args: &Value) -> ToolOutcome {
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if id.is_empty() {
+        return ToolOutcome::failed("task_status 缺少 id 参数".to_string(), "failed");
+    }
+    let guard = tools.background.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get(id) {
+        Some(task) if task.status == "running" => ToolOutcome::success(
+            format!("后台子任务 {id} 仍在运行，请稍后再查。"),
+            "运行中".to_string(),
+        ),
+        Some(task) => {
+            let text = format!("后台子任务 {id} 已完成：\n{}", task.output);
+            ToolOutcome::success(
+                truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                truncate_text(&task.output, STEP_OUTPUT_CHARS),
+            )
+        }
+        None => ToolOutcome::failed(format!("未找到后台子任务：{id}"), "failed"),
+    }
+}
+
+async fn run_explore_subagent(
+    state: &AppState,
+    tools: &TaskTools,
+    question: &str,
+) -> ToolOutcome {
+    let sub_tools = match tools.peer.list_all_tools().await {
+        Ok(all) => {
+            let visible: Vec<_> = all
+                .into_iter()
+                .filter(|tool| {
+                    let name = tool.name.as_ref();
+                    matches!(name, "file_list" | "file_read" | "grep" | "glob")
+                        || (tools.web_search_enabled && is_web_tool(name))
+                })
+                .collect();
+            openai_tools(&visible)
+        }
+        Err(error) => {
+            return ToolOutcome::failed(format!("探索子代理读取工具列表失败：{error}"), "failed");
+        }
+    };
+    let mut messages = vec![
+        json!({"role": "system", "content": EXPLORE_SYSTEM_PROMPT}),
+        json!({"role": "user", "content": question}),
+    ];
+    let mut last_content = String::new();
+    let mut usage = TokenUsage::default();
+    for _ in 0..EXPLORE_MAX_ROUNDS {
+        let outcome =
+            match llm::stream_chat(&tools.client, &tools.provider, &messages, &sub_tools, |_| {})
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return ToolOutcome::failed(format!("探索子代理调用失败：{error}"), "failed")
+                        .with_usage(usage);
+                }
+            };
+        usage.input += outcome.input_tokens.unwrap_or(0) as i64;
+        usage.output += outcome.output_token_count() as i64;
+        usage.cached += outcome.cached_tokens.unwrap_or(0) as i64;
+        usage.reasoning += outcome.reasoning_tokens.unwrap_or(0) as i64;
+        if let Some(stream_error) = outcome.error.as_deref() {
+            if !outcome.content.trim().is_empty() {
+                last_content = outcome.content.clone();
+            }
+            let _ = last_content;
+            return ToolOutcome::failed(format!("探索子代理{stream_error}"), "failed")
+                .with_usage(usage);
+        }
+        if !outcome.content.trim().is_empty() {
+            last_content = outcome.content.clone();
+        }
+        if outcome.tool_calls.is_empty() {
+            let text = outcome.content.trim().to_string();
+            if text.is_empty() {
+                return ToolOutcome::failed("探索子代理没有返回内容".to_string(), "failed")
+                    .with_usage(usage);
+            }
+            return ToolOutcome {
+                model_text: truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                step_status: "completed".to_string(),
+                step_output: truncate_text(&text, STEP_OUTPUT_CHARS),
+                attachments: Vec::new(),
+                usage,
+            };
+        }
+        let stored_calls: Vec<Value> = outcome
+            .tool_calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": { "name": call.name, "arguments": call.arguments }
+                })
+            })
+            .collect();
+        let content_value = if outcome.content.trim().is_empty() {
+            Value::Null
+        } else {
+            json!(outcome.content)
+        };
+        let mut assistant_message = json!({
+            "role": "assistant",
+            "content": content_value,
+            "tool_calls": stored_calls
+        });
+        if llm::is_deepseek(&tools.provider.base_url) && !outcome.reasoning.trim().is_empty() {
+            assistant_message["reasoning_content"] = json!(outcome.reasoning);
+        }
+        messages.push(assistant_message);
+        for call in &outcome.tool_calls {
+            let parsed_args =
+                serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| json!({}));
+            let text = match call.name.as_str() {
+                "file_list" | "file_read" | "grep" | "glob" => {
+                    match mcp::call_tool(&tools.peer, &call.name, &parsed_args).await {
+                        Ok((text, false)) => text,
+                        Ok((text, true)) => format!("工具执行失败：{text}"),
+                        Err(error) => format!("工具执行失败：{error}"),
+                    }
+                }
+                "web_search" if tools.web_search_enabled => {
+                    run_web_search(&tools.client, state, &parsed_args)
+                        .await
+                        .model_text
+                }
+                "web_fetch" if tools.web_search_enabled => {
+                    run_web_fetch(&parsed_args).await.model_text
+                }
+                other => format!("子代理无权调用工具：{other}"),
+            };
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": truncate_text(&text, EXPLORE_TOOL_OUTPUT_CHARS)
+            }));
+        }
+    }
+    let note = if last_content.trim().is_empty() {
+        "探索子代理达到轮数上限仍未得出结论，请缩小问题范围后重试。".to_string()
+    } else {
+        format!(
+            "探索子代理达到轮数上限，阶段性结论：\n{}",
+            last_content.trim()
+        )
+    };
+    ToolOutcome {
+        model_text: truncate_text(&note, MODEL_TOOL_OUTPUT_CHARS),
+        step_status: "completed".to_string(),
+        step_output: truncate_text(&note, STEP_OUTPUT_CHARS),
+        attachments: Vec::new(),
+        usage,
+    }
+}
+
+async fn run_general_subagent(
+    sink: &EventSink,
+    state: &AppState,
+    tools: &TaskTools,
+    session_id: &str,
+    task_id: &str,
+    description: &str,
+    prompt: &str,
+) -> ToolOutcome {
+    let roots = match mcp::load_roots(&tools.workspace) {
+        Ok(roots) => roots,
+        Err(error) => return ToolOutcome::failed(error, "failed"),
+    };
+    let mut sub_tools: Vec<Value> = Vec::new();
+    match tools.peer.list_all_tools().await {
+        Ok(all) => {
+            let visible: Vec<_> = all
+                .into_iter()
+                .filter(|tool| {
+                    let name = tool.name.as_ref();
+                    if computer::is_tool(name) {
+                        // 子代理结果只回传文本，无法附带截图，因此不向其开放电脑控制工具。
+                        false
+                    } else if is_web_tool(name) {
+                        tools.web_search_enabled
+                    } else {
+                        !roots.is_empty()
+                    }
+                })
+                .collect();
+            if !visible.is_empty() {
+                sub_tools.extend(openai_tools(&visible));
+            }
+        }
+        Err(error) => {
+            return ToolOutcome::failed(format!("子代理读取工具列表失败：{error}"), "failed");
+        }
+    }
+    if !roots.is_empty() {
+        sub_tools.push(todo_tool_definition());
+    }
+    if tools.skill_tools_enabled && !roots.is_empty() {
+        sub_tools.extend(skills::skill_tool_definitions());
+    }
+    if tools.rule_tools_enabled {
+        sub_tools.push(rules::rule_tool_definition());
+    }
+    sub_tools.push(rules::memory_tool_definition());
+    let mut system_prompt = GENERAL_SYSTEM_PROMPT.to_string();
+    if let Some(always) = tools.rules.always_prompt() {
+        system_prompt.push_str(&always);
+    }
+    if let Some(decision) = tools.rules.model_decision_prompt() {
+        system_prompt.push_str(&decision);
+    }
+    let user_content = if description.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!("子任务：{}\n\n{prompt}", description.trim())
+    };
+    let mut messages = vec![
+        json!({"role": "system", "content": system_prompt}),
+        json!({"role": "user", "content": user_content}),
+    ];
+    let child_tools = tools.with_depth(tools.depth + 1);
+    let mut last_content = String::new();
+    let mut usage = TokenUsage::default();
+    for _ in 0..GENERAL_MAX_ROUNDS {
+        let outcome =
+            match llm::stream_chat(&tools.client, &tools.provider, &messages, &sub_tools, |_| {})
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return ToolOutcome::failed(format!("通用子代理调用失败：{error}"), "failed")
+                        .with_usage(usage);
+                }
+            };
+        usage.input += outcome.input_tokens.unwrap_or(0) as i64;
+        usage.output += outcome.output_token_count() as i64;
+        usage.cached += outcome.cached_tokens.unwrap_or(0) as i64;
+        usage.reasoning += outcome.reasoning_tokens.unwrap_or(0) as i64;
+        if let Some(stream_error) = outcome.error.as_deref() {
+            if !outcome.content.trim().is_empty() {
+                last_content = outcome.content.clone();
+            }
+            let _ = last_content;
+            return ToolOutcome::failed(format!("通用子代理{stream_error}"), "failed")
+                .with_usage(usage);
+        }
+        if !outcome.content.trim().is_empty() {
+            last_content = outcome.content.clone();
+        }
+        if outcome.tool_calls.is_empty() {
+            let text = outcome.content.trim().to_string();
+            if text.is_empty() {
+                return ToolOutcome::failed("通用子代理没有返回内容".to_string(), "failed")
+                    .with_usage(usage);
+            }
+            return ToolOutcome {
+                model_text: truncate_text(&text, SUBAGENT_OUTPUT_CHARS),
+                step_status: "completed".to_string(),
+                step_output: truncate_text(&text, STEP_OUTPUT_CHARS),
+                attachments: Vec::new(),
+                usage,
+            };
+        }
+        let stored_calls: Vec<Value> = outcome
+            .tool_calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": { "name": call.name, "arguments": call.arguments }
+                })
+            })
+            .collect();
+        let content_value = if outcome.content.trim().is_empty() {
+            Value::Null
+        } else {
+            json!(outcome.content)
+        };
+        let mut assistant_message = json!({
+            "role": "assistant",
+            "content": content_value,
+            "tool_calls": stored_calls
+        });
+        if llm::is_deepseek(&tools.provider.base_url) && !outcome.reasoning.trim().is_empty() {
+            assistant_message["reasoning_content"] = json!(outcome.reasoning);
+        }
+        messages.push(assistant_message);
+        for call in &outcome.tool_calls {
+            let tool_outcome =
+                execute_tool(sink, state, &child_tools, session_id, task_id, call).await;
+            usage.input += tool_outcome.usage.input;
+            usage.output += tool_outcome.usage.output;
+            usage.cached += tool_outcome.usage.cached;
+            usage.reasoning += tool_outcome.usage.reasoning;
+            let text = if tool_outcome.step_status == "completed" {
+                tool_outcome.model_text
+            } else {
+                format!("工具执行未成功：{}", tool_outcome.model_text)
+            };
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": truncate_text(&text, EXPLORE_TOOL_OUTPUT_CHARS)
+            }));
+        }
+    }
+    let note = if last_content.trim().is_empty() {
+        "通用子代理达到轮数上限仍未完成，请缩小任务范围后重试。".to_string()
+    } else {
+        format!(
+            "通用子代理达到轮数上限，阶段性结果：\n{}",
+            last_content.trim()
+        )
+    };
+    ToolOutcome {
+        model_text: truncate_text(&note, SUBAGENT_OUTPUT_CHARS),
+        step_status: "completed".to_string(),
+        step_output: truncate_text(&note, STEP_OUTPUT_CHARS),
+        attachments: Vec::new(),
+        usage,
+    }
+}
+
+async fn run_subagent(
+    sink: &EventSink,
+    state: &AppState,
+    tools: &TaskTools,
+    session_id: &str,
+    task_id: &str,
+    subtype: &str,
+    description: &str,
+    prompt: &str,
+) -> ToolOutcome {
+    if subtype == "general" {
+        run_general_subagent(sink, state, tools, session_id, task_id, description, prompt).await
+    } else {
+        let question = if description.trim().is_empty() {
+            prompt.to_string()
+        } else {
+            format!("任务：{}\n\n{prompt}", description.trim())
+        };
+        run_explore_subagent(state, tools, &question).await
+    }
+}
+
+async fn run_task_tool(
+    sink: &EventSink,
+    state: &AppState,
+    tools: &TaskTools,
+    session_id: &str,
+    task_id: &str,
+    args: &Value,
+) -> ToolOutcome {
+    let description = args
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if prompt.is_empty() {
+        return ToolOutcome::failed("task 缺少 prompt 参数".to_string(), "failed");
+    }
+    let subtype = match args
+        .get("subagent_type")
+        .and_then(Value::as_str)
+        .unwrap_or("explore")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "general" => "general",
+        _ => "explore",
+    };
+    let background = args
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !background {
+        return run_subagent(
+            sink, state, tools, session_id, task_id, subtype, &description, &prompt,
+        )
+        .await;
+    }
+    let id = new_id();
+    tools
+        .background
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            id.clone(),
+            BackgroundTaskState {
+                status: "running".to_string(),
+                output: String::new(),
+            },
+        );
+    let sink = sink.clone();
+    let state = state.clone();
+    let child_tools = tools.clone();
+    let session_id = session_id.to_string();
+    let task_id = task_id.to_string();
+    let bg_id = id.clone();
+    let bg_map = tools.background.clone();
+    let description_clone = description.clone();
+    tokio::spawn(async move {
+        let outcome = run_subagent(
+            &sink,
+            &state,
+            &child_tools,
+            &session_id,
+            &task_id,
+            subtype,
+            &description_clone,
+            &prompt,
+        )
+        .await;
+        let mut guard = bg_map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&bg_id) {
+            entry.status = "completed".to_string();
+            entry.output = outcome.model_text;
+        }
+    });
+    let label = if description.is_empty() {
+        subtype.to_string()
+    } else {
+        format!("{subtype}：{description}")
+    };
+    ToolOutcome::success(
+        format!("已在后台启动子任务 id={id}（{label}）。可继续其他工作，稍后用 task_status 查询结果。"),
+        "后台子任务已启动".to_string(),
+    )
+}
+
+fn emit_process_update(
+    sink: &EventSink,
+    info: &crate::process::ProcessInfo,
+    delta: Option<String>,
+    cursor: u64,
+) {
+    emit(
+        sink,
+        AgentEvent::ProcessUpdated {
+            session_id: info.session_id.clone(),
+            task_id: info.task_id.clone(),
+            process: ProcessSnapshot::from_info(info),
+            delta,
+            cursor,
+        },
+    );
+}
+
+async fn run_process_tool(
+    sink: &EventSink,
+    state: &AppState,
+    tools: &TaskTools,
+    session_id: &str,
+    task_id: &str,
+    step_id: &str,
+    name: &str,
+    args: &Value,
+) -> ToolOutcome {
+    let arg_str = |key: &str| -> String {
+        args.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    match name {
+        "process_start" => {
+            let command = arg_str("command");
+            if command.is_empty() {
+                return ToolOutcome::failed("process_start 缺少 command 参数".to_string(), "failed");
+            }
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let roots = match mcp::load_roots(&tools.workspace) {
+                Ok(roots) if !roots.is_empty() => roots,
+                Ok(_) => return ToolOutcome::failed("尚未选择工作区，无法启动进程".to_string(), "failed"),
+                Err(error) => return ToolOutcome::failed(error, "failed"),
+            };
+            let cwd_rel = arg_str("cwd");
+            let cwd = if cwd_rel.is_empty() {
+                roots[0].path.clone()
+            } else {
+                match mcp::resolve_existing_in(&roots, &cwd_rel) {
+                    Ok((_, target, _)) if target.is_dir() => target,
+                    Ok(_) => return ToolOutcome::failed(format!("cwd 不是目录：{cwd_rel}"), "failed"),
+                    Err(error) => return ToolOutcome::failed(error, "failed"),
+                }
+            };
+            let cwd_display = cwd.to_string_lossy().to_string();
+            let mode = approval_mode(&state.db);
+            let decision = state.permissions.decide("process_start", args, mode);
+            let (approved, rule_source) = match decision {
+                Decision::Allow { rule_source } => (true, rule_source),
+                Decision::Deny {
+                    reason: deny_reason,
+                    rule_source,
+                } => {
+                    let audit_id = state
+                        .db
+                        .insert_audit(NewAudit {
+                            session_id,
+                            task_id: Some(task_id),
+                            tool: "process_start",
+                            command: &command,
+                            cwd: &cwd_display,
+                            decision: "denied",
+                            rule_source: Some(&rule_source),
+                        })
+                        .unwrap_or_default();
+                    if !audit_id.is_empty() {
+                        let _ = state.db.update_audit_result(
+                            &audit_id,
+                            None,
+                            0,
+                            &truncate_chars(&deny_reason, 400),
+                        );
+                    }
+                    let _ = state
+                        .db
+                        .set_step_status(step_id, "denied", Some(&deny_reason));
+                    let _ = emit_task(sink, state, task_id);
+                    return ToolOutcome {
+                        model_text: format!(
+                            "该命令被安全规则禁止执行：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
+                        ),
+                        step_status: "denied".to_string(),
+                        step_output: deny_reason,
+                        attachments: Vec::new(),
+                        usage: TokenUsage::default(),
+                    };
+                }
+                Decision::Ask {
+                    reason: decide_reason,
+                    rule_source,
+                } => {
+                    let (allowed, remember) = request_approval(
+                        sink,
+                        state,
+                        session_id,
+                        task_id,
+                        step_id,
+                        "terminal",
+                        "process_start",
+                        command.clone(),
+                        cwd_display.clone(),
+                        reason.or(Some(decide_reason)),
+                        Some(rule_source.clone()),
+                        None,
+                    )
+                    .await;
+                    let rule_source = if allowed {
+                        match remember_scope(&remember) {
+                            Some(scope) => state
+                                .permissions
+                                .remember("process_start", Some(&command), scope)
+                                .unwrap_or(rule_source),
+                            None => rule_source,
+                        }
+                    } else {
+                        rule_source
+                    };
+                    (allowed, rule_source)
+                }
+            };
+            let audit_id = state
+                .db
+                .insert_audit(NewAudit {
+                    session_id,
+                    task_id: Some(task_id),
+                    tool: "process_start",
+                    command: &command,
+                    cwd: &cwd_display,
+                    decision: if approved { "allowed" } else { "denied" },
+                    rule_source: Some(&rule_source),
+                })
+                .unwrap_or_default();
+            if !approved {
+                let _ = state.db.set_task_status(task_id, TASK_RUNNING, None);
+                let _ = state
+                    .db
+                    .set_step_status(step_id, "denied", Some("用户拒绝执行"));
+                let _ = emit_task(sink, state, task_id);
+                return ToolOutcome {
+                    model_text:
+                        "用户拒绝了这次进程启动。不要重复同一命令；请说明情况，或改用不需要该命令的方案。"
+                            .to_string(),
+                    step_status: "denied".to_string(),
+                    step_output: "用户拒绝执行".to_string(),
+                    attachments: Vec::new(),
+                    usage: TokenUsage::default(),
+                };
+            }
+            let _ = state.db.set_task_status(task_id, TASK_RUNNING, None);
+            let _ = state.db.set_step_status(step_id, "running", None);
+            let _ = emit_task(sink, state, task_id);
+            let keep_alive = args
+                .get("keep_alive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let shell = arg_str("shell");
+            let label = arg_str("label");
+            let started = state.processes.start(
+                task_id,
+                session_id,
+                &command,
+                &cwd,
+                if shell.is_empty() { None } else { Some(shell.as_str()) },
+                if label.is_empty() { None } else { Some(label.as_str()) },
+                keep_alive,
+            );
+            match started {
+                Ok((info, chunk)) => {
+                    let secrets = permissions::collect_secrets(&state.db, &state.config);
+                    let output = if chunk.text.trim().is_empty() {
+                        "（暂无输出）".to_string()
+                    } else {
+                        permissions::redact_secrets(&chunk.text, &secrets)
+                    };
+                    let status = if chunk.running {
+                        "运行中".to_string()
+                    } else {
+                        format!(
+                            "已退出（退出码 {}）",
+                            chunk
+                                .exit_code
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "未知".to_string())
+                        )
+                    };
+                    if !audit_id.is_empty() {
+                        let _ = state.db.update_audit_result(
+                            &audit_id,
+                            chunk.exit_code,
+                            0,
+                            &truncate_chars(&output, 400),
+                        );
+                    }
+                    emit_process_update(sink, &info, Some(output.clone()), chunk.cursor);
+                    let text = format!(
+                        "后台进程已启动：process_id={}\n状态：{status}\n输出：\n{output}\nnext_cursor={}\n提示：用 process_output 传入 cursor 增量读取输出；交互输入用 process_input；结束后用 process_stop。任务结束时默认自动终止该进程{}。",
+                        info.id,
+                        chunk.cursor,
+                        if keep_alive { "（keep_alive=true，将保留）" } else { "" }
+                    );
+                    ToolOutcome::success(
+                        truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                        truncate_text(&text, STEP_OUTPUT_CHARS),
+                    )
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if !audit_id.is_empty() {
+                        let _ = state.db.update_audit_result(
+                            &audit_id,
+                            None,
+                            0,
+                            &truncate_chars(&message, 400),
+                        );
+                    }
+                    let _ = emit_task(sink, state, task_id);
+                    ToolOutcome::failed(message, "failed")
+                }
+            }
+        }
+        "process_output" => {
+            let process_id = arg_str("process_id");
+            if process_id.is_empty() {
+                return ToolOutcome::failed("process_output 缺少 process_id 参数".to_string(), "failed");
+            }
+            let cursor = args.get("cursor").and_then(Value::as_u64);
+            let wait_ms = args.get("wait_ms").and_then(Value::as_u64);
+            let max_chars = args.get("max_chars").and_then(Value::as_u64).map(|v| v as usize);
+            match state.processes.read(&process_id, cursor, wait_ms, max_chars) {
+                Ok(chunk) => {
+                    let status = if chunk.running {
+                        "运行中".to_string()
+                    } else {
+                        format!(
+                            "已退出（退出码 {}）",
+                            chunk
+                                .exit_code
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "未知".to_string())
+                        )
+                    };
+                    let secrets = permissions::collect_secrets(&state.db, &state.config);
+                    let body = if chunk.text.trim().is_empty() {
+                        "（没有新的输出）".to_string()
+                    } else {
+                        permissions::redact_secrets(&chunk.text, &secrets)
+                    };
+                    let text = format!(
+                        "进程 {process_id}：{status}\n{body}\nnext_cursor={}",
+                        chunk.cursor
+                    );
+                    if let Ok(info) = state.processes.info(&process_id) {
+                        let delta = if chunk.text.trim().is_empty() {
+                            None
+                        } else {
+                            Some(body.clone())
+                        };
+                        emit_process_update(sink, &info, delta, chunk.cursor);
+                    }
+                    ToolOutcome::success(
+                        truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                        truncate_text(&text, STEP_OUTPUT_CHARS),
+                    )
+                }
+                Err(error) => ToolOutcome::failed(error.to_string(), "failed"),
+            }
+        }
+        "process_input" => {
+            let process_id = arg_str("process_id");
+            if process_id.is_empty() {
+                return ToolOutcome::failed("process_input 缺少 process_id 参数".to_string(), "failed");
+            }
+            let data = args.get("data").and_then(Value::as_str).unwrap_or("");
+            match state.processes.input(&process_id, data) {
+                Ok(()) => ToolOutcome::success(
+                    format!("已向进程 {process_id} 写入 {} 字节。", data.len()),
+                    "已写入输入".to_string(),
+                ),
+                Err(error) => ToolOutcome::failed(error.to_string(), "failed"),
+            }
+        }
+        "process_signal" => {
+            let process_id = arg_str("process_id");
+            if process_id.is_empty() {
+                return ToolOutcome::failed("process_signal 缺少 process_id 参数".to_string(), "failed");
+            }
+            let signal = arg_str("signal");
+            let result = match signal.as_str() {
+                "interrupt" => state
+                    .processes
+                    .interrupt(&process_id)
+                    .map(|_| "已发送中断信号（Ctrl-C 风格）。".to_string()),
+                "terminate" | "kill" => state.processes.stop(&process_id).map(|info| {
+                    format!(
+                        "已结束进程 {}（退出码 {}）。",
+                        info.id,
+                        info.exit_code
+                            .map(|code| code.to_string())
+                            .unwrap_or_else(|| "无".to_string())
+                    )
+                }),
+                other => Err(AppError::msg(format!(
+                    "不支持的信号：{other}（可用 interrupt 或 terminate）"
+                ))),
+            };
+            match result {
+                Ok(text) => {
+                    if let Ok(info) = state.processes.info(&process_id) {
+                        emit_process_update(sink, &info, None, 0);
+                    }
+                    ToolOutcome::success(text.clone(), text)
+                }
+                Err(error) => ToolOutcome::failed(error.to_string(), "failed"),
+            }
+        }
+        "process_stop" => {
+            let process_id = arg_str("process_id");
+            if process_id.is_empty() {
+                return ToolOutcome::failed("process_stop 缺少 process_id 参数".to_string(), "failed");
+            }
+            let _ = state.db.insert_audit(NewAudit {
+                session_id,
+                task_id: Some(task_id),
+                tool: "process_stop",
+                command: &format!("stop {process_id}"),
+                cwd: "",
+                decision: "allowed",
+                rule_source: None,
+            });
+            match state.processes.stop(&process_id) {
+                Ok(info) => {
+                    emit_process_update(sink, &info, None, 0);
+                    let text = format!(
+                        "已结束进程 {}（状态：{}，退出码：{}）。",
+                        info.id,
+                        info.status,
+                        info.exit_code
+                            .map(|code| code.to_string())
+                            .unwrap_or_else(|| "无".to_string())
+                    );
+                    ToolOutcome::success(text.clone(), text)
+                }
+                Err(error) => ToolOutcome::failed(error.to_string(), "failed"),
+            }
+        }
+        "process_list" => {
+            let list = state.processes.list(None, Some(session_id));
+            if list.is_empty() {
+                return ToolOutcome::success("当前任务没有后台进程。".to_string(), "无后台进程".to_string());
+            }
+            let mut text = format!("当前任务的后台进程（{} 个）：", list.len());
+            for info in &list {
+                text.push_str(&format!(
+                    "\n- {} [{}] {}（{}，启动于 {}）",
+                    info.id, info.status, info.label, info.command, info.started_at
+                ));
+            }
+            ToolOutcome::success(truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS), truncate_text(&text, STEP_OUTPUT_CHARS))
+        }
+        other => ToolOutcome::failed(format!("未知进程工具：{other}"), "failed"),
+    }
 }
 
 async fn run_web_search(
@@ -819,6 +2634,210 @@ fn is_web_tool(name: &str) -> bool {
     name == websearch::TOOL_NAME || name == webfetch::TOOL_NAME
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_computer_tool(
+    sink: &EventSink,
+    state: &AppState,
+    tools: &TaskTools,
+    session_id: &str,
+    task_id: &str,
+    step_id: &str,
+    tool: &str,
+    raw_args: &Value,
+) -> ToolOutcome {
+    if !computer::enabled(&state.db) {
+        return ToolOutcome::failed(
+            "电脑控制功能未开启：请在「设置 → 运行与工具」中打开电脑控制开关后再试。".to_string(),
+            "failed",
+        );
+    }
+    let command = computer::summarize(tool, raw_args);
+    let cwd = "本机桌面".to_string();
+    let mode = approval_mode(&state.db);
+    let decision = state.permissions.decide(tool, raw_args, mode);
+    let (approved, rule_source) = match decision {
+        Decision::Allow { rule_source } => (true, rule_source),
+        Decision::Deny {
+            reason: deny_reason,
+            rule_source,
+        } => {
+            let audit_id = state
+                .db
+                .insert_audit(NewAudit {
+                    session_id,
+                    task_id: Some(task_id),
+                    tool,
+                    command: &command,
+                    cwd: &cwd,
+                    decision: "denied",
+                    rule_source: Some(&rule_source),
+                })
+                .unwrap_or_default();
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    None,
+                    0,
+                    &truncate_chars(&deny_reason, 400),
+                );
+            }
+            let _ = state
+                .db
+                .set_step_status(step_id, "denied", Some(&deny_reason));
+            let _ = emit_task(sink, state, task_id);
+            return ToolOutcome {
+                model_text: format!(
+                    "该电脑操作被安全规则禁止：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
+                ),
+                step_status: "denied".to_string(),
+                step_output: deny_reason,
+                attachments: Vec::new(),
+                usage: TokenUsage::default(),
+            };
+        }
+        Decision::Ask {
+            reason: decide_reason,
+            rule_source,
+        } => {
+            let (allowed, remember) = request_approval(
+                sink,
+                state,
+                session_id,
+                task_id,
+                step_id,
+                "computer",
+                tool,
+                command.clone(),
+                cwd.clone(),
+                Some(decide_reason),
+                Some(rule_source.clone()),
+                None,
+            )
+            .await;
+            let rule_source = if allowed {
+                match remember_scope(&remember) {
+                    Some(scope) => state
+                        .permissions
+                        .remember(tool, None, scope)
+                        .unwrap_or(rule_source),
+                    None => rule_source,
+                }
+            } else {
+                rule_source
+            };
+            (allowed, rule_source)
+        }
+    };
+    let audit_id = state
+        .db
+        .insert_audit(NewAudit {
+            session_id,
+            task_id: Some(task_id),
+            tool,
+            command: &command,
+            cwd: &cwd,
+            decision: if approved { "allowed" } else { "denied" },
+            rule_source: Some(&rule_source),
+        })
+        .unwrap_or_default();
+    if !approved {
+        let _ = state.db.set_task_status(task_id, TASK_RUNNING, None);
+        let _ = state
+            .db
+            .set_step_status(step_id, "denied", Some("用户拒绝执行"));
+        let _ = emit_task(sink, state, task_id);
+        return ToolOutcome {
+            model_text:
+                "用户拒绝了这次电脑操作。不要重复同一操作；请说明情况，或改用不需要该操作的方案。"
+                    .to_string(),
+            step_status: "denied".to_string(),
+            step_output: "用户拒绝执行".to_string(),
+            attachments: Vec::new(),
+            usage: TokenUsage::default(),
+        };
+    }
+    let _ = state.db.set_task_status(task_id, TASK_RUNNING, None);
+    let _ = state.db.set_step_status(step_id, "running", None);
+    let _ = emit_task(sink, state, task_id);
+
+    let started = Instant::now();
+    let tool_name = tool.to_string();
+    let args_clone = raw_args.clone();
+    let result = tokio::task::spawn_blocking(move || computer::execute(&tool_name, &args_clone))
+        .await;
+    let duration_ms = started.elapsed().as_millis() as i64;
+    let outcome = match result {
+        Ok(Ok(output)) => {
+            let mut text = output.text;
+            let mut attachments: Vec<MessageAttachment> = Vec::new();
+            if let Some(image) = output.image {
+                if tools.provider.vision {
+                    match computer::save_screenshot(
+                        &state.screenshots_root,
+                        &image.bytes,
+                        image.mime,
+                    ) {
+                        Ok(path) => {
+                            attachments.push(MessageAttachment {
+                                mime: image.mime.to_string(),
+                                path: path.to_string_lossy().to_string(),
+                            });
+                            text.push_str("\n截图已作为附件随本结果提供，请直接查看图像内容。");
+                        }
+                        Err(error) => text.push_str(&format!("\n截图保存失败：{error}")),
+                    }
+                } else {
+                    text.push_str(
+                        "\n当前模型未启用视觉能力（vision），无法查看截图内容；可在模型设置中为当前模型开启“视觉”能力或切换支持视觉的模型。",
+                    );
+                }
+            }
+            let step_output = truncate_text(&text, STEP_OUTPUT_CHARS);
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    Some(0),
+                    duration_ms,
+                    &truncate_chars(&text, 400),
+                );
+            }
+            ToolOutcome::success_with_attachments(
+                truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                step_output,
+                attachments,
+            )
+        }
+        Ok(Err(message)) => {
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    Some(1),
+                    duration_ms,
+                    &truncate_chars(&message, 400),
+                );
+            }
+            ToolOutcome::failed(
+                truncate_text(&format!("工具执行失败：{message}"), MODEL_TOOL_OUTPUT_CHARS),
+                "failed",
+            )
+        }
+        Err(error) => {
+            let message = format!("电脑控制执行异常：{error}");
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    None,
+                    duration_ms,
+                    &truncate_chars(&message, 400),
+                );
+            }
+            ToolOutcome::failed(truncate_text(&message, MODEL_TOOL_OUTPUT_CHARS), "failed")
+        }
+    };
+    let _ = emit_task(sink, state, task_id);
+    outcome
+}
+
 async fn run_skill_read(skills: &SkillRegistry, args: &Value) -> ToolOutcome {
     let name = args
         .get("name")
@@ -859,6 +2878,211 @@ fn run_skill_list_files(skills: &SkillRegistry, args: &Value) -> ToolOutcome {
     }
 }
 
+fn run_rule_read(rules: &RuleRegistry, args: &Value) -> ToolOutcome {
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if name.is_empty() {
+        return ToolOutcome::failed("rule_read 缺少 name 参数".to_string(), "failed");
+    }
+    match rules.read(name) {
+        Ok(text) => ToolOutcome::success(
+            truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+            truncate_text(&text, STEP_OUTPUT_CHARS),
+        ),
+        Err(error) => ToolOutcome::failed(error, "failed"),
+    }
+}
+
+fn resolve_memory_path(
+    state: &AppState,
+    roots: &[WorkspaceRoot],
+    scope: &str,
+    root_label: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    match scope {
+        "user" => Ok((
+            rules::user_memory_path(&state.memory_root),
+            "用户记忆".to_string(),
+        )),
+        "project" => {
+            let root = match root_label.map(str::trim).filter(|label| !label.is_empty()) {
+                Some(label) => roots
+                    .iter()
+                    .find(|root| root.label == label)
+                    .ok_or_else(|| format!("工作区文件夹不存在：{label}"))?,
+                None => roots
+                    .first()
+                    .ok_or_else(|| "当前任务没有工作区，无法读写项目记忆".to_string())?,
+            };
+            Ok((
+                rules::project_memory_path(&root.path),
+                format!("项目记忆（{}）", root.label),
+            ))
+        }
+        other => Err(format!("未知的记忆作用域：{other}")),
+    }
+}
+
+async fn run_memory_tool(
+    state: &AppState,
+    tools: &TaskTools,
+    session_id: &str,
+    task_id: &str,
+    args: &Value,
+) -> ToolOutcome {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("read")
+        .trim();
+    let scope = args
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("user")
+        .trim();
+    let root_label = args.get("root").and_then(Value::as_str);
+    let roots = match mcp::load_roots(&tools.workspace) {
+        Ok(roots) => roots,
+        Err(_) => Vec::new(),
+    };
+    match action {
+        "read" => {
+            if scope == "project" && roots.is_empty() {
+                return ToolOutcome::failed(
+                    "当前任务没有工作区，无法读取项目记忆".to_string(),
+                    "failed",
+                );
+            }
+            let mut parts: Vec<String> = Vec::new();
+            if scope == "user" || scope.is_empty() {
+                let path = rules::user_memory_path(&state.memory_root);
+                let content = std::fs::read_to_string(&path).unwrap_or_default();
+                parts.push(format!(
+                    "【用户记忆】\n{}",
+                    if content.trim().is_empty() {
+                        "（空）"
+                    } else {
+                        content.trim()
+                    }
+                ));
+            } else if scope == "project" {
+                let targets: Vec<&WorkspaceRoot> = match root_label.map(str::trim).filter(|v| !v.is_empty()) {
+                    Some(label) => roots.iter().filter(|root| root.label == label).collect(),
+                    None => roots.iter().collect(),
+                };
+                if targets.is_empty() {
+                    return ToolOutcome::failed("工作区文件夹不存在".to_string(), "failed");
+                }
+                for root in targets {
+                    let path = rules::project_memory_path(&root.path);
+                    let content = std::fs::read_to_string(&path).unwrap_or_default();
+                    parts.push(format!(
+                        "【项目记忆（{}）】\n{}",
+                        root.label,
+                        if content.trim().is_empty() {
+                            "（空）"
+                        } else {
+                            content.trim()
+                        }
+                    ));
+                }
+            } else {
+                return ToolOutcome::failed(format!("未知的记忆作用域：{scope}"), "failed");
+            }
+            let text = parts.join("\n\n");
+            ToolOutcome::success(
+                truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                truncate_text(&text, STEP_OUTPUT_CHARS),
+            )
+        }
+        "append" | "replace" => {
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if content.is_empty() {
+                return ToolOutcome::failed("缺少 content 参数".to_string(), "failed");
+            }
+            let (path, label) = match resolve_memory_path(state, &roots, scope, root_label) {
+                Ok(found) => found,
+                Err(error) => return ToolOutcome::failed(error, "failed"),
+            };
+            let result = if action == "append" {
+                rules::append_memory(&path, content)
+            } else {
+                let section = args
+                    .get("section")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if section.is_empty() {
+                    return ToolOutcome::failed("replace 缺少 section 参数".to_string(), "failed");
+                }
+                rules::replace_memory_section(&path, section, content)
+            };
+            if let Err(error) = result {
+                return ToolOutcome::failed(error.to_string(), "failed");
+            }
+            let command = format!("{action} {scope}");
+            let cwd = path
+                .parent()
+                .map(|parent| parent.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let _ = state.db.insert_audit(NewAudit {
+                session_id,
+                task_id: Some(task_id),
+                tool: MEMORY_TOOL,
+                command: &command,
+                cwd: &cwd,
+                decision: "allowed",
+                rule_source: Some(&label),
+            });
+            let note = if action == "append" {
+                format!("已追加到{}。", label)
+            } else {
+                format!("已更新{}的小节。", label)
+            };
+            ToolOutcome::success(
+                note.clone(),
+                truncate_text(&note, STEP_OUTPUT_CHARS),
+            )
+        }
+        other => ToolOutcome::failed(format!("未知的 action：{other}"), "failed"),
+    }
+}
+
+fn record_touched_paths(tools: &TaskTools, tool_name: &str, args: &Value) {
+    if !matches!(
+        tool_name,
+        "file_read"
+            | "file_write"
+            | "edit"
+            | "file_delete"
+            | "file_move"
+            | "file_copy"
+            | "file_mkdir"
+            | "file_list"
+    ) {
+        return;
+    }
+    let mut guard = tools
+        .touched_paths
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for key in ["path", "from", "to"] {
+        if let Some(value) = args.get(key).and_then(Value::as_str) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                guard.insert(trimmed.to_string());
+            }
+        }
+    }
+}
+
 async fn run_external_tool(
     sink: &EventSink,
     state: &AppState,
@@ -872,63 +3096,89 @@ async fn run_external_tool(
         &serde_json::to_string(raw_args).unwrap_or_else(|_| "{}".to_string()),
         2000,
     );
-    let requires_approval = route.approval_policy != MCP_APPROVAL_AUTO;
-    let approved = if requires_approval {
-        let approval_id = new_id();
-        let (sender, receiver) = tokio::sync::oneshot::channel::<bool>();
-        {
-            let mut guard = state.approvals.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(
-                approval_id.clone(),
-                PendingApproval {
-                    task_id: task_id.to_string(),
-                    sender,
-                },
-            );
+    let mode = approval_mode(&state.db);
+    let decision = state.permissions.decide_external(
+        &route.exposed_name,
+        &route.approval_policy,
+        raw_args,
+        mode,
+    );
+    let (approved, rule_source) = match decision {
+        Decision::Allow { rule_source } => (true, rule_source),
+        Decision::Deny {
+            reason: deny_reason,
+            rule_source,
+        } => {
+            let audit_id = state
+                .db
+                .insert_audit(NewAudit {
+                    session_id,
+                    task_id: Some(task_id),
+                    tool: "mcp",
+                    command: &route.original_name,
+                    cwd: &route.server_name,
+                    decision: "denied",
+                    rule_source: Some(&rule_source),
+                })
+                .unwrap_or_default();
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    None,
+                    0,
+                    &truncate_chars(&deny_reason, 400),
+                );
+            }
+            let _ = state
+                .db
+                .set_step_status(step_id, "denied", Some(&deny_reason));
+            let _ = emit_task(sink, state, task_id);
+            return ToolOutcome {
+                model_text: format!(
+                    "该 MCP 工具调用被安全规则禁止：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
+                ),
+                step_status: "denied".to_string(),
+                step_output: deny_reason,
+                attachments: Vec::new(),
+                usage: TokenUsage::default(),
+            };
         }
-        let _ = state
-            .db
-            .set_step_status(step_id, TASK_WAITING_APPROVAL, None);
-        let _ = state
-            .db
-            .set_task_status(task_id, TASK_WAITING_APPROVAL, None);
-        let _ = emit_task(sink, state, task_id);
-        emit(
-            sink,
-            AgentEvent::ApprovalRequested {
-                approval_id: approval_id.clone(),
-                session_id: session_id.to_string(),
-                task_id: task_id.to_string(),
-                step_id: step_id.to_string(),
-                kind: "mcp".to_string(),
-                command: route.original_name.clone(),
-                cwd: route.server_name.clone(),
-                reason: None,
-                mcp_server: Some(route.server_name.clone()),
-                mcp_tool: Some(route.original_name.clone()),
-                mcp_arguments: Some(args_preview.clone()),
-            },
-        );
-        let approved = match tokio::time::timeout(APPROVAL_TIMEOUT, receiver).await {
-            Ok(Ok(true)) => true,
-            _ => false,
-        };
-        if !approved {
-            let mut guard = state.approvals.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&approval_id);
+        Decision::Ask {
+            reason: decide_reason,
+            rule_source,
+        } => {
+            let (allowed, remember) = request_approval(
+                sink,
+                state,
+                session_id,
+                task_id,
+                step_id,
+                "mcp",
+                &route.exposed_name,
+                route.original_name.clone(),
+                route.server_name.clone(),
+                Some(decide_reason),
+                Some(rule_source.clone()),
+                Some((
+                    route.server_name.clone(),
+                    route.original_name.clone(),
+                    args_preview.clone(),
+                )),
+            )
+            .await;
+            let rule_source = if allowed {
+                match remember_scope(&remember) {
+                    Some(scope) => state
+                        .permissions
+                        .remember(&route.exposed_name, None, scope)
+                        .unwrap_or(rule_source),
+                    None => rule_source,
+                }
+            } else {
+                rule_source
+            };
+            (allowed, rule_source)
         }
-        emit(
-            sink,
-            AgentEvent::ApprovalResolved {
-                approval_id,
-                session_id: session_id.to_string(),
-                task_id: task_id.to_string(),
-                approved,
-            },
-        );
-        approved
-    } else {
-        true
     };
 
     let command_summary = format!(
@@ -946,6 +3196,7 @@ async fn run_external_tool(
             command: &command_summary,
             cwd: &route.server_name,
             decision: if approved { "allowed" } else { "denied" },
+            rule_source: Some(&rule_source),
         })
         .unwrap_or_default();
 
@@ -961,6 +3212,8 @@ async fn run_external_tool(
                     .to_string(),
             step_status: "denied".to_string(),
             step_output: "用户拒绝执行".to_string(),
+            attachments: Vec::new(),
+            usage: TokenUsage::default(),
         };
     }
 
@@ -975,12 +3228,13 @@ async fn run_external_tool(
         .await;
     let duration_ms = started.elapsed().as_millis() as i64;
 
+    let secrets = permissions::collect_secrets(&state.db, &state.config);
     let outcome = match result {
         Ok((text, false)) => {
             let text = if text.trim().is_empty() {
                 "（工具没有返回文本内容）".to_string()
             } else {
-                text
+                permissions::redact_secrets(&text, &secrets)
             };
             if !audit_id.is_empty() {
                 let _ = state.db.update_audit_result(
@@ -999,7 +3253,7 @@ async fn run_external_tool(
             let message = if text.trim().is_empty() {
                 format!("{} 执行失败", route.original_name)
             } else {
-                text
+                permissions::redact_secrets(&text, &secrets)
             };
             if !audit_id.is_empty() {
                 let _ = state.db.update_audit_result(
@@ -1031,15 +3285,345 @@ async fn run_external_tool(
     outcome
 }
 
-async fn execute_tool(
+#[allow(clippy::too_many_arguments)]
+async fn request_approval(
+    sink: &EventSink,
+    state: &AppState,
+    session_id: &str,
+    task_id: &str,
+    step_id: &str,
+    kind: &str,
+    tool_name: &str,
+    command: String,
+    cwd: String,
+    reason: Option<String>,
+    rule_source: Option<String>,
+    mcp: Option<(String, String, String)>,
+) -> (bool, Option<String>) {
+    let approval_id = new_id();
+    let (sender, receiver) =
+        tokio::sync::oneshot::channel::<crate::state::ApprovalReply>();
+    let pending_count = {
+        let mut guard = state.approvals.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            approval_id.clone(),
+            PendingApproval {
+                task_id: task_id.to_string(),
+                sender,
+            },
+        );
+        guard.len()
+    };
+    crate::notify::sync_badge(pending_count);
+    let summary = match &mcp {
+        Some((server, tool, args)) => format!("{server}/{tool} {}", truncate_chars(args, 40)),
+        None => format!("{tool_name}：{command}"),
+    };
+    crate::notify::notify_approval(&summary);
+    let _ = state
+        .db
+        .set_step_status(step_id, TASK_WAITING_APPROVAL, None);
+    let _ = state
+        .db
+        .set_task_status(task_id, TASK_WAITING_APPROVAL, None);
+    let _ = emit_task(sink, state, task_id);
+    emit(
+        sink,
+        AgentEvent::ApprovalRequested {
+            approval_id: approval_id.clone(),
+            session_id: session_id.to_string(),
+            task_id: task_id.to_string(),
+            step_id: step_id.to_string(),
+            kind: kind.to_string(),
+            command,
+            cwd,
+            reason,
+            mcp_server: mcp.as_ref().map(|item| item.0.clone()),
+            mcp_tool: mcp.as_ref().map(|item| item.1.clone()),
+            mcp_arguments: mcp.as_ref().map(|item| item.2.clone()),
+            tool_name: Some(tool_name.to_string()),
+            rule_source,
+        },
+    );
+    let reply = match tokio::time::timeout(APPROVAL_TIMEOUT, receiver).await {
+        Ok(Ok(reply)) => reply,
+        _ => crate::state::ApprovalReply {
+            allow: false,
+            remember: None,
+        },
+    };
+    if !reply.allow {
+        let remaining = {
+            let mut guard = state.approvals.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&approval_id);
+            guard.len()
+        };
+        crate::notify::sync_badge(remaining);
+    }
+    emit(
+        sink,
+        AgentEvent::ApprovalResolved {
+            approval_id,
+            session_id: session_id.to_string(),
+            task_id: task_id.to_string(),
+            approved: reply.allow,
+        },
+    );
+    (reply.allow, reply.remember)
+}
+
+fn remember_scope(remember: &Option<String>) -> Option<&str> {
+    remember
+        .as_deref()
+        .filter(|scope| *scope == "session" || *scope == "always")
+}
+
+async fn run_file_delete(
     sink: &EventSink,
     state: &AppState,
     tools: &TaskTools,
     session_id: &str,
     task_id: &str,
-    call: &ToolCall,
+    step_id: &str,
+    raw_args: &Value,
 ) -> ToolOutcome {
+    let path_arg = raw_args
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if path_arg.is_empty() {
+        return ToolOutcome::failed("file_delete 缺少 path 参数".to_string(), "failed");
+    }
+    let recursive = raw_args
+        .get("recursive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let roots = match mcp::load_roots(&tools.workspace) {
+        Ok(roots) => roots,
+        Err(error) => return ToolOutcome::failed(error, "failed"),
+    };
+    let display = match mcp::resolve_existing_in(&roots, &path_arg) {
+        Ok((_, _, display)) => display,
+        Err(error) => return ToolOutcome::failed(error, "failed"),
+    };
+    let cwd = roots[0].path.to_string_lossy().to_string();
+    let mode = approval_mode(&state.db);
+    let decision = state.permissions.decide("file_delete", raw_args, mode);
+    let delete_command = if recursive {
+        format!("file_delete {display}（递归）")
+    } else {
+        format!("file_delete {display}")
+    };
+    let delete_reason = Some(format!(
+        "删除工作区内的{}",
+        if recursive { "目录（递归）" } else { "文件或空目录" }
+    ));
+    let (approved, rule_source) = match decision {
+        Decision::Allow { rule_source } => (true, rule_source),
+        Decision::Deny {
+            reason: deny_reason,
+            rule_source,
+        } => {
+            let audit_id = state
+                .db
+                .insert_audit(NewAudit {
+                    session_id,
+                    task_id: Some(task_id),
+                    tool: "file_delete",
+                    command: &delete_command,
+                    cwd: &cwd,
+                    decision: "denied",
+                    rule_source: Some(&rule_source),
+                })
+                .unwrap_or_default();
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    None,
+                    0,
+                    &truncate_chars(&deny_reason, 400),
+                );
+            }
+            let _ = state
+                .db
+                .set_step_status(step_id, "denied", Some(&deny_reason));
+            let _ = emit_task(sink, state, task_id);
+            return ToolOutcome {
+                model_text: format!(
+                    "该文件删除被安全规则禁止：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
+                ),
+                step_status: "denied".to_string(),
+                step_output: deny_reason,
+                attachments: Vec::new(),
+                usage: TokenUsage::default(),
+            };
+        }
+        Decision::Ask {
+            reason: decide_reason,
+            rule_source,
+        } => {
+            let (allowed, remember) = request_approval(
+                sink,
+                state,
+                session_id,
+                task_id,
+                step_id,
+                "file",
+                "file_delete",
+                delete_command.clone(),
+                cwd.clone(),
+                delete_reason.or(Some(decide_reason)),
+                Some(rule_source.clone()),
+                None,
+            )
+            .await;
+            let rule_source = if allowed {
+                match remember_scope(&remember) {
+                    Some(scope) => state
+                        .permissions
+                        .remember("file_delete", None, scope)
+                        .unwrap_or(rule_source),
+                    None => rule_source,
+                }
+            } else {
+                rule_source
+            };
+            (allowed, rule_source)
+        }
+    };
+    let audit_id = state
+        .db
+        .insert_audit(NewAudit {
+            session_id,
+            task_id: Some(task_id),
+            tool: "file_delete",
+            command: &format!("file_delete {display}"),
+            cwd: &cwd,
+            decision: if approved { "allowed" } else { "denied" },
+            rule_source: Some(&rule_source),
+        })
+        .unwrap_or_default();
+    if !approved {
+        let _ = state.db.set_task_status(task_id, TASK_RUNNING, None);
+        let _ = state
+            .db
+            .set_step_status(step_id, "denied", Some("用户拒绝执行"));
+        let _ = emit_task(sink, state, task_id);
+        return ToolOutcome {
+            model_text:
+                "用户拒绝了这次文件删除。不要重复同一操作；请说明情况，或改用不需要删除的方案。"
+                    .to_string(),
+            step_status: "denied".to_string(),
+            step_output: "用户拒绝执行".to_string(),
+            attachments: Vec::new(),
+            usage: TokenUsage::default(),
+        };
+    }
+    let _ = state.db.set_task_status(task_id, TASK_RUNNING, None);
+    let _ = state.db.set_step_status(step_id, "running", None);
+    let _ = emit_task(sink, state, task_id);
+
+    let started = Instant::now();
+    let result = mcp::call_tool(&tools.peer, "file_delete", raw_args).await;
+    let duration_ms = started.elapsed().as_millis() as i64;
+    match result {
+        Ok((text, false)) => {
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    Some(0),
+                    duration_ms,
+                    &truncate_chars(&text, 400),
+                );
+            }
+            let _ = emit_task(sink, state, task_id);
+            ToolOutcome::success(
+                truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                truncate_text(&text, STEP_OUTPUT_CHARS),
+            )
+        }
+        Ok((text, true)) => {
+            let message = if text.trim().is_empty() {
+                "file_delete 执行失败".to_string()
+            } else {
+                text
+            };
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    None,
+                    duration_ms,
+                    &truncate_chars(&message, 400),
+                );
+            }
+            let _ = emit_task(sink, state, task_id);
+            ToolOutcome::failed(
+                truncate_text(&format!("工具执行失败：{message}"), MODEL_TOOL_OUTPUT_CHARS),
+                "failed",
+            )
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    None,
+                    duration_ms,
+                    &truncate_chars(&message, 400),
+                );
+            }
+            let _ = emit_task(sink, state, task_id);
+            ToolOutcome::failed(truncate_text(&message, MODEL_TOOL_OUTPUT_CHARS), "failed")
+        }
+    }
+}
+
+fn repeated_read_hint(tools: &TaskTools, args: &Value) -> Option<String> {
+    let path = args.get("path").and_then(Value::as_str)?;
+    let key = format!(
+        "{}|{}|{}|{}|{}",
+        path,
+        args.get("start_line").and_then(Value::as_u64).unwrap_or(0),
+        args.get("end_line").and_then(Value::as_u64).unwrap_or(0),
+        args.get("page_start").and_then(Value::as_u64).unwrap_or(0),
+        args.get("page_end").and_then(Value::as_u64).unwrap_or(0),
+    );
+    let (target, _) = mcp::resolve_existing(&tools.workspace, path).ok()?;
+    let meta = std::fs::metadata(&target).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let fingerprint = (meta.len(), mtime);
+    let mut guard = tools.reads.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.get(&key) == Some(&fingerprint) {
+        return Some(
+            "（提示：本任务中已读取过该文件的相同范围且内容未变化，请直接使用此前结果，勿重复读取。）"
+                .to_string(),
+        );
+    }
+    guard.insert(key, fingerprint);
+    None
+}
+
+fn execute_tool<'a>(
+    sink: &'a EventSink,
+    state: &'a AppState,
+    tools: &'a TaskTools,
+    session_id: &'a str,
+    task_id: &'a str,
+    call: &'a ToolCall,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolOutcome> + Send + 'a>> {
+    Box::pin(async move {
     let parsed_args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| json!({}));
+    record_touched_paths(tools, &call.name, &parsed_args);
     let detail = if parsed_args.is_object() {
         parsed_args.clone()
     } else {
@@ -1061,7 +3645,38 @@ async fn execute_tool(
     };
     let _ = emit_task(sink, state, task_id);
 
+    let baseline = if matches!(call.name.as_str(), "file_write" | "edit" | "file_delete") {
+        parsed_args
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|path| capture_file_baseline(&tools.workspace, &call.name, path))
+    } else {
+        None
+    };
+    if let Some(baseline) = &baseline {
+        ensure_baseline_snapshot(&state.snapshots_root, task_id, &tools.file_changes, baseline);
+    }
+
     let outcome = match call.name.as_str() {
+        "file_delete" => {
+            let outcome =
+                run_file_delete(sink, state, tools, session_id, task_id, &step.id, &parsed_args)
+                    .await;
+            if outcome.step_status == "completed"
+                && let Some(baseline) = &baseline
+            {
+                record_file_change(
+                    sink,
+                    state,
+                    &tools.file_changes,
+                    session_id,
+                    task_id,
+                    baseline,
+                    true,
+                );
+            }
+            outcome
+        }
         "terminal_run" => {
             run_terminal(
                 sink,
@@ -1076,24 +3691,156 @@ async fn execute_tool(
         }
         "web_search" => run_web_search(&tools.client, state, &parsed_args).await,
         "web_fetch" => run_web_fetch(&parsed_args).await,
+        name if computer::is_tool(name) => {
+            run_computer_tool(
+                sink,
+                state,
+                tools,
+                session_id,
+                task_id,
+                &step.id,
+                name,
+                &parsed_args,
+            )
+            .await
+        }
         SKILL_TOOL_READ => run_skill_read(&tools.skills, &parsed_args).await,
         SKILL_TOOL_LIST_FILES => run_skill_list_files(&tools.skills, &parsed_args),
-        "file_list" | "file_read" | "file_write" => {
-            match mcp::call_tool(&tools.peer, &call.name, &parsed_args).await {
-                Ok((text, false)) => {
-                    if call.name == "file_write"
-                        && let Some(path) = parsed_args.get("path").and_then(Value::as_str)
-                    {
-                        register_artifact(sink, state, &tools.workspace, session_id, task_id, path);
-                    }
-                    let output = truncate_text(&text, STEP_OUTPUT_CHARS);
-                    ToolOutcome::success(truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS), output)
+        RULE_TOOL_READ => run_rule_read(&tools.rules, &parsed_args),
+        MEMORY_TOOL => run_memory_tool(state, tools, session_id, task_id, &parsed_args).await,
+        "todo_write" => {
+            if tools.depth > 0 {
+                ToolOutcome::failed("子代理不能更新任务计划".to_string(), "failed")
+            } else {
+                run_todo_write(sink, state, session_id, task_id, &parsed_args)
+            }
+        }
+        "task_status" => run_task_status(tools, &parsed_args),
+        "env_probe" => {
+            let summary = crate::runtime::env_summary();
+            ToolOutcome::success(
+                truncate_text(&summary, MODEL_TOOL_OUTPUT_CHARS),
+                truncate_text(&summary, STEP_OUTPUT_CHARS),
+            )
+        }
+        "explore" => {
+            if tools.depth > 0 {
+                ToolOutcome::failed("子代理不能继续创建子代理".to_string(), "failed")
+            } else {
+                let question = parsed_args
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if question.is_empty() {
+                    ToolOutcome::failed("explore 缺少 question 参数".to_string(), "failed")
+                } else {
+                    run_explore_subagent(state, tools, &question).await
                 }
-                Ok((text, true)) => {
-                    let message = if text.trim().is_empty() {
+            }
+        }
+        "task" => {
+            if tools.depth > 0 {
+                ToolOutcome::failed("子代理不能继续创建子代理".to_string(), "failed")
+            } else {
+                run_task_tool(sink, state, tools, session_id, task_id, &parsed_args).await
+            }
+        }
+        "process_start" | "process_output" | "process_input" | "process_signal"
+        | "process_stop" | "process_list" => {
+            run_process_tool(
+                sink,
+                state,
+                tools,
+                session_id,
+                task_id,
+                &step.id,
+                &call.name,
+                &parsed_args,
+            )
+            .await
+        }
+        "file_list" | "file_read" | "file_write" | "edit" | "file_move" | "file_copy"
+        | "file_mkdir" | "grep" | "glob" => {
+            match mcp::call_tool_detailed(&tools.peer, &call.name, &parsed_args).await {
+                Ok(output) if !output.is_error => {
+                    let mut text = output.text;
+                    let mut attachments: Vec<MessageAttachment> = Vec::new();
+                    if call.name == "file_read" && !output.images.is_empty() {
+                        let image = &output.images[0];
+                        if tools.provider.vision {
+                            if let Some(path) = parsed_args.get("path").and_then(Value::as_str)
+                                && let Ok((canonical, _)) =
+                                    mcp::resolve_existing(&tools.workspace, path)
+                            {
+                                attachments.push(MessageAttachment {
+                                    mime: image.mime.clone(),
+                                    path: canonical.to_string_lossy().to_string(),
+                                });
+                                text.push_str("\n图片已作为附件随本结果提供，请直接查看图片内容。");
+                            } else {
+                                text.push_str("\n图片无法附加，请稍后重试或改用其他方式。");
+                            }
+                        } else {
+                            text.push_str(
+                                "\n当前模型未启用视觉能力（vision），无法查看图片内容；可在模型设置中为当前模型开启“视觉”能力或切换支持视觉的模型，或先用 OCR 提取文字。",
+                            );
+                        }
+                    }
+                    if call.name == "file_write" {
+                        if let Some(path) = parsed_args.get("path").and_then(Value::as_str) {
+                            register_artifact(
+                                sink,
+                                state,
+                                &tools.workspace,
+                                session_id,
+                                task_id,
+                                path,
+                            );
+                        }
+                        if let Some(baseline) = &baseline {
+                            record_file_change(
+                                sink,
+                                state,
+                                &tools.file_changes,
+                                session_id,
+                                task_id,
+                                baseline,
+                                false,
+                            );
+                        }
+                    }
+                    if call.name == "edit"
+                        && let Some(baseline) = &baseline
+                    {
+                        record_file_change(
+                            sink,
+                            state,
+                            &tools.file_changes,
+                            session_id,
+                            task_id,
+                            baseline,
+                            false,
+                        );
+                    }
+                    if call.name == "file_read"
+                        && let Some(hint) = repeated_read_hint(tools, &parsed_args)
+                    {
+                        text.push_str(&format!("\n{hint}"));
+                    }
+                    let step_output = truncate_text(&text, STEP_OUTPUT_CHARS);
+                    ToolOutcome::success_with_attachments(
+                        truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                        step_output,
+                        attachments,
+                    )
+                }
+                Ok(output) => {
+                    let message = if output.text.trim().is_empty() {
                         format!("{} 执行失败", call.name)
                     } else {
-                        text
+                        output.text
                     };
                     ToolOutcome::failed(
                         truncate_text(&format!("工具执行失败：{message}"), MODEL_TOOL_OUTPUT_CHARS),
@@ -1133,6 +3880,7 @@ async fn execute_tool(
         .set_step_status(&step.id, &outcome.step_status, Some(&outcome.step_output));
     let _ = emit_task(sink, state, task_id);
     outcome
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1156,7 +3904,7 @@ async fn run_task_inner(
     task_id: &str,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> AppResult<RunOutcome> {
-    let mut provider = provider_config(&state.db)?;
+    let mut provider = provider_config(&state.config, &state.db)?;
     provider.session_id = session_id.to_string();
     let _ = state.db.set_task_model(task_id, &provider.model_display_name);
     let mut total_input_tokens: i64 = 0;
@@ -1164,6 +3912,7 @@ async fn run_task_inner(
     let mut total_cached_tokens: i64 = 0;
     let mut total_reasoning_tokens: i64 = 0;
     let mut total_generation_ms: i64 = 0;
+    let mut first_token_ms: i64 = 0;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
@@ -1178,7 +3927,7 @@ async fn run_task_inner(
     let task_mcp = mcp::start_builtin_mcp(task_workspace.clone(), skill_catalogs.clone()).await?;
 
     let connected = state.mcp_servers.snapshot_for_task().await;
-    let mut skill_registry = SkillRegistry::new(skill_catalogs, &state.db);
+    let mut skill_registry = SkillRegistry::new(skill_catalogs, &state.config);
     let mut external_routes: Vec<ExternalToolRoute> = Vec::new();
     let mut external_payload: Vec<Value> = Vec::new();
     for server in &connected {
@@ -1223,17 +3972,45 @@ async fn run_task_inner(
     let skill_prompt = skill_registry.system_prompt_section();
     let skill_tools_enabled = skill_prompt.is_some();
 
+    let rule_provider = session
+        .workspace_id
+        .as_deref()
+        .and_then(|id| state.db.get_workspace(id).ok().flatten())
+        .map(|workspace| workspace.rule_provider)
+        .unwrap_or_else(|| "openwork".to_string());
+    let rule_registry = Arc::new(RuleRegistry::load(
+        &roots,
+        &state.rules_root,
+        &rule_provider,
+        &state.config,
+    ));
+    let rule_tools_enabled = rule_registry
+        .enabled_rules()
+        .any(|rule| rule.trigger == RuleTrigger::ModelDecision);
+    let memory_snapshot = rules::MemorySnapshot::load(&state.memory_root, &roots, &state.config);
+
+    let web_search_enabled = websearch::enabled(&state.db);
+    let computer_enabled = computer::enabled(&state.db);
     let tools = TaskTools {
         workspace: task_workspace,
         peer: task_mcp,
         client: client.clone(),
+        provider: provider.clone(),
+        web_search_enabled,
         external: external_routes,
-        skills: skill_registry,
+        skills: Arc::new(skill_registry),
         skill_tools_enabled,
+        rules: rule_registry.clone(),
+        rule_tools_enabled,
+        touched_paths: Arc::new(Mutex::new(HashSet::new())),
+        manual_rules: Arc::new(Mutex::new(HashSet::new())),
+        file_changes: Arc::new(Mutex::new(TaskFileChanges::default())),
+        depth: 0,
+        reads: Arc::new(Mutex::new(HashMap::new())),
+        background: Arc::new(Mutex::new(HashMap::new())),
     };
-    let web_search_enabled = websearch::enabled(&state.db);
     let mut tools_payload: Vec<Value> = Vec::new();
-    if !(roots.is_empty() && !web_search_enabled) {
+    if !roots.is_empty() || web_search_enabled || computer_enabled {
         let all_tools = tools
             .peer
             .list_all_tools()
@@ -1242,7 +4019,10 @@ async fn run_task_inner(
         let visible_tools: Vec<_> = all_tools
             .into_iter()
             .filter(|tool| {
-                if is_web_tool(tool.name.as_ref()) {
+                let name = tool.name.as_ref();
+                if computer::is_tool(name) {
+                    computer_enabled
+                } else if is_web_tool(name) {
                     web_search_enabled
                 } else {
                     !roots.is_empty()
@@ -1253,40 +4033,151 @@ async fn run_task_inner(
             tools_payload.extend(openai_tools(&visible_tools));
         }
     }
+    tools_payload.push(todo_tool_definition());
+    tools_payload.push(task_status_tool_definition());
+    if !roots.is_empty() {
+        tools_payload.push(explore_tool_definition());
+        tools_payload.push(task_tool_definition());
+        tools_payload.push(env_probe_tool_definition());
+    }
     tools_payload.extend(external_payload);
     if tools.skill_tools_enabled {
         tools_payload.extend(skills::skill_tool_definitions());
     }
-    let base_prompt = system_prompt(
+    if tools.rule_tools_enabled {
+        tools_payload.push(rules::rule_tool_definition());
+    }
+    tools_payload.push(rules::memory_tool_definition());
+    let mut base_prompt = system_prompt(
         &roots,
         approval_mode(&state.db),
         web_search_enabled,
+        computer_enabled,
         skill_prompt.as_deref(),
     );
-    let prompt = match session
-        .context_summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|summary| !summary.is_empty())
-    {
-        Some(summary) => format!("{base_prompt}\n\n## 此前对话摘要\n{summary}"),
-        None => base_prompt,
-    };
-    let context_cutoff_seq = session.context_cutoff_seq;
-    let max_rounds = max_iterations(&state.db);
+    if let Some(always) = rule_registry.always_prompt() {
+        base_prompt.push_str(&always);
+    }
+    if let Some(decision) = rule_registry.model_decision_prompt() {
+        base_prompt.push_str(&decision);
+    }
+    if let Some(memory) = memory_snapshot.prompt_section() {
+        base_prompt.push_str(&memory);
+    }
+    if !roots.is_empty() {
+        base_prompt.push_str(&format!(
+            "\n\n## 运行环境（自动探测）\n{}\n如需复查可用 env_probe；若缺少运行时，不要反复盲试，直接说明需要安装或改用其他方案。",
+            crate::runtime::env_summary()
+        ));
+    }
+    let context_limit = context_window_limit(&state.config);
+    let budget = task_budget(&state.db, context_limit);
+    let run_started = Instant::now();
+    let mut rounds: u32 = 0;
+    let mut last_input_tokens: Option<u64> = None;
+    let mut last_tool_signature: Option<String> = None;
+    let mut repeated_tool_rounds: u32 = 0;
 
-    for _round in 0..max_rounds {
+    loop {
         if *cancel_rx.borrow() {
             return Ok(RunOutcome::Cancelled);
         }
+        rounds += 1;
+        let spent_tokens =
+            total_input_tokens.max(0) as u64 + total_output_tokens.max(0) as u64;
+        if budget.exceeded(rounds.saturating_sub(1), run_started.elapsed(), spent_tokens) {
+            return Err(AppError::msg(format!(
+                "已达到任务预算上限（最多 {} 轮 / {} 秒 / {} tokens），已停止执行并保留当前进度；可继续发送消息或点击“继续运行”接着完成。",
+                budget.max_rounds, budget.max_wall_seconds, budget.max_total_tokens
+            )));
+        }
+        let budget_near = budget.near_limit(rounds, run_started.elapsed(), spent_tokens);
+        drain_steer_messages(sink, state, session_id, task_id)?;
+        let current = state
+            .db
+            .get_session(session_id)?
+            .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+        let context_cutoff_seq = current.context_cutoff_seq;
         let mut history = state.db.list_messages(session_id)?;
         if context_cutoff_seq > 0 {
             history.retain(|message| message.seq > context_cutoff_seq);
         }
-        let llm_messages = build_llm_history(&history, &prompt);
+        for message in history.iter().filter(|message| message.role == "user") {
+            if let Ok(mut touched) = tools.touched_paths.lock() {
+                for mention in extract_file_mentions(&message.content) {
+                    touched.insert(mention);
+                }
+            }
+            if let Ok(mut manual) = tools.manual_rules.lock() {
+                for rule_name in extract_rule_mentions(&message.content) {
+                    manual.insert(rule_name);
+                }
+            }
+        }
+        let (touched_snapshot, manual_snapshot) = {
+            let touched = tools
+                .touched_paths
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            let manual = tools
+                .manual_rules
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            (touched, manual)
+        };
+        let mut prompt = prompt_with_summary(&base_prompt, current.context_summary.as_deref());
+        if let Some(section) = tools
+            .rules
+            .activate_prompt(&touched_snapshot, &manual_snapshot)
+        {
+            prompt.push_str(&section);
+        }
+        if budget_near {
+            prompt.push_str("\n\n[预算提醒] 任务即将达到轮数/时间/token 预算上限，请尽快收敛并给出结论或阶段性结果。");
+        }
+        let include_reasoning = llm::is_deepseek(&provider.base_url) && !tools_payload.is_empty();
+        let mut llm_messages = build_llm_history(&history, &prompt, include_reasoning);
+        expand_file_mentions(&roots, &mut llm_messages);
+        let has_summary = current
+            .context_summary
+            .as_deref()
+            .is_some_and(|summary| !summary.trim().is_empty());
+        if has_summary && !history.iter().any(|message| message.role == "user") {
+            llm_messages.insert(
+                1,
+                json!({"role": "user", "content": AUTO_COMPACT_CONTINUE_PROMPT}),
+            );
+        }
+        let used_tokens = last_input_tokens
+            .unwrap_or_else(|| estimate_request_tokens(&llm_messages, &tools_payload));
+        last_input_tokens = None;
+        if used_tokens * 100 >= context_limit * AUTO_COMPACT_PERCENT
+            && history
+                .iter()
+                .any(|message| message.seq > context_cutoff_seq)
+        {
+            let compacted = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_rx) => return Ok(RunOutcome::Cancelled),
+                result = auto_compact_session_context(
+                    sink,
+                    state,
+                    &client,
+                    &provider,
+                    session_id,
+                ) => result,
+            };
+            if matches!(compacted, Ok(true)) {
+                continue;
+            }
+        }
         let message_id = new_id();
         let streamed = Arc::new(Mutex::new(String::new()));
         let streamed_delta = streamed.clone();
+        let streamed_reasoning = Arc::new(Mutex::new(String::new()));
+        let streamed_reasoning_delta = streamed_reasoning.clone();
         let delta_app = sink.clone();
         let delta_session = session_id.to_string();
         let delta_task = task_id.to_string();
@@ -1299,15 +4190,22 @@ async fn run_task_inner(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                if !partial.trim().is_empty()
+                let partial_reasoning = streamed_reasoning
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if (!partial.trim().is_empty() || !partial_reasoning.trim().is_empty())
                     && let Ok(message) = state.db.insert_message(NewMessage {
                         session_id,
                         task_id: Some(task_id),
                         role: "assistant",
                         content: &partial,
+                        reasoning: Some(partial_reasoning.as_str())
+                            .filter(|text| !text.trim().is_empty()),
                         tool_calls: None,
                         tool_call_id: None,
                         name: None,
+                        attachments: None,
                     })
                 {
                     emit(sink, AgentEvent::MessageCreated { message });
@@ -1319,20 +4217,37 @@ async fn run_task_inner(
                 &provider,
                 &llm_messages,
                 &tools_payload,
-                move |delta| {
-                    streamed_delta
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push_str(delta);
-                    emit(
-                        &delta_app,
-                        AgentEvent::AssistantDelta {
-                            session_id: delta_session.clone(),
-                            task_id: delta_task.clone(),
-                            message_id: delta_message.clone(),
-                            delta: delta.to_string(),
-                        },
-                    );
+                move |delta| match delta {
+                    llm::StreamDelta::Content(text) => {
+                        streamed_delta
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_str(&text);
+                        emit(
+                            &delta_app,
+                            AgentEvent::AssistantDelta {
+                                session_id: delta_session.clone(),
+                                task_id: delta_task.clone(),
+                                message_id: delta_message.clone(),
+                                delta: text,
+                            },
+                        );
+                    }
+                    llm::StreamDelta::Reasoning(text) => {
+                        streamed_reasoning_delta
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_str(&text);
+                        emit(
+                            &delta_app,
+                            AgentEvent::AssistantReasoningDelta {
+                                session_id: delta_session.clone(),
+                                task_id: delta_task.clone(),
+                                message_id: delta_message.clone(),
+                                delta: text,
+                            },
+                        );
+                    }
                 },
             ) => result?,
         };
@@ -1341,6 +4256,9 @@ async fn run_task_inner(
         total_cached_tokens += outcome.cached_tokens.unwrap_or(0) as i64;
         total_reasoning_tokens += outcome.reasoning_tokens.unwrap_or(0) as i64;
         total_generation_ms += request_started.elapsed().as_millis().max(1) as i64;
+        if first_token_ms == 0 {
+            first_token_ms = outcome.first_token_ms.unwrap_or(0);
+        }
         let _ = state.db.set_task_usage(
             task_id,
             total_input_tokens,
@@ -1348,7 +4266,33 @@ async fn run_task_inner(
             total_cached_tokens,
             total_reasoning_tokens,
             total_generation_ms,
+            first_token_ms,
         );
+        last_input_tokens = Some(
+            outcome.input_tokens.unwrap_or_else(|| {
+                estimate_request_tokens(&llm_messages, &tools_payload)
+            }) + outcome.output_token_count(),
+        );
+
+        if let Some(stream_error) = outcome.error.as_deref() {
+            if !outcome.content.trim().is_empty() || !outcome.reasoning.trim().is_empty() {
+                if let Ok(message) = state.db.insert_message(NewMessage {
+                    session_id,
+                    task_id: Some(task_id),
+                    role: "assistant",
+                    content: &outcome.content,
+                    reasoning: Some(outcome.reasoning.as_str())
+                        .filter(|text| !text.trim().is_empty()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    attachments: None,
+                }) {
+                    emit(sink, AgentEvent::MessageCreated { message });
+                }
+            }
+            return Err(AppError::msg(stream_error));
+        }
 
         if outcome.content.trim().is_empty() && outcome.tool_calls.is_empty() {
             return Err(AppError::msg("模型返回了空响应，请检查模型配置或稍后重试"));
@@ -1360,11 +4304,18 @@ async fn run_task_inner(
                 task_id: Some(task_id),
                 role: "assistant",
                 content: &outcome.content,
+                reasoning: Some(outcome.reasoning.as_str())
+                    .filter(|text| !text.trim().is_empty()),
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                attachments: None,
             })?;
             emit(sink, AgentEvent::MessageCreated { message });
+            let steered = drain_steer_messages(sink, state, session_id, task_id)?;
+            if steered > 0 {
+                continue;
+            }
             let _ = record_session_activity(sink, state, session_id);
             let task = state.db.set_task_status(task_id, TASK_COMPLETED, None)?;
             emit(sink, AgentEvent::TaskUpdated { task: task.clone() });
@@ -1378,6 +4329,19 @@ async fn run_task_inner(
                 },
             );
             return Ok(RunOutcome::Completed);
+        }
+
+        let signature = tool_call_signature(&outcome.tool_calls);
+        if last_tool_signature.as_deref() == Some(signature.as_str()) {
+            repeated_tool_rounds += 1;
+        } else {
+            last_tool_signature = Some(signature);
+            repeated_tool_rounds = 1;
+        }
+        if repeated_tool_rounds >= REPEATED_TOOL_ROUND_LIMIT {
+            return Err(AppError::msg(
+                "Agent 连续多轮重复完全相同的工具调用，已自动停止，避免死循环。请检查工具结果后重试或调整指令。",
+            ));
         }
 
         let stored_calls: Vec<Value> = outcome
@@ -1397,9 +4361,12 @@ async fn run_task_inner(
             task_id: Some(task_id),
             role: "assistant",
             content: &outcome.content,
+            reasoning: Some(outcome.reasoning.as_str())
+                .filter(|text| !text.trim().is_empty()),
             tool_calls: Some(&tool_calls_value),
             tool_call_id: None,
             name: None,
+            attachments: None,
         })?;
         emit(
             sink,
@@ -1408,42 +4375,127 @@ async fn run_task_inner(
             },
         );
 
-        for call in &outcome.tool_calls {
+        let mut call_index = 0usize;
+        while call_index < outcome.tool_calls.len() {
             if *cancel_rx.borrow() {
                 return Ok(RunOutcome::Cancelled);
             }
-            let tool_outcome = tokio::select! {
-                biased;
-                _ = wait_cancelled(&mut cancel_rx) => return Ok(RunOutcome::Cancelled),
-                outcome = execute_tool(sink, state, &tools, session_id, task_id, call) => outcome,
-            };
-            let tool_message = state.db.insert_message(NewMessage {
-                session_id,
-                task_id: Some(task_id),
-                role: "tool",
-                content: &tool_outcome.model_text,
-                tool_calls: None,
-                tool_call_id: Some(&call.id),
-                name: Some(&call.name),
-            })?;
-            emit(
-                sink,
-                AgentEvent::MessageCreated {
-                    message: tool_message,
-                },
-            );
+            if is_read_only_tool(&outcome.tool_calls[call_index].name) {
+                let mut batch_end = call_index + 1;
+                while batch_end < outcome.tool_calls.len()
+                    && is_read_only_tool(&outcome.tool_calls[batch_end].name)
+                {
+                    batch_end += 1;
+                }
+                let batch = &outcome.tool_calls[call_index..batch_end];
+                let results = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => return Ok(RunOutcome::Cancelled),
+                    results = join_all(batch.iter().map(|call| {
+                        execute_tool(sink, state, &tools, session_id, task_id, call)
+                    })) => results,
+                };
+                for (call, tool_outcome) in batch.iter().zip(results) {
+                    let usage = tool_outcome.usage;
+                    if !usage.is_empty() {
+                        total_input_tokens += usage.input;
+                        total_output_tokens += usage.output;
+                        total_cached_tokens += usage.cached;
+                        total_reasoning_tokens += usage.reasoning;
+                        let _ = state.db.set_task_usage(
+                            task_id,
+                            total_input_tokens,
+                            total_output_tokens,
+                            total_cached_tokens,
+                            total_reasoning_tokens,
+                            total_generation_ms,
+                            first_token_ms,
+                        );
+                    }
+                    let attachments = tool_outcome.attachments.clone();
+                    let tool_message = state.db.insert_message(NewMessage {
+                        session_id,
+                        task_id: Some(task_id),
+                        role: "tool",
+                        content: &tool_outcome.model_text,
+                        reasoning: None,
+                        tool_calls: None,
+                        tool_call_id: Some(&call.id),
+                        name: Some(&call.name),
+                        attachments: if attachments.is_empty() {
+                            None
+                        } else {
+                            Some(attachments.as_slice())
+                        },
+                    })?;
+                    emit(
+                        sink,
+                        AgentEvent::MessageCreated {
+                            message: tool_message,
+                        },
+                    );
+                }
+                call_index = batch_end;
+            } else {
+                let call = &outcome.tool_calls[call_index];
+                let tool_outcome = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => return Ok(RunOutcome::Cancelled),
+                    outcome = execute_tool(sink, state, &tools, session_id, task_id, call) => outcome,
+                };
+                let usage = tool_outcome.usage;
+                if !usage.is_empty() {
+                    total_input_tokens += usage.input;
+                    total_output_tokens += usage.output;
+                    total_cached_tokens += usage.cached;
+                    total_reasoning_tokens += usage.reasoning;
+                    let _ = state.db.set_task_usage(
+                        task_id,
+                        total_input_tokens,
+                        total_output_tokens,
+                        total_cached_tokens,
+                        total_reasoning_tokens,
+                        total_generation_ms,
+                        first_token_ms,
+                    );
+                }
+                let attachments = tool_outcome.attachments.clone();
+                let tool_message = state.db.insert_message(NewMessage {
+                    session_id,
+                    task_id: Some(task_id),
+                    role: "tool",
+                    content: &tool_outcome.model_text,
+                    reasoning: None,
+                    tool_calls: None,
+                    tool_call_id: Some(&call.id),
+                    name: Some(&call.name),
+                    attachments: if attachments.is_empty() {
+                        None
+                    } else {
+                        Some(attachments.as_slice())
+                    },
+                })?;
+                emit(
+                    sink,
+                    AgentEvent::MessageCreated {
+                        message: tool_message,
+                    },
+                );
+                call_index += 1;
+            }
         }
     }
-
-    Err(AppError::msg(format!(
-        "已达到单次任务的最大工具轮次（{max_rounds}），任务已停止。可以发送“继续”让 Agent 接着做。"
-    )))
 }
 
 pub async fn run_task(sink: EventSink, state: AppState, session_id: String, task_id: String) {
     let cancel_rx = state.register_cancel(&task_id);
     let result = run_task_inner(&sink, &state, &session_id, &task_id, cancel_rx).await;
     state.unregister_cancel(&task_id);
+    state.clear_steers(&task_id);
+    state.processes.stop_task_processes(&task_id);
+    for info in state.processes.list(Some(&task_id), None) {
+        emit_process_update(&sink, &info, None, 0);
+    }
     match result {
         Ok(RunOutcome::Completed) => {}
         Ok(RunOutcome::Cancelled) => {
@@ -1519,9 +4571,11 @@ mod tests {
             task_id: None,
             role: role.to_string(),
             content: content.to_string(),
+            reasoning: None,
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            attachments: None,
             created_at: now_iso(),
         }
     }
@@ -1543,7 +4597,7 @@ mod tests {
             tool,
             message("user", "继续"),
         ];
-        let built = build_llm_history(&history, "sys");
+        let built = build_llm_history(&history, "sys", false);
         let roles: Vec<&str> = built
             .iter()
             .map(|item| item["role"].as_str().unwrap())
@@ -1563,10 +4617,37 @@ mod tests {
         let mut tool = message("tool", "orphan");
         tool.tool_call_id = Some("missing".to_string());
         let history = vec![message("user", "hi"), tool, assistant];
-        let built = build_llm_history(&history, "sys");
+        let built = build_llm_history(&history, "sys", false);
         assert_eq!(built.len(), 3);
         assert_eq!(built[2]["role"], "assistant");
         assert_eq!(built[2]["content"], "   ");
+    }
+
+    #[test]
+    fn history_passes_reasoning_content_back_when_requested() {
+        let mut assistant_with_calls = message("assistant", "先读文件");
+        assistant_with_calls.reasoning = Some("思考一轮".to_string());
+        assistant_with_calls.tool_calls = Some(json!([
+            {"id":"call_1","type":"function","function":{"name":"file_read","arguments":"{}"}}
+        ]));
+        let mut tool = message("tool", "内容");
+        tool.tool_call_id = Some("call_1".to_string());
+        let mut assistant_plain = message("assistant", "结论");
+        assistant_plain.reasoning = Some("总结思考".to_string());
+        let history = vec![
+            message("user", "读一下"),
+            assistant_with_calls,
+            tool,
+            assistant_plain,
+        ];
+
+        let with_reasoning = build_llm_history(&history, "sys", true);
+        assert_eq!(with_reasoning[2]["reasoning_content"], "思考一轮");
+        assert_eq!(with_reasoning[4]["reasoning_content"], "总结思考");
+
+        let without_reasoning = build_llm_history(&history, "sys", false);
+        assert!(without_reasoning[2].get("reasoning_content").is_none());
+        assert!(without_reasoning[4].get("reasoning_content").is_none());
     }
 
     // ---------- end-to-end agent tests with a mock OpenAI-compatible server ----------
@@ -1700,13 +4781,20 @@ mod tests {
         db.set_setting("provider_base_url", &llm.base_url).unwrap();
         db.set_setting("provider_model", "mock-model").unwrap();
         db.set_setting("provider_api_key", "sk-test").unwrap();
-        db.set_setting("max_iterations", "6").unwrap();
         let workspace = Arc::new(RwLock::new(vec![WorkspaceRoot {
             label: "workspace".to_string(),
             path: ws.clone(),
         }]));
         let skills_root = std::env::temp_dir().join(format!("openwork-skills-{}", new_id()));
         std::fs::create_dir_all(&skills_root).unwrap();
+        let rules_root = std::env::temp_dir().join(format!("openwork-rules-root-{}", new_id()));
+        std::fs::create_dir_all(&rules_root).unwrap();
+        let memory_root = std::env::temp_dir().join(format!("openwork-memory-root-{}", new_id()));
+        std::fs::create_dir_all(&memory_root).unwrap();
+        let snapshots_root = std::env::temp_dir().join(format!("openwork-snapshots-{}", new_id()));
+        std::fs::create_dir_all(&snapshots_root).unwrap();
+        let screenshots_root = std::env::temp_dir().join(format!("openwork-screenshots-{}", new_id()));
+        std::fs::create_dir_all(&screenshots_root).unwrap();
         let skill_catalogs = skills::load_catalogs(&skills_root, &[]);
         let mcp_peer = mcp::start_builtin_mcp(workspace.clone(), skill_catalogs)
             .await
@@ -1714,15 +4802,24 @@ mod tests {
         let created = db
             .create_workspace("测试工作区", &[ws.to_string_lossy().to_string()], "folder", "#1b5c4b")
             .unwrap();
+        let config_dir = std::env::temp_dir().join(format!("openwork-agent-config-{}", new_id()));
         let state = AppState {
             db: db.clone(),
+            config: crate::config::ConfigStore::open(&config_dir).unwrap(),
             workspace,
             mcp: mcp_peer,
             mcp_servers: mcp_manager::McpManager::new(),
             skills_root,
+            rules_root,
+            memory_root,
+            snapshots_root,
+            screenshots_root,
             approvals: Arc::new(Mutex::new(HashMap::new())),
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            steers: Arc::new(Mutex::new(HashMap::new())),
             terminals: crate::terminal::TerminalManager::default(),
+            processes: crate::process::ProcessManager::default(),
+            permissions: permissions::PermissionStore::open(&config_dir).unwrap(),
         };
         TestEnv {
             state,
@@ -1744,9 +4841,11 @@ mod tests {
                 task_id: None,
                 role: "user",
                 content: prompt,
+                reasoning: None,
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                attachments: None,
             })
             .unwrap();
         let task = env.db.create_task(&session.id, prompt).unwrap();
@@ -1775,9 +4874,11 @@ mod tests {
                 task_id: None,
                 role: "user",
                 content: "你好",
+                reasoning: None,
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                attachments: None,
             })
             .unwrap();
         let task = env.db.create_task(&session.id, "你好").unwrap();
@@ -1788,7 +4889,13 @@ mod tests {
         assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
         let requests = env.llm.captured.lock().unwrap().clone();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].get("tools").is_none());
+        let tool_names: Vec<&str> = requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(tool_names, vec!["todo_write", "task_status", "memory"]);
         let system = requests[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("未指定工作区"));
 
@@ -1805,9 +4912,11 @@ mod tests {
                 task_id: None,
                 role: "user",
                 content: "新问题",
+                reasoning: None,
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                attachments: None,
             })
             .unwrap();
         env.db
@@ -1847,9 +4956,11 @@ mod tests {
                 task_id: None,
                 role: "user",
                 content: "今天有什么新闻",
+                reasoning: None,
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                attachments: None,
             })
             .unwrap();
         let task = env.db.create_task(&session.id, "今天有什么新闻").unwrap();
@@ -1865,12 +4976,90 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect();
-        assert_eq!(tool_names, vec!["web_fetch", "web_search"]);
+        assert!(tool_names.contains(&"web_fetch"));
+        assert!(tool_names.contains(&"web_search"));
+        assert!(tool_names.contains(&"todo_write"));
         let system = requests[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("未指定工作区"));
         assert!(system.contains("web_search"));
         assert!(system.contains("web_fetch"));
         assert!(system.contains("当前日期"));
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn computer_control_tools_are_offered_without_workspace_when_enabled() {
+        let env = setup_env(vec![final_stream("好的。")]).await;
+        env.db
+            .set_setting(crate::models::KEY_COMPUTER_CONTROL_ENABLED, "true")
+            .unwrap();
+        let session = env.db.create_session("新对话", None).unwrap();
+        env.db
+            .insert_message(NewMessage {
+                session_id: &session.id,
+                task_id: None,
+                role: "user",
+                content: "帮我截个屏",
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+            })
+            .unwrap();
+        let task = env.db.create_task(&session.id, "帮我截个屏").unwrap();
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let tool_names: Vec<&str> = requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"screen_capture"));
+        assert!(tool_names.contains(&"window_list"));
+        assert!(tool_names.contains(&"mouse_click"));
+        assert!(tool_names.contains(&"type_text"));
+        assert!(!tool_names.contains(&"file_write"));
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("screen_capture"));
+        assert!(system.contains("电脑控制"));
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn computer_tools_are_hidden_and_rejected_when_disabled() {
+        let args = json!({"monitor": 1}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("好，我来截屏。", "call_shot", "screen_capture", &args),
+            final_stream("电脑控制未开启。"),
+        ])
+        .await;
+        let (session, task) = seed_session(&env, "帮我截个屏");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let tool_names: Vec<&str> = requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(!tool_names.contains(&"screen_capture"));
+        assert!(!tool_names.contains(&"mouse_click"));
+        let step = &saved.steps[0];
+        assert_eq!(step.name, "screen_capture");
+        assert_eq!(step.status, "failed");
+        let output = step.output.as_deref().unwrap_or("");
+        assert!(output.contains("电脑控制功能未开启"), "{output}");
 
         let _ = std::fs::remove_dir_all(&env.ws);
     }
@@ -1954,6 +5143,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&env.ws);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_streams_and_persists_reasoning() {
+        let env = setup_env(vec![sse(&[
+            json!({"choices": [{"delta": {"reasoning_content": "先思考"}}]}),
+            json!({"choices": [{"delta": {"reasoning_content": "再回答"}}]}),
+            json!({"choices": [{"delta": {"content": "结论"}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ])])
+        .await;
+        let (session, task) = seed_session(&env, "想一想");
+        let (sink, events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let messages = env.db.list_messages(&session.id).unwrap();
+        let assistant = messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .unwrap();
+        assert_eq!(assistant.reasoning.as_deref(), Some("先思考再回答"));
+        assert_eq!(assistant.content, "结论");
+
+        let events = events.lock().unwrap().clone();
+        let reasoning: Vec<&str> = events
+            .iter()
+            .filter(|event| event["type"] == "assistantReasoningDelta")
+            .filter_map(|event| event["delta"].as_str())
+            .collect();
+        assert_eq!(reasoning, vec!["先思考", "再回答"]);
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
     async fn start_terminal_flow(
         env: &TestEnv,
     ) -> (
@@ -1964,7 +5185,7 @@ mod tests {
         let (session, task) = seed_session(env, "运行脚本");
         let events = Arc::new(Mutex::new(Vec::new()));
         let events_sink = events.clone();
-        let (tx, rx) = mpsc::unbounded_channel::<Value>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
         let sink: EventSink = Arc::new(move |event| {
             let value = serde_json::to_value(event).unwrap();
             if value["type"] == "approvalRequested" {
@@ -2013,7 +5234,7 @@ mod tests {
         );
 
         let approval_id = request["approvalId"].as_str().unwrap();
-        env.state.respond_approval(approval_id, true).unwrap();
+        env.state.respond_approval(approval_id, true, None).unwrap();
         tokio::time::timeout(Duration::from_secs(15), handle)
             .await
             .expect("agent run timed out")
@@ -2071,7 +5292,7 @@ mod tests {
             .expect("approval request timed out")
             .expect("approval channel closed");
         let approval_id = request["approvalId"].as_str().unwrap();
-        env.state.respond_approval(approval_id, false).unwrap();
+        env.state.respond_approval(approval_id, false, None).unwrap();
         tokio::time::timeout(Duration::from_secs(15), handle)
             .await
             .expect("agent run timed out")
@@ -2145,6 +5366,823 @@ mod tests {
         let _ = std::fs::remove_dir_all(&env.ws);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hard_deny_rule_cannot_be_bypassed_by_full_mode() {
+        let args = json!({"command": "shutdown -h now"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_term", "terminal_run", &args),
+            final_stream("该命令被禁止，已改用其他方案。"),
+        ])
+        .await;
+        env.db.set_setting("approval_mode", "full").unwrap();
+        let (session, task) = seed_session(&env, "关机");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "error: {:?}", saved.error);
+        assert_eq!(saved.steps[0].status, "denied");
+        let audit = env.db.list_audit(&session.id, 10).unwrap();
+        assert_eq!(audit[0].decision, "denied");
+        assert!(
+            audit[0]
+                .rule_source
+                .as_deref()
+                .unwrap_or("")
+                .contains("command_rule")
+        );
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_remember_skips_second_approval() {
+        let args = json!({"command": "echo remembered-ok"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_1", "terminal_run", &args),
+            tool_call_stream("", "call_2", "terminal_run", &args),
+            final_stream("两次都完成了。"),
+        ])
+        .await;
+        let (session, task) = seed_session(&env, "跑两次");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = events.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let sink: EventSink = Arc::new(move |event| {
+            let value = serde_json::to_value(event).unwrap();
+            if value["type"] == "approvalRequested" {
+                let _ = tx.send(value.clone());
+            }
+            events_sink.lock().unwrap().push(value);
+        });
+        let handle = tokio::spawn(run_task(
+            sink,
+            env.state.clone(),
+            session.id.clone(),
+            task.id.clone(),
+        ));
+        let request = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("approval request timed out")
+            .expect("approval channel closed");
+        let approval_id = request["approvalId"].as_str().unwrap();
+        env.state
+            .respond_approval(approval_id, true, Some("session"))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), handle)
+            .await
+            .expect("agent run timed out")
+            .unwrap();
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "error: {:?}", saved.error);
+        let events = events.lock().unwrap().clone();
+        let approval_count = events
+            .iter()
+            .filter(|event| event["type"] == "approvalRequested")
+            .count();
+        assert_eq!(approval_count, 1);
+        assert_eq!(saved.steps.len(), 2);
+        assert!(saved.steps.iter().all(|step| step.status == "completed"));
+        let audit = env.db.list_audit(&session.id, 10).unwrap();
+        assert!(audit
+            .iter()
+            .any(|entry| entry.rule_source.as_deref() == Some("user:session_rule")));
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn todo_write_updates_task_plan_and_emits_event() {
+        let args = json!({"todos":[
+            {"content":"读取文件","status":"completed"},
+            {"id":"t2","content":"生成报告","status":"in_progress"}
+        ]})
+        .to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_todo", "todo_write", &args),
+            final_stream("已完成。"),
+        ])
+        .await;
+        let (session, task) = seed_session(&env, "多步骤任务");
+        let (sink, events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "error: {:?}", saved.error);
+        assert_eq!(saved.todos.len(), 2);
+        assert_eq!(saved.todos[1].id, "t2");
+        assert_eq!(saved.todos[1].status, "in_progress");
+        let events = events.lock().unwrap().clone();
+        assert!(events.iter().any(|event| {
+            event["type"] == "todoUpdated"
+                && event["todos"].as_array().is_some_and(|items| items.len() == 2)
+        }));
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_process_tools_run_and_return_output() {
+        let start_args = json!({"command": "echo openwork-proc-ok", "label": "echo-test"})
+            .to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_proc", "process_start", &start_args),
+            final_stream("进程已启动。"),
+        ])
+        .await;
+        env.db.set_setting("approval_mode", "auto").unwrap();
+        let (session, task) = seed_session(&env, "跑个后台进程");
+        let (sink, events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "error: {:?}", saved.error);
+        assert_eq!(saved.steps[0].name, "process_start");
+        assert_eq!(saved.steps[0].status, "completed");
+        let output = saved.steps[0].output.clone().unwrap_or_default();
+        assert!(output.contains("openwork-proc-ok"), "output: {output}");
+        let audit = env.db.list_audit(&session.id, 10).unwrap();
+        assert!(audit
+            .iter()
+            .any(|entry| entry.tool == "process_start" && entry.decision == "allowed"));
+        let events = events.lock().unwrap().clone();
+        assert!(events.iter().any(|event| {
+            event["type"] == "processUpdated"
+                && event["delta"].as_str().unwrap_or("").contains("openwork-proc-ok")
+        }));
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explore_task_subagent_returns_summary() {
+        let args = json!({
+            "description": "调查项目",
+            "prompt": "项目做什么",
+            "subagent_type": "explore"
+        })
+        .to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_task", "task", &args),
+            final_stream("子代理结论：这是一个测试项目。"),
+            final_stream("调查结果：这是一个测试项目。"),
+        ])
+        .await;
+        let (session, task) = seed_session(&env, "调查一下项目");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "error: {:?}", saved.error);
+        assert!(saved.steps[0]
+            .output
+            .clone()
+            .unwrap_or_default()
+            .contains("子代理结论"));
+        let requests = env.llm.captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        let sub_system = requests[1]["messages"][0]["content"].as_str().unwrap();
+        assert!(sub_system.contains("只读探索子代理"));
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn llm_retries_transient_server_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sse_body = final_stream("重试后成功");
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let response = if attempt == 0 {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse_body.len(),
+                        sse_body
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let config = ProviderConfig {
+            api_type: API_TYPE_CHAT.to_string(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: String::new(),
+            model: "mock".to_string(),
+            model_display_name: "mock".to_string(),
+            session_id: String::new(),
+            thinking_effort: None,
+            vision: false,
+        };
+        let client = reqwest::Client::new();
+        let outcome = llm::stream_chat(
+            &client,
+            &config,
+            &[json!({"role": "user", "content": "hi"})],
+            &[],
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.content, "重试后成功");
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_budget_stops_gracefully() {
+        let args = json!({"path":"a.txt","content":"data"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_w", "file_write", &args),
+            final_stream("不该到达"),
+        ])
+        .await;
+        env.db.set_setting("task_max_rounds", "1").unwrap();
+        let (session, task) = seed_session(&env, "写文件");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_FAILED);
+        assert!(saved.error.unwrap_or_default().contains("预算"));
+        assert!(env.ws.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_task_can_resume_from_history() {
+        let env = setup_env(vec![final_stream("恢复后继续完成。")]).await;
+        let (session, task) = seed_session(&env, "继续任务");
+        let calls = json!([{"id":"call_prev","type":"function","function":{"name":"file_read","arguments":"{\"path\":\"a.txt\"}"}}]);
+        env.db
+            .insert_message(NewMessage {
+                session_id: &session.id,
+                task_id: Some(&task.id),
+                role: "assistant",
+                content: "",
+                reasoning: None,
+                tool_calls: Some(&calls),
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+            })
+            .unwrap();
+        assert_eq!(env.db.recover_interrupted_tasks().unwrap(), 1);
+        let recovered = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(recovered.status, TASK_INTERRUPTED);
+        env.db.set_task_status(&task.id, TASK_RUNNING, None).unwrap();
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        assert!(requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool"
+                && message["tool_call_id"] == "call_prev"));
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[test]
+    fn user_mentions_expand_to_file_contents() {
+        let ws = std::env::temp_dir().join(format!(
+            "openwork-mention-test-{}",
+            crate::models::new_id()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("app.ts"), "export const server = 'nestjs';").unwrap();
+        let roots = vec![WorkspaceRoot {
+            label: "workspace".to_string(),
+            path: ws.canonicalize().unwrap(),
+        }];
+        let mut messages = vec![json!({
+            "role": "user",
+            "content": "帮我看看 @app.ts 的架构，再读一下 @missing.ts"
+        })];
+        expand_file_mentions(&roots, &mut messages);
+        let content = messages[0]["content"].as_str().unwrap();
+        assert!(content.contains("[用户 @ 提及的文件]"), "{content}");
+        assert!(content.contains("### app.ts"), "{content}");
+        assert!(content.contains("export const server = 'nestjs';"), "{content}");
+        assert!(!content.contains("### missing.ts"), "{content}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_loads_workspace_agents_md() {
+        let env = setup_env(vec![final_stream("好的。")]).await;
+        std::fs::write(env.ws.join("AGENTS.md"), "# 约定\n使用 NestJS 架构").unwrap();
+        let (session, task) = seed_session(&env, "这个项目架构是什么");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("工作区约定"), "{system}");
+        assert!(system.contains("使用 NestJS 架构"), "{system}");
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_loads_only_selected_rule_provider() {
+        let env = setup_env(vec![final_stream("好的。")]).await;
+        std::fs::create_dir_all(env.ws.join(".qoder/rules")).unwrap();
+        std::fs::write(
+            env.ws.join(".qoder/rules/project_rules.md"),
+            "---\ntrigger: always_on\n---\nQODER 规则正文",
+        )
+        .unwrap();
+        std::fs::create_dir_all(env.ws.join(".trae/rules")).unwrap();
+        std::fs::write(
+            env.ws.join(".trae/rules/project_rules.md"),
+            "---\nalwaysApply: true\n---\nTRAE 规则正文",
+        )
+        .unwrap();
+        env.db
+            .set_workspace_rule_provider(&env.workspace_id, "qoder")
+            .unwrap();
+        let (session, task) = seed_session(&env, "开始工作");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("QODER 规则正文"), "{system}");
+        assert!(system.contains("当前规则类型：Qoder"), "{system}");
+        assert!(!system.contains("TRAE 规则正文"), "{system}");
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_memory_tool_appends_and_summary_is_injected() {
+        let append_args =
+            json!({"action": "append", "scope": "user", "content": "偏好中文要点列表"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_memory", "memory", &append_args),
+            final_stream("已记住。"),
+        ])
+        .await;
+        std::fs::create_dir_all(&env.state.memory_root).unwrap();
+        std::fs::write(
+            rules::user_memory_path(&env.state.memory_root),
+            "# 记忆\n\n## 摘要\n用户偏好简洁回复\n",
+        )
+        .unwrap();
+        let (session, task) = seed_session(&env, "记住以后用要点列表回答");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("用户偏好简洁回复"), "{system}");
+        let tool_names: Vec<&str> = requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"memory"), "{tool_names:?}");
+        let memory = std::fs::read_to_string(rules::user_memory_path(&env.state.memory_root)).unwrap();
+        assert!(memory.contains("偏好中文要点列表"), "{memory}");
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn agent_activates_glob_and_manual_rules() {
+        let read_args = json!({"path": "src/app.ts"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_read", "file_read", &read_args),
+            final_stream("完成"),
+        ])
+        .await;
+        std::fs::create_dir_all(env.ws.join("src")).unwrap();
+        std::fs::write(env.ws.join("src/app.ts"), "export const app = 1;").unwrap();
+        std::fs::create_dir_all(env.ws.join(".openwork/rules")).unwrap();
+        std::fs::write(
+            env.ws.join(".openwork/rules/glob.md"),
+            "---\ntrigger: glob\nglob:\n  - src/**/*.ts\n---\nGLOB 规则正文",
+        )
+        .unwrap();
+        std::fs::write(
+            env.ws.join(".openwork/rules/manual-rule.md"),
+            "---\ntrigger: manual\n---\nMANUAL 规则正文",
+        )
+        .unwrap();
+        let (session, task) = seed_session(&env, "查看 src/app.ts 并参考 #manual-rule");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        assert!(requests.len() >= 2);
+        let first_system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(first_system.contains("MANUAL 规则正文"), "{first_system}");
+        assert!(!first_system.contains("GLOB 规则正文"), "{first_system}");
+        let second_system = requests[1]["messages"][0]["content"].as_str().unwrap();
+        assert!(second_system.contains("GLOB 规则正文"), "{second_system}");
+        assert!(second_system.contains("已激活的规则"), "{second_system}");
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explore_subagent_runs_read_only_loop() {
+        let explore_args = json!({"question": "项目入口在哪"}).to_string();
+        let glob_args = json!({"pattern": "*.txt"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_explore", "explore", &explore_args),
+            tool_call_stream("", "call_glob", "glob", &glob_args),
+            final_stream("结论：入口是 readme.txt"),
+            final_stream("架构说明在 readme.txt。"),
+        ])
+        .await;
+        std::fs::write(env.ws.join("readme.txt"), "OpenWork 架构说明").unwrap();
+        let (session, task) = seed_session(&env, "看看项目结构");
+        let (sink, _events) = collecting_sink();
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()),
+        )
+        .await;
+        assert!(result.is_ok(), "explore run timed out");
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4);
+        let sub_tools: Vec<&str> = requests[1]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(sub_tools.contains(&"grep"));
+        assert!(sub_tools.contains(&"glob"));
+        assert!(sub_tools.contains(&"file_read"));
+        assert!(!sub_tools.contains(&"file_write"));
+        assert!(!sub_tools.contains(&"terminal_run"));
+        assert!(!sub_tools.contains(&"explore"));
+        let sub_system = requests[1]["messages"][0]["content"].as_str().unwrap();
+        assert!(sub_system.contains("只读探索子代理"), "{sub_system}");
+
+        let explore_step = saved
+            .steps
+            .iter()
+            .find(|step| step.name == "explore")
+            .expect("explore step should exist");
+        assert_eq!(explore_step.status, "completed");
+        assert!(
+            explore_step
+                .output
+                .as_deref()
+                .is_some_and(|output| output.contains("结论：入口是 readme.txt"))
+        );
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_records_file_changes_for_writes() {
+        let write1 = json!({"path": "notes.txt", "content": "a\nc\nd\n"}).to_string();
+        let write2 = json!({"path": "notes.txt", "content": "a\nc\nd\ne\n"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_w1", "file_write", &write1),
+            tool_call_stream("", "call_w2", "file_write", &write2),
+            final_stream("已完成。"),
+        ])
+        .await;
+        std::fs::write(env.ws.join("notes.txt"), "a\nb\n").unwrap();
+        let (session, task) = seed_session(&env, "改一下 notes");
+        let (sink, events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let changes = env.db.latest_file_changes(&session.id).unwrap();
+        assert_eq!(
+            changes,
+            vec![crate::models::FileChange {
+                path: "notes.txt".to_string(),
+                added: 3,
+                removed: 1,
+                deleted: false,
+                reversible: true,
+            }]
+        );
+        let events = events.lock().unwrap().clone();
+        let last_update = events
+            .iter()
+            .rev()
+            .find(|event| event["type"] == "fileChangesUpdated")
+            .expect("file change event should be emitted");
+        assert_eq!(last_update["files"][0]["path"], "notes.txt");
+        assert_eq!(last_update["files"][0]["added"], 3);
+        assert_eq!(last_update["files"][0]["removed"], 1);
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_edits_files_with_snapshot_and_records_changes() {
+        let args = json!({
+            "path": "notes.txt",
+            "edits": [{"old": "beta", "new": "BETA"}]
+        })
+        .to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_edit", "edit", &args),
+            final_stream("已修改。"),
+        ])
+        .await;
+        std::fs::write(env.ws.join("notes.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let (session, task) = seed_session(&env, "把 beta 改成大写");
+        let (sink, events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        assert_eq!(saved.steps.len(), 1);
+        assert_eq!(saved.steps[0].name, "edit");
+        assert_eq!(
+            std::fs::read_to_string(env.ws.join("notes.txt")).unwrap(),
+            "alpha\nBETA\ngamma\n"
+        );
+        let changes = env.db.latest_file_changes(&session.id).unwrap();
+        assert_eq!(
+            changes,
+            vec![FileChange {
+                path: "notes.txt".to_string(),
+                added: 1,
+                removed: 1,
+                deleted: false,
+                reversible: true,
+            }]
+        );
+        let records = env.db.file_change_records(&task.id).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].baseline_exists);
+        assert!(records[0].reversible());
+        let snapshot_path = records[0].snapshot_path.as_ref().unwrap();
+        assert!(std::path::Path::new(snapshot_path).is_file());
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "fileChangesUpdated"));
+
+        let roots = vec![WorkspaceRoot {
+            label: "workspace".to_string(),
+            path: env.ws.clone(),
+        }];
+        snapshots::revert(&records[0], &roots).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(env.ws.join("notes.txt")).unwrap(),
+            "alpha\nbeta\ngamma\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+        let _ = std::fs::remove_dir_all(&env.state.snapshots_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn file_delete_requires_approval_and_can_be_reverted() {
+        let args = json!({"path": "victim.txt"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_del", "file_delete", &args),
+            final_stream("已删除。"),
+        ])
+        .await;
+        std::fs::write(env.ws.join("victim.txt"), "line1\nline2\n").unwrap();
+        let (handle, mut rx, _events) = start_terminal_flow(&env).await;
+        let session = env.db.list_sessions().unwrap().remove(0);
+
+        let request = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("approval request timed out")
+            .expect("approval channel closed");
+        assert_eq!(request["type"], "approvalRequested");
+        assert_eq!(request["kind"], "file");
+        assert!(request["command"].as_str().unwrap().contains("victim.txt"));
+        assert!(
+            env.ws.join("victim.txt").exists(),
+            "file must not be deleted before approval"
+        );
+        env.state
+            .respond_approval(request["approvalId"].as_str().unwrap(), true, None)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), handle)
+            .await
+            .expect("agent run timed out")
+            .unwrap();
+
+        let task_id = request["taskId"].as_str().unwrap().to_string();
+        let saved = env.db.get_task(&task_id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        assert!(!env.ws.join("victim.txt").exists());
+        let changes = env.db.latest_file_changes(&session.id).unwrap();
+        assert_eq!(
+            changes,
+            vec![FileChange {
+                path: "victim.txt".to_string(),
+                added: 0,
+                removed: 2,
+                deleted: true,
+                reversible: true,
+            }]
+        );
+        let audit = env.db.list_audit(&session.id, 10).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].tool, "file_delete");
+        assert_eq!(audit[0].decision, "allowed");
+
+        let records = env.db.file_change_records(&task_id).unwrap();
+        let roots = vec![WorkspaceRoot {
+            label: "workspace".to_string(),
+            path: env.ws.clone(),
+        }];
+        snapshots::revert(&records[0], &roots).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(env.ws.join("victim.txt")).unwrap(),
+            "line1\nline2\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+        let _ = std::fs::remove_dir_all(&env.state.snapshots_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn file_delete_denied_keeps_file_and_audits() {
+        let args = json!({"path": "victim.txt"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_del", "file_delete", &args),
+            final_stream("好的，不删了。"),
+        ])
+        .await;
+        std::fs::write(env.ws.join("victim.txt"), "keep me").unwrap();
+        let (handle, mut rx, _events) = start_terminal_flow(&env).await;
+        let session = env.db.list_sessions().unwrap().remove(0);
+        let request = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("approval request timed out")
+            .expect("approval channel closed");
+        env.state
+            .respond_approval(request["approvalId"].as_str().unwrap(), false, None)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), handle)
+            .await
+            .expect("agent run timed out")
+            .unwrap();
+
+        assert!(env.ws.join("victim.txt").exists());
+        let audit = env.db.list_audit(&session.id, 10).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].decision, "denied");
+        assert!(env.db.latest_file_changes(&session.id).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+        let _ = std::fs::remove_dir_all(&env.state.snapshots_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_image_read_without_vision_returns_text_hint() {
+        let args = json!({"path": "logo.png"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_img", "file_read", &args),
+            final_stream("无法查看图片。"),
+        ])
+        .await;
+        std::fs::write(env.ws.join("logo.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let (session, task) = seed_session(&env, "看下图片");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let messages = env.db.list_messages(&session.id).unwrap();
+        let tool_message = messages.iter().find(|message| message.role == "tool").unwrap();
+        assert!(tool_message.attachments.is_none());
+        assert!(tool_message.content.contains("未启用视觉能力"), "{}", tool_message.content);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let second = requests[1]["messages"].as_array().unwrap();
+        let tool_request = second
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == "call_img")
+            .unwrap();
+        assert!(tool_request["content"].is_string(), "{}", tool_request["content"]);
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+        let _ = std::fs::remove_dir_all(&env.state.snapshots_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn agent_image_read_with_vision_attaches_image() {
+        let args = json!({"path": "logo.png"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_img", "file_read", &args),
+            final_stream("看到了图片。"),
+        ])
+        .await;
+        let mut configs = std::collections::BTreeMap::new();
+        configs.insert(
+            "mock-model".to_string(),
+            ModelConfig {
+                context_windows: vec!["200K".to_string()],
+                default_context_window: "200K".to_string(),
+                capabilities: vec!["vision".to_string()],
+                thinking_efforts: Vec::new(),
+                thinking_effort: String::new(),
+            },
+        );
+        let provider = env
+            .state
+            .config
+            .insert_model_provider(
+                "视觉模型",
+                API_TYPE_CHAT,
+                &env.llm.base_url,
+                "sk-test",
+                &["mock-model".to_string()],
+                &std::collections::BTreeMap::new(),
+                &configs,
+            )
+            .unwrap();
+        env.state
+            .config
+            .set_active_model(&provider.id, "mock-model")
+            .unwrap();
+        std::fs::write(env.ws.join("logo.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let (session, task) = seed_session(&env, "看下图片");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let messages = env.db.list_messages(&session.id).unwrap();
+        let tool_message = messages.iter().find(|message| message.role == "tool").unwrap();
+        let attachments = tool_message
+            .attachments
+            .as_ref()
+            .expect("image attachment should be stored");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].mime, "image/png");
+        assert!(attachments[0].path.ends_with("logo.png"));
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let second = requests[1]["messages"].as_array().unwrap();
+        let tool_request = second
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == "call_img")
+            .unwrap();
+        let parts = tool_request["content"]
+            .as_array()
+            .expect("vision tool content should be multimodal array");
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+        let _ = std::fs::remove_dir_all(&env.state.snapshots_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_drains_steer_messages_before_next_round() {
+        let env = setup_env(vec![final_stream("收到插话。")]).await;
+        let (session, task) = seed_session(&env, "做点事");
+        env.state.push_steer(&task.id, "补充：优先说明架构".to_string());
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let messages = requests[0]["messages"].as_array().unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["role"] == "user" && message["content"] == "补充：优先说明架构")
+        );
+        let stored = env.db.list_messages(&session.id).unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|message| message.role == "user" && message.content == "补充：优先说明架构")
+        );
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
     #[test]
     fn approval_mode_parsing_and_risky_detection() {
         assert_eq!(ApprovalMode::parse("auto"), ApprovalMode::Auto);
@@ -2156,6 +6194,13 @@ mod tests {
         assert!(is_risky_command("curl https://example.com"));
         assert!(is_risky_command("cat ~/.ssh/id_rsa"));
         assert!(is_risky_command("cp a /etc/hosts"));
+        assert!(!is_risky_command(
+            "node -e \"const s=require('fs').readFileSync('a','utf8');console.log([...s.matchAll(/^model (\\w+)/gm)].length)\""
+        ));
+        assert!(!is_risky_command(
+            "powershell -NoProfile -Command \"Select-String -Path docs/README.md -Pattern '^model ' | ForEach-Object { $_.Line }\""
+        ));
+        assert!(!is_risky_command("grep -rn \"architecture\" docs/README.md"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2243,7 +6288,7 @@ mod tests {
             .expect("approval channel closed");
         assert_eq!(request["type"], "approvalRequested");
         env.state
-            .respond_approval(request["approvalId"].as_str().unwrap(), false)
+            .respond_approval(request["approvalId"].as_str().unwrap(), false, None)
             .unwrap();
         tokio::time::timeout(Duration::from_secs(15), handle)
             .await
@@ -2300,4 +6345,141 @@ mod tests {
         let _ = std::fs::remove_dir_all(&env.state.skills_root);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_keeps_running_past_old_round_limit() {
+        let mut scripts = Vec::new();
+        for index in 0..15 {
+            let args = json!({
+                "path": format!("file-{index}.md"),
+                "content": format!("内容 {index}")
+            })
+            .to_string();
+            scripts.push(tool_call_stream(
+                "",
+                &format!("call_write_{index}"),
+                "file_write",
+                &args,
+            ));
+        }
+        scripts.push(final_stream("全部文件已生成。"));
+        let env = setup_env(scripts).await;
+        let (session, task) = seed_session(&env, "生成 15 个文件");
+        let (sink, _events) = collecting_sink();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()),
+        )
+        .await
+        .expect("agent run timed out");
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        assert_eq!(saved.steps.len(), 15);
+        assert_eq!(env.llm.captured.lock().unwrap().len(), 16);
+        assert_eq!(
+            std::fs::read_to_string(env.ws.join("file-14.md")).unwrap(),
+            "内容 14"
+        );
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_stops_repeated_identical_tool_rounds() {
+        let args = json!({}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_1", "file_list", &args),
+            tool_call_stream("", "call_2", "file_list", &args),
+            tool_call_stream("", "call_3", "file_list", &args),
+        ])
+        .await;
+        let (session, task) = seed_session(&env, "列一下目录");
+        let (sink, _events) = collecting_sink();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()),
+        )
+        .await
+        .expect("agent run timed out");
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_FAILED);
+        assert!(
+            saved.error.unwrap_or_default().contains("重复"),
+            "expected repeated-call guard to explain the stop"
+        );
+        assert_eq!(env.llm.captured.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_auto_compacts_context_when_window_is_tight() {
+        let env = setup_env(vec![
+            final_stream("此前对话摘要：用户要写一份报告。"),
+            final_stream("已基于摘要继续完成。"),
+        ])
+        .await;
+        let mut configs = std::collections::BTreeMap::new();
+        configs.insert(
+            "mock-model".to_string(),
+            ModelConfig {
+                context_windows: vec!["100".to_string()],
+                default_context_window: "100".to_string(),
+                capabilities: Vec::new(),
+                thinking_efforts: Vec::new(),
+                thinking_effort: String::new(),
+            },
+        );
+        let provider = env
+            .state
+            .config
+            .insert_model_provider(
+                "紧凑窗口",
+                API_TYPE_CHAT,
+                &env.llm.base_url,
+                "sk-test",
+                &["mock-model".to_string()],
+                &std::collections::BTreeMap::new(),
+                &configs,
+            )
+            .unwrap();
+        env.state
+            .config
+            .set_active_model(&provider.id, "mock-model")
+            .unwrap();
+
+        let (session, task) = seed_session(&env, &"请帮我分析这份很长的资料。".repeat(20));
+        let (sink, events) = collecting_sink();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()),
+        )
+        .await
+        .expect("agent run timed out");
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let refreshed = env.db.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(
+            refreshed.context_summary.as_deref(),
+            Some("此前对话摘要：用户要写一份报告。")
+        );
+        assert!(refreshed.context_cutoff_seq > 0);
+
+        let requests = env.llm.captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("压缩助手"));
+        assert!(requests[1]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("此前对话摘要"));
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "sessionUpdated"));
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
 }

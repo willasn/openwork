@@ -6,6 +6,7 @@ import { cn, estimateTextTokens, isTaskActive } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { Composer } from "./Composer";
 import { MessageList } from "./Messages";
+import { TodoList } from "./TodoList";
 import { PanelIcon } from "./PanelIcon";
 import { WorkspaceOpenMenu } from "./WorkspaceOpenMenu";
 
@@ -59,7 +60,7 @@ function TitleEditor({ session }: { session: Session | null }) {
             setEditing(false);
           }
         }}
-        className="w-full max-w-[380px] rounded-lg border border-brand/35 bg-white px-2 py-1 text-[14px] font-semibold text-ink outline-none ring-4 ring-brand/8"
+        className="w-full max-w-[380px] rounded-lg border border-brand/35 bg-surface px-2 py-1 text-[14px] font-semibold text-ink outline-none ring-4 ring-brand/8"
       />
     );
   }
@@ -72,7 +73,7 @@ function TitleEditor({ session }: { session: Session | null }) {
         setValue(session.title);
         setEditing(true);
       }}
-      className="group -ml-1.5 flex min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left transition hover:bg-white"
+      className="group -ml-1.5 flex min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left transition hover:bg-surface"
     >
       <span className="truncate text-[14px] font-semibold text-ink">
         {session.title || "新对话"}
@@ -111,6 +112,13 @@ export function ChatView() {
   const openWorkspaceDialog = useAppStore((state) => state.openWorkspaceDialog);
   const showToast = useAppStore((state) => state.showToast);
   const composerInsert = useAppStore((state) => state.composerInsert);
+  const fileChanges = useAppStore((state) => state.fileChanges);
+  const queuedBySession = useAppStore((state) => state.queuedMessages);
+  const enqueueMessage = useAppStore((state) => state.enqueueMessage);
+  const removeQueuedMessage = useAppStore((state) => state.removeQueuedMessage);
+  const steerQueuedMessage = useAppStore((state) => state.steerQueuedMessage);
+  const requestOpenWorkspaceFile = useAppStore((state) => state.requestOpenWorkspaceFile);
+  const revertTaskFiles = useAppStore((state) => state.revertTaskFiles);
 
   const [input, setInput] = useState("");
   const [composerHeight, setComposerHeight] = useState(140);
@@ -187,7 +195,10 @@ export function ChatView() {
   );
   const streamingVisible =
     !!storedStreaming && !messages.some((message) => message.id === storedStreaming.messageId);
-  const failedError = latestTask?.status === "failed" ? latestTask.error : null;
+  const failedError =
+    latestTask?.status === "failed" || latestTask?.status === "interrupted"
+      ? (latestTask.error ?? "任务未完成")
+      : null;
   const showEmpty =
     !loadingSession && !sending && visibleMessages.length === 0 && !streamingVisible && !failedError;
 
@@ -208,15 +219,45 @@ export function ChatView() {
 
   const handleSend = () => {
     const content = input.trim();
-    if (!content || sending || running) return;
+    if (!content || sending) return;
     if (!configured) {
       openSettings();
       showToast("请先在设置中添加并启用一个模型", "info");
       return;
     }
+    if (running) {
+      enqueueMessage(content);
+      setInput("");
+      return;
+    }
     setInput("");
     void sendMessage(content);
   };
+
+  const queued = activeSessionId ? (queuedBySession[activeSessionId] ?? []) : [];
+  const handleSteerQueued = (id: string) => {
+    if (!activeSessionId) return;
+    void steerQueuedMessage(activeSessionId, id);
+  };
+  const handleEditQueued = (id: string) => {
+    if (!activeSessionId) return;
+    const item = queued.find((entry) => entry.id === id);
+    if (!item) return;
+    removeQueuedMessage(activeSessionId, id);
+    setInput(item.content);
+    window.setTimeout(() => textareaRef.current?.focus(), 0);
+  };
+  const handleRemoveQueued = (id: string) => {
+    if (!activeSessionId) return;
+    removeQueuedMessage(activeSessionId, id);
+  };
+  const handleOpenChangedFile = (path: string) => {
+    requestOpenWorkspaceFile(path);
+  };
+  const handleRevertChangedFile = (path: string) => {
+    if (latestTask) void revertTaskFiles(latestTask.id, path);
+  };
+  const visibleFileChanges = activeSessionId ? fileChanges : [];
 
   const pendingApprovals = approvals.length;
 
@@ -246,7 +287,7 @@ export function ChatView() {
                     {greeting}
                   </h1>
                 </div>
-                <span className="inline-flex shrink-0 items-center rounded-full border border-brand/15 bg-brand-soft/45 py-1.5 pl-3.5 pr-2 text-[13px] tracking-[0.01em] text-ink-soft shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_6px_18px_-12px_rgba(27,92,75,0.5)]">
+                <span className="inline-flex shrink-0 items-center rounded-full border border-brand/15 bg-brand-soft/45 py-1.5 pl-3.5 pr-2 text-[13px] tracking-[0.01em] text-ink-soft shadow-[inset_0_1px_0_var(--pill-highlight),0_6px_18px_-12px_rgba(27,92,75,0.5)]">
                   想做点什么？
                 </span>
               </div>
@@ -274,6 +315,13 @@ export function ChatView() {
                 height={composerHeight}
                 onHeightChange={setComposerHeight}
                 contextUsage={contextUsage}
+                queued={queued}
+                onSteerQueued={handleSteerQueued}
+                onEditQueued={handleEditQueued}
+                onRemoveQueued={handleRemoveQueued}
+                fileChanges={visibleFileChanges}
+                onOpenChangedFile={handleOpenChangedFile}
+                onRevertChangedFile={handleRevertChangedFile}
               />
             </div>
           </div>
@@ -298,8 +346,8 @@ export function ChatView() {
             className={cn(
               "flex size-8 items-center justify-center rounded-lg transition",
               bottomTerminalOpen
-                ? "bg-white text-ink shadow-[0_1px_2px_rgba(31,30,27,0.06)] ring-1 ring-line"
-                : "text-muted hover:bg-white hover:text-ink",
+                ? "bg-surface text-ink shadow-[0_1px_2px_rgba(31,30,27,0.06)] ring-1 ring-line"
+                : "text-muted hover:bg-surface hover:text-ink",
             )}
           >
             <PanelIcon side="bottom" />
@@ -312,13 +360,13 @@ export function ChatView() {
             className={cn(
               "relative flex size-8 items-center justify-center rounded-lg transition",
               rightPanelOpen
-                ? "bg-white text-ink shadow-[0_1px_2px_rgba(31,30,27,0.06)] ring-1 ring-line"
-                : "text-muted hover:bg-white hover:text-ink",
+                ? "bg-surface text-ink shadow-[0_1px_2px_rgba(31,30,27,0.06)] ring-1 ring-line"
+                : "text-muted hover:bg-surface hover:text-ink",
             )}
           >
             <PanelIcon side="right" />
             {pendingApprovals > 0 && (
-              <span className="absolute -right-0.5 -top-0.5 flex min-w-4 items-center justify-center rounded-full bg-amber px-1 py-px text-[9.5px] font-semibold leading-3.5 text-white">
+              <span className="absolute -right-0.5 -top-0.5 flex min-w-4 items-center justify-center rounded-full bg-amber px-1 py-px text-[9.5px] font-semibold leading-3.5 text-canvas">
                 {pendingApprovals}
               </span>
             )}
@@ -338,12 +386,17 @@ export function ChatView() {
                   taskId: storedStreaming.taskId,
                   messageId: storedStreaming.messageId,
                   content: storedStreaming.content,
+                  reasoning: storedStreaming.reasoning,
                 }
               : undefined
           }
           latestTask={latestTask}
           loading={loadingSession}
         />
+      )}
+
+      {!showEmpty && latestTask?.todos && latestTask.todos.length > 0 && (
+        <TodoList todos={latestTask.todos} />
       )}
 
       {!showEmpty && (
@@ -368,6 +421,13 @@ export function ChatView() {
           height={composerHeight}
           onHeightChange={setComposerHeight}
           contextUsage={contextUsage}
+          queued={queued}
+          onSteerQueued={handleSteerQueued}
+          onEditQueued={handleEditQueued}
+          onRemoveQueued={handleRemoveQueued}
+          fileChanges={visibleFileChanges}
+          onOpenChangedFile={handleOpenChangedFile}
+          onRevertChangedFile={handleRevertChangedFile}
         />
       )}
     </section>

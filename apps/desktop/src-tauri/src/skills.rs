@@ -1,4 +1,6 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,7 +13,7 @@ use rmcp::model::{
 use rmcp::service::{Peer, RequestContext, RoleClient, RoleServer};
 use rmcp::ErrorData;
 
-use crate::db::Db;
+use crate::config::ConfigStore;
 use crate::error::AppResult;
 use crate::models::{truncate_chars, SkillImportResult, SkillInfo, WorkspaceRoot};
 
@@ -138,25 +140,12 @@ fn relative_label(skill_uri: &str, file_uri: &str) -> String {
     }
 }
 
-pub fn disabled_skill_ids(db: &Db) -> HashSet<String> {
-    db.get_setting(KEY_DISABLED_SKILLS)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-        .map(|ids| ids.into_iter().collect())
-        .unwrap_or_default()
+pub fn disabled_skill_ids(config: &ConfigStore) -> HashSet<String> {
+    config.disabled_skill_ids().unwrap_or_default()
 }
 
-pub fn set_skill_enabled(db: &Db, id: &str, enabled: bool) -> AppResult<()> {
-    let mut ids: BTreeSet<String> = disabled_skill_ids(db).into_iter().collect();
-    if enabled {
-        ids.remove(id);
-    } else {
-        ids.insert(id.to_string());
-    }
-    let list: Vec<String> = ids.into_iter().collect();
-    db.set_setting(KEY_DISABLED_SKILLS, &serde_json::to_string(&list)?)?;
-    Ok(())
+pub fn set_skill_enabled(config: &ConfigStore, id: &str, enabled: bool) -> AppResult<()> {
+    config.set_skill_enabled(id, enabled)
 }
 
 // ---------- Built-in MCP server skill handlers (SEP-2640) ----------
@@ -279,8 +268,8 @@ pub struct SkillRegistry {
 }
 
 impl SkillRegistry {
-    pub fn new(catalogs: SkillCatalogs, db: &Db) -> Self {
-        let disabled = disabled_skill_ids(db);
+    pub fn new(catalogs: SkillCatalogs, config: &ConfigStore) -> Self {
+        let disabled = disabled_skill_ids(config);
         let mut entries = Vec::new();
         for cat in catalogs.iter() {
             for skill in cat.catalog.skills() {
@@ -647,6 +636,10 @@ mod tests {
         dir
     }
 
+    fn temp_config(prefix: &str) -> ConfigStore {
+        ConfigStore::open(&temp_dir(prefix)).unwrap()
+    }
+
     fn write_skill(root: &Path, name: &str, description: &str, body: &str) {
         let dir = root.join(name);
         std::fs::create_dir_all(dir.join("references")).unwrap();
@@ -663,8 +656,8 @@ mod tests {
         let root = temp_dir("read");
         write_skill(&root, "weekly-report", "写周报", "# 步骤\n先收集要点");
         let catalogs = load_catalogs(&root, &[]);
-        let db = Db::open_in_memory().unwrap();
-        let registry = SkillRegistry::new(catalogs, &db);
+        let config = temp_config("read-config");
+        let registry = SkillRegistry::new(catalogs, &config);
         assert_eq!(registry.enabled_names(), vec!["weekly-report".to_string()]);
         let prompt = registry.system_prompt_section().unwrap();
         assert!(prompt.contains("weekly-report"));
@@ -689,12 +682,12 @@ mod tests {
     async fn disable_skill_filters_prompt_and_read() {
         let root = temp_dir("disable");
         write_skill(&root, "weekly-report", "写周报", "body");
-        let db = Db::open_in_memory().unwrap();
+        let config = temp_config("disable-config");
         let catalogs = load_catalogs(&root, &[]);
-        let registry = SkillRegistry::new(catalogs.clone(), &db);
+        let registry = SkillRegistry::new(catalogs.clone(), &config);
         let id = registry.entries[0].id.clone();
-        set_skill_enabled(&db, &id, false).unwrap();
-        let registry = SkillRegistry::new(catalogs, &db);
+        set_skill_enabled(&config, &id, false).unwrap();
+        let registry = SkillRegistry::new(catalogs, &config);
         assert!(registry.enabled_names().is_empty());
         assert!(registry.system_prompt_section().is_none());
         let error = registry.read("weekly-report", None).await.unwrap_err();
@@ -738,8 +731,8 @@ mod tests {
             path: workspace.clone(),
         }];
         let catalogs = load_catalogs(&global, &roots);
-        let db = Db::open_in_memory().unwrap();
-        let registry = SkillRegistry::new(catalogs, &db);
+        let config = temp_config("workspace-config");
+        let registry = SkillRegistry::new(catalogs, &config);
         let mut names = registry.enabled_names();
         names.sort();
         assert_eq!(names, vec!["alpha".to_string(), "beta".to_string()]);

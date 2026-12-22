@@ -211,7 +211,7 @@ function TreeNodes({
                   onContextMenu={(event) => event.stopPropagation()}
                   spellCheck={false}
                   aria-label="新文件夹名称"
-                  className="min-w-0 flex-1 rounded-md border border-brand/45 bg-white px-1.5 py-0.5 font-sans text-[12px] font-normal text-ink outline-none ring-2 ring-brand/10"
+                  className="min-w-0 flex-1 rounded-md border border-brand/45 bg-surface px-1.5 py-0.5 font-sans text-[12px] font-normal text-ink outline-none ring-2 ring-brand/10"
                 />
               </div>
             );
@@ -320,7 +320,7 @@ function TreeNodes({
                 onContextMenu={(event) => event.stopPropagation()}
                 spellCheck={false}
                 aria-label="新文件名"
-                className="min-w-0 flex-1 rounded-md border border-brand/45 bg-white px-1.5 py-0.5 font-sans text-[12px] font-normal text-ink outline-none ring-2 ring-brand/10"
+                className="min-w-0 flex-1 rounded-md border border-brand/45 bg-surface px-1.5 py-0.5 font-sans text-[12px] font-normal text-ink outline-none ring-2 ring-brand/10"
               />
             </div>
           );
@@ -364,6 +364,9 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
   const openWorkspaceDialog = useAppStore((state) => state.openWorkspaceDialog);
   const insertComposer = useAppStore((state) => state.insertComposer);
   const showToast = useAppStore((state) => state.showToast);
+  const workspaceRevision = useAppStore((state) => state.workspaceRevision);
+  const fileFocusRequest = useAppStore((state) => state.fileFocusRequest);
+  const clearFileFocusRequest = useAppStore((state) => state.clearFileFocusRequest);
   const activeWorkspace =
     bootstrap?.workspaces.find((item) => item.id === bootstrap.activeWorkspaceId) ?? null;
   const workspace = activeWorkspace?.folders.join(" · ") ?? "";
@@ -632,6 +635,25 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     void doOpenFile(path);
   };
 
+  const openFileRef = useRef(openFile);
+  openFileRef.current = openFile;
+
+  useEffect(() => {
+    if (!fileFocusRequest) return;
+    clearFileFocusRequest();
+    openFileRef.current(fileFocusRequest.path);
+  }, [fileFocusRequest, clearFileFocusRequest]);
+
+  useEffect(() => {
+    if (!workspaceRevision) return;
+    void refreshTree();
+    if (activePath && !dirty && !fileLoading) {
+      void doOpenFile(activePath);
+    }
+    // Refresh only when the workspace revision changes (e.g. agent revert).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceRevision]);
+
   const closeFile = () => {
     setPending(null);
     setActivePath(null);
@@ -856,14 +878,14 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
   if (!activeWorkspace) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 px-8 text-center">
-        <span className="flex size-11 items-center justify-center rounded-2xl border border-line bg-white text-muted">
+        <span className="flex size-11 items-center justify-center rounded-2xl border border-line bg-surface text-muted">
           <FolderOpen className="size-5" strokeWidth={1.6} />
         </span>
         <div className="text-[12.5px] font-semibold text-ink-soft">还没有工作区</div>
         <button
           type="button"
           onClick={openWorkspaceDialog}
-          className="rounded-xl border border-line bg-white px-3 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+          className="rounded-xl border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
         >
           新建工作区
         </button>
@@ -942,7 +964,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
           spellCheck={false}
           autoCapitalize="off"
           aria-label="搜索文件"
-          className="h-7 w-full rounded-lg border border-line bg-white px-2.5 text-[12px] text-ink outline-none transition placeholder:text-faint focus:border-brand/45"
+          className="h-7 w-full rounded-lg border border-line bg-surface px-2.5 text-[12px] text-ink outline-none transition placeholder:text-faint focus:border-brand/45"
         />
       </div>
 
@@ -981,7 +1003,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
             autoCapitalize="off"
             aria-label={creatingKind === "dir" ? "新文件夹路径" : "新文件路径"}
             disabled={creatingBusy}
-            className="w-full rounded-lg border border-line-strong/70 bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/45 disabled:opacity-60"
+            className="w-full rounded-lg border border-line-strong/70 bg-surface px-2.5 py-1.5 font-mono text-[11.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/45 disabled:opacity-60"
           />
           {createError && (
             <p className="mt-1 break-words text-[11px] leading-4 text-danger">{createError}</p>
@@ -1037,7 +1059,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
                         onContextMenu={(event) => event.stopPropagation()}
                         spellCheck={false}
                         aria-label="新文件名"
-                        className="min-w-0 flex-1 rounded-md border border-brand/45 bg-white px-1.5 py-0.5 font-sans text-[12px] font-normal text-ink outline-none ring-2 ring-brand/10"
+                        className="min-w-0 flex-1 rounded-md border border-brand/45 bg-surface px-1.5 py-0.5 font-sans text-[12px] font-normal text-ink outline-none ring-2 ring-brand/10"
                       />
                     </div>
                   );
@@ -1200,7 +1222,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
             className={cn(
               "flex size-7 items-center justify-center rounded-lg border transition",
               treeCollapsed
-                ? "border-line bg-white text-muted hover:bg-canvas hover:text-ink"
+                ? "border-line bg-surface text-muted hover:bg-canvas hover:text-ink"
                 : "border-line bg-canvas text-ink hover:bg-rail",
             )}
           >
@@ -1227,14 +1249,14 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
                 <button
                   type="button"
                   onClick={() => void continuePending(false)}
-                  className="rounded-lg px-2 py-0.5 text-[11px] font-medium text-amber transition hover:bg-white/60"
+                  className="rounded-lg px-2 py-0.5 text-[11px] font-medium text-amber transition hover:bg-surface/60"
                 >
                   {pending.kind !== "open" ? "放弃并关闭" : "放弃修改"}
                 </button>
                 <button
                   type="button"
                   onClick={() => setPending(null)}
-                  className="rounded-lg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:bg-white/60"
+                  className="rounded-lg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:bg-surface/60"
                 >
                   取消
                 </button>
@@ -1249,7 +1271,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
                 type="button"
                 onClick={() => setSaveError(null)}
                 aria-label="关闭错误提示"
-                className="shrink-0 rounded-md p-1 transition hover:bg-white/50"
+                className="shrink-0 rounded-md p-1 transition hover:bg-surface/50"
               >
                 <X className="size-3.5" />
               </button>
@@ -1285,7 +1307,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
                 <button
                   type="button"
                   onClick={() => void openWith("default")}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-line-strong/70 bg-white px-3 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:border-brand/35 hover:text-ink"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-line-strong/70 bg-surface px-3 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:border-brand/35 hover:text-ink"
                 >
                   <ExternalLink className="size-3.5" strokeWidth={1.8} />
                   用系统程序打开

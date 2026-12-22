@@ -43,19 +43,19 @@ const editorTheme = EditorView.theme(
       padding: "0 8px 0 0",
       fontSize: "11px",
     },
-    ".cm-activeLine": { backgroundColor: "rgba(27, 92, 75, 0.045)" },
+    ".cm-activeLine": { backgroundColor: "var(--editor-active-line)" },
     ".cm-activeLineGutter": {
-      backgroundColor: "rgba(27, 92, 75, 0.055)",
+      backgroundColor: "var(--editor-active-line-gutter)",
       color: "var(--color-ink-soft)",
     },
     "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground":
       {
-        backgroundColor: "rgba(27, 92, 75, 0.16)",
+        backgroundColor: "var(--editor-selection)",
       },
     ".cm-content ::selection": { backgroundColor: "transparent" },
     ".cm-matchingBracket": {
-      backgroundColor: "rgba(27, 92, 75, 0.14)",
-      outline: "1px solid rgba(27, 92, 75, 0.35)",
+      backgroundColor: "var(--editor-matching)",
+      outline: "1px solid var(--editor-matching-outline)",
     },
     ".cm-cursor": { borderLeftColor: "var(--color-ink)" },
   },
@@ -65,33 +65,33 @@ const editorTheme = EditorView.theme(
 const highlightStyle = HighlightStyle.define([
   {
     tag: [t.keyword, t.controlKeyword, t.moduleKeyword, t.definitionKeyword, t.operatorKeyword],
-    color: "#9a3c8c",
+    color: "var(--editor-keyword)",
   },
-  { tag: [t.string, t.special(t.string), t.character], color: "#4b8b3b" },
-  { tag: [t.regexp], color: "#c1502e" },
-  { tag: [t.number, t.integer, t.float, t.bool, t.null, t.atom], color: "#986801" },
+  { tag: [t.string, t.special(t.string), t.character], color: "var(--editor-string)" },
+  { tag: [t.regexp], color: "var(--editor-regexp)" },
+  { tag: [t.number, t.integer, t.float, t.bool, t.null, t.atom], color: "var(--editor-number)" },
   {
     tag: [t.comment, t.lineComment, t.blockComment, t.docComment],
-    color: "#9a958a",
+    color: "var(--editor-comment)",
     fontStyle: "italic",
   },
   {
     tag: [t.function(t.variableName), t.function(t.propertyName), t.labelName],
-    color: "#3366b8",
+    color: "var(--editor-function)",
   },
-  { tag: [t.typeName, t.className, t.namespace, t.standard(t.tagName)], color: "#a8730c" },
+  { tag: [t.typeName, t.className, t.namespace, t.standard(t.tagName)], color: "var(--editor-type)" },
   {
     tag: [t.propertyName, t.attributeName, t.tagName, t.definition(t.propertyName)],
-    color: "#b04a3a",
+    color: "var(--editor-property)",
   },
-  { tag: [t.operator, t.derefOperator], color: "#5f6f86" },
-  { tag: [t.meta, t.processingInstruction], color: "#746f66" },
-  { tag: [t.attributeValue], color: "#4b8b3b" },
-  { tag: [t.heading], color: "#1b5c4b", fontWeight: "600" },
+  { tag: [t.operator, t.derefOperator], color: "var(--editor-operator)" },
+  { tag: [t.meta, t.processingInstruction], color: "var(--editor-meta)" },
+  { tag: [t.attributeValue], color: "var(--editor-string)" },
+  { tag: [t.heading], color: "var(--editor-heading)", fontWeight: "600" },
   { tag: [t.strong], fontWeight: "600" },
   { tag: [t.emphasis], fontStyle: "italic" },
-  { tag: [t.link, t.url], color: "#3366b8", textDecoration: "underline" },
-  { tag: [t.invalid], color: "#ad4630" },
+  { tag: [t.link, t.url], color: "var(--editor-function)", textDecoration: "underline" },
+  { tag: [t.invalid], color: "var(--editor-invalid)" },
 ]);
 
 interface CodeEditorProps {

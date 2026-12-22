@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_MAX_ITERATIONS: u32 = 12;
 pub const API_TYPE_CHAT: &str = "chat_completions";
 pub const API_TYPE_RESPONSES: &str = "responses";
 pub const API_TYPE_ANTHROPIC: &str = "anthropic_messages";
@@ -14,6 +13,8 @@ pub const KEY_ACTIVE_MODEL_ID: &str = "active_model_id";
 pub const KEY_WEB_SEARCH_ENABLED: &str = "web_search_enabled";
 pub const KEY_WEB_SEARCH_PROVIDER: &str = "web_search_provider";
 pub const KEY_WEB_SEARCH_API_KEY: &str = "web_search_api_key";
+pub const KEY_COMPUTER_CONTROL_ENABLED: &str = "computer_control_enabled";
+pub const KEY_THEME: &str = "ui_theme";
 pub const APPROVAL_MODE_ASK: &str = "ask";
 pub const APPROVAL_MODE_AUTO: &str = "auto";
 pub const APPROVAL_MODE_FULL: &str = "full";
@@ -22,6 +23,7 @@ pub const TASK_WAITING_APPROVAL: &str = "waiting_approval";
 pub const TASK_COMPLETED: &str = "completed";
 pub const TASK_FAILED: &str = "failed";
 pub const TASK_CANCELLED: &str = "cancelled";
+pub const TASK_INTERRUPTED: &str = "interrupted";
 
 pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -56,6 +58,10 @@ pub struct Session {
     pub updated_at: String,
 }
 
+fn default_rule_provider() -> String {
+    "openwork".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workspace {
@@ -66,6 +72,8 @@ pub struct Workspace {
     pub color: String,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default = "default_rule_provider")]
+    pub rule_provider: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -168,6 +176,13 @@ pub fn build_workspace_roots(folders: &[String]) -> Vec<WorkspaceRoot> {
     roots
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageAttachment {
+    pub mime: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -178,11 +193,15 @@ pub struct Message {
     pub role: String,
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<MessageAttachment>>,
     pub created_at: String,
 }
 
@@ -191,9 +210,11 @@ pub struct NewMessage<'a> {
     pub task_id: Option<&'a str>,
     pub role: &'a str,
     pub content: &'a str,
+    pub reasoning: Option<&'a str>,
     pub tool_calls: Option<&'a Value>,
     pub tool_call_id: Option<&'a str>,
     pub name: Option<&'a str>,
+    pub attachments: Option<&'a [MessageAttachment]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,10 +252,24 @@ pub struct Task {
     pub reasoning_tokens: i64,
     #[serde(default)]
     pub generation_ms: i64,
+    #[serde(default)]
+    pub first_token_ms: i64,
     pub created_at: String,
     pub finished_at: Option<String>,
     #[serde(default)]
     pub steps: Vec<TaskStep>,
+    #[serde(default)]
+    pub file_changes: Vec<FileChange>,
+    #[serde(default)]
+    pub todos: Vec<Todo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Todo {
+    pub id: String,
+    pub content: String,
+    pub status: String,
 }
 
 pub struct NewStep<'a> {
@@ -282,6 +317,8 @@ pub struct AuditEntry {
     pub command: String,
     pub cwd: String,
     pub decision: String,
+    #[serde(default)]
+    pub rule_source: Option<String>,
     pub exit_code: Option<i64>,
     pub duration_ms: Option<i64>,
     pub output_preview: Option<String>,
@@ -295,6 +332,7 @@ pub struct NewAudit<'a> {
     pub command: &'a str,
     pub cwd: &'a str,
     pub decision: &'a str,
+    pub rule_source: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,6 +343,13 @@ pub struct SearchHit {
     pub message_id: String,
     pub snippet: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryStats {
+    pub count: i64,
+    pub bytes: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,7 +386,9 @@ pub struct McpServer {
     pub approval_policy: String,
     #[serde(default)]
     pub disabled_tools: Vec<String>,
+    #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -458,7 +505,9 @@ pub struct ModelProvider {
     pub model_names: BTreeMap<String, String>,
     #[serde(default)]
     pub model_configs: BTreeMap<String, ModelConfig>,
+    #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -551,11 +600,12 @@ pub struct PublicSettings {
     pub active_provider_id: Option<String>,
     pub has_api_key: bool,
     pub api_key_hint: Option<String>,
-    pub max_iterations: u32,
     pub approval_mode: String,
+    pub theme: String,
     pub web_search_enabled: bool,
     pub web_search_provider: String,
     pub web_search_api_key_hints: BTreeMap<String, String>,
+    pub computer_control_enabled: bool,
     pub configured: bool,
 }
 
@@ -570,17 +620,29 @@ pub struct Bootstrap {
     pub tools: Vec<ToolInfo>,
     #[serde(default)]
     pub skills: Vec<SkillInfo>,
+    #[serde(default)]
+    pub manual_rules: Vec<RuleBrief>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleBrief {
+    pub id: String,
+    pub name: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsInput {
     #[serde(default)]
-    pub max_iterations: Option<u32>,
-    #[serde(default)]
     pub approval_mode: Option<String>,
     #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
     pub web_search_enabled: Option<bool>,
+    #[serde(default)]
+    pub computer_control_enabled: Option<bool>,
     #[serde(default)]
     pub web_search_provider: Option<String>,
     #[serde(default)]
@@ -597,6 +659,77 @@ pub struct SessionDetail {
     pub tasks: Vec<Task>,
     pub artifacts: Vec<Artifact>,
     pub audit: Vec<AuditEntry>,
+    pub file_changes: Vec<FileChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChange {
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub reversible: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileChangeRecord {
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+    pub deleted: bool,
+    pub baseline_exists: bool,
+    pub snapshot_path: Option<String>,
+}
+
+impl FileChangeRecord {
+    pub fn reversible(&self) -> bool {
+        self.snapshot_path.as_deref() != Some(crate::snapshots::SKIPPED_SNAPSHOT)
+    }
+
+    pub fn to_change(&self) -> FileChange {
+        FileChange {
+            path: self.path.clone(),
+            added: self.added,
+            removed: self.removed,
+            deleted: self.deleted,
+            reversible: self.reversible(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessSnapshot {
+    pub id: String,
+    pub task_id: String,
+    pub session_id: String,
+    pub label: String,
+    pub command: String,
+    pub cwd: String,
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub started_at: String,
+    pub keep_alive: bool,
+}
+
+impl ProcessSnapshot {
+    pub fn from_info(info: &crate::process::ProcessInfo) -> Self {
+        Self {
+            id: info.id.clone(),
+            task_id: info.task_id.clone(),
+            session_id: info.session_id.clone(),
+            label: info.label.clone(),
+            command: info.command.clone(),
+            cwd: info.cwd.clone(),
+            status: info.status.clone(),
+            exit_code: info.exit_code,
+            started_at: info.started_at.clone(),
+            keep_alive: info.keep_alive,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -653,6 +786,13 @@ pub enum AgentEvent {
         delta: String,
     },
     #[serde(rename_all = "camelCase")]
+    AssistantReasoningDelta {
+        session_id: String,
+        task_id: String,
+        message_id: String,
+        delta: String,
+    },
+    #[serde(rename_all = "camelCase")]
     TaskUpdated { task: Task },
     #[serde(rename_all = "camelCase")]
     ApprovalRequested {
@@ -672,6 +812,10 @@ pub enum AgentEvent {
         mcp_tool: Option<String>,
         #[serde(default)]
         mcp_arguments: Option<String>,
+        #[serde(default)]
+        tool_name: Option<String>,
+        #[serde(default)]
+        rule_source: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     ApprovalResolved {
@@ -682,6 +826,26 @@ pub enum AgentEvent {
     },
     #[serde(rename_all = "camelCase")]
     ArtifactCreated { artifact: Artifact },
+    #[serde(rename_all = "camelCase")]
+    FileChangesUpdated {
+        session_id: String,
+        task_id: String,
+        files: Vec<FileChange>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ProcessUpdated {
+        session_id: String,
+        task_id: String,
+        process: ProcessSnapshot,
+        delta: Option<String>,
+        cursor: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    TodoUpdated {
+        session_id: String,
+        task_id: String,
+        todos: Vec<Todo>,
+    },
     #[serde(rename_all = "camelCase")]
     RunFinished {
         session_id: String,

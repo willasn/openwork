@@ -1,10 +1,11 @@
 import {
+  useEffect,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
-import { ArrowUp, Loader2, Monitor, Sparkles, Square } from "lucide-react";
-import type { ApprovalMode, Workspace } from "../lib/types";
+import { BookOpen, ArrowUp, CornerDownRight, FileDiff, Loader2, Monitor, Sparkles, Square } from "lucide-react";
+import type { ApprovalMode, FileChange, QueuedMessage, Workspace } from "../lib/types";
 import { useAppStore } from "../store/useAppStore";
 import { cn } from "../lib/utils";
 import { ApprovalModeMenu } from "./ApprovalModeMenu";
@@ -37,6 +38,13 @@ interface ComposerProps {
   height: number;
   onHeightChange: (height: number) => void;
   contextUsage: ContextUsageProps;
+  queued: QueuedMessage[];
+  onSteerQueued: (id: string) => void;
+  onEditQueued: (id: string) => void;
+  onRemoveQueued: (id: string) => void;
+  fileChanges: FileChange[];
+  onOpenChangedFile: (path: string) => void;
+  onRevertChangedFile: (path: string) => void;
   hero?: boolean;
 }
 
@@ -61,10 +69,23 @@ export function Composer({
   height,
   onHeightChange,
   contextUsage,
+  queued,
+  onSteerQueued,
+  onEditQueued,
+  onRemoveQueued,
+  fileChanges,
+  onOpenChangedFile,
+  onRevertChangedFile,
   hero = false,
 }: ComposerProps) {
-  const canSend = value.trim().length > 0 && !sending && !running;
+  const canSend = value.trim().length > 0 && !sending;
   const skills = useAppStore((state) => state.bootstrap?.skills ?? []);
+  const manualRules = useAppStore((state) => state.bootstrap?.manualRules ?? []);
+  const refreshManualRules = useAppStore((state) => state.refreshManualRules);
+
+  useEffect(() => {
+    void refreshManualRules();
+  }, [workspace?.id, refreshManualRules]);
   const skillQuery =
     value.startsWith("/") && !value.includes(" ") && !value.includes("\n")
       ? value.slice(1).toLowerCase()
@@ -79,6 +100,24 @@ export function Composer({
               (skillQuery === "" || skill.name.toLowerCase().includes(skillQuery)),
           )
           .slice(0, 6);
+  const ruleMatch = !running && skillQuery === null ? /(?:^|\s)#([^\s#]*)$/.exec(value) : null;
+  const ruleQuery = ruleMatch ? ruleMatch[1].toLowerCase() : null;
+  const ruleSuggestions =
+    ruleQuery === null
+      ? []
+      : manualRules
+          .filter(
+            (rule) =>
+              ruleQuery === "" ||
+              rule.name.toLowerCase().includes(ruleQuery) ||
+              rule.description.toLowerCase().includes(ruleQuery),
+          )
+          .slice(0, 6);
+  const applyRuleSuggestion = (name: string) => {
+    if (ruleQuery === null) return;
+    const start = value.length - ruleQuery.length - 1;
+    onChange(`${value.slice(0, start)}#${name} `);
+  };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -141,17 +180,119 @@ export function Composer({
   const placeholder = running
     ? waitingApproval
       ? "请先在弹窗中确认终端命令…"
-      : "Agent 正在处理当前任务，可随时停止…"
+      : "Agent 正在处理当前任务，输入内容将加入队列…"
     : "交代一件事，例如：整理工作区资料并写一份摘要…";
+
+  const totalAdded = fileChanges.reduce((sum, file) => sum + file.added, 0);
+  const totalRemoved = fileChanges.reduce((sum, file) => sum + file.removed, 0);
 
   return (
     <div className={hero ? "shrink-0" : "shrink-0 px-6 pb-4 pt-2"}>
       <div className={hero ? "mx-auto w-full" : "mx-auto w-full max-w-[800px]"}>
+        {fileChanges.length > 0 && (
+          <div className="mb-2 flex justify-center">
+            <div className="group relative">
+              <div className="inline-flex cursor-default items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-soft shadow-[0_6px_18px_-12px_rgba(31,30,27,0.5)]">
+                <FileDiff className="size-3.5 text-muted" strokeWidth={1.8} />
+                <span>{fileChanges.length} 个文件已修改</span>
+                <span className="text-emerald-600">+{totalAdded}</span>
+                <span className="text-red-500">-{totalRemoved}</span>
+              </div>
+              <div className="invisible absolute bottom-full left-1/2 z-30 -translate-x-1/2 pb-2 opacity-0 transition group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100">
+                <div className="w-[340px] max-w-[70vw] rounded-xl border border-line bg-surface p-1.5 shadow-[0_18px_45px_-24px_rgba(20,18,14,0.55)]">
+                  <div className="px-2 pb-1 pt-0.5 text-[11px] text-faint">
+                    {fileChanges.length} 个文件已修改
+                  </div>
+                  <div className="scroll-thin max-h-[220px] overflow-y-auto">
+                    {fileChanges.map((file) => (
+                      <div
+                        key={file.path}
+                        className="flex w-full items-center gap-1 rounded-lg px-1 transition hover:bg-canvas"
+                      >
+                        <button
+                          type="button"
+                          title={file.path}
+                          onClick={() => onOpenChangedFile(file.path)}
+                          className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1.5 text-left"
+                        >
+                          <span
+                            className={cn(
+                              "min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-soft",
+                              file.deleted && "line-through text-muted",
+                            )}
+                          >
+                            {file.path}
+                          </span>
+                          <span className="shrink-0 text-[11px] font-medium text-emerald-600">
+                            +{file.added}
+                          </span>
+                          <span className="shrink-0 text-[11px] font-medium text-red-500">
+                            -{file.removed}
+                          </span>
+                        </button>
+                        {file.reversible !== false && (
+                          <button
+                            type="button"
+                            title="还原该文件到任务开始前"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              onRevertChangedFile(file.path);
+                            }}
+                            className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-muted transition hover:bg-surface hover:text-ink"
+                          >
+                            还原
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+        {queued.length > 0 && (
+          <div className="mb-1.5 flex flex-col gap-1">
+            {queued.map((item) => (
+              <div
+                key={item.id}
+                className="flex items-center gap-2 rounded-xl border border-line bg-surface px-3 py-1.5 text-[12.5px] text-ink-soft"
+              >
+                <CornerDownRight className="size-3.5 shrink-0 text-faint" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">{item.content}</span>
+                <button
+                  type="button"
+                  onClick={() => onSteerQueued(item.id)}
+                  title="立即插话给当前运行的 Agent"
+                  className="shrink-0 rounded-md px-1.5 py-0.5 text-[11.5px] text-muted transition hover:bg-canvas hover:text-ink"
+                >
+                  插话
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onEditQueued(item.id)}
+                  title="取出到输入框编辑"
+                  className="shrink-0 rounded-md px-1.5 py-0.5 text-[11.5px] text-muted transition hover:bg-canvas hover:text-ink"
+                >
+                  编辑
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRemoveQueued(item.id)}
+                  title="删除排队消息"
+                  className="shrink-0 rounded-md px-1.5 py-0.5 text-[11.5px] text-muted transition hover:bg-canvas hover:text-ink"
+                >
+                  删除
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         <div
           className={
             hero
-              ? "relative rounded-3xl border border-line bg-white shadow-[0_24px_70px_-42px_rgba(31,30,27,0.55)] transition duration-200 focus-within:border-brand/35 focus-within:ring-4 focus-within:ring-brand/8"
-              : "relative rounded-2xl border border-line bg-white shadow-[0_12px_38px_-26px_rgba(31,30,27,0.5)] transition duration-200 focus-within:border-brand/35 focus-within:ring-4 focus-within:ring-brand/8"
+              ? "relative rounded-3xl border border-line bg-surface shadow-[0_24px_70px_-42px_rgba(31,30,27,0.55)] transition duration-200 focus-within:border-brand/35 focus-within:ring-4 focus-within:ring-brand/8"
+              : "relative rounded-2xl border border-line bg-surface shadow-[0_12px_38px_-26px_rgba(31,30,27,0.5)] transition duration-200 focus-within:border-brand/35 focus-within:ring-4 focus-within:ring-brand/8"
           }
         >
           <div
@@ -161,10 +302,10 @@ export function Composer({
             onPointerDown={beginResize}
             className="group absolute left-1/2 top-0 z-10 flex h-5 w-[128px] -translate-x-1/2 -translate-y-1/2 cursor-row-resize touch-none items-center justify-center"
           >
-            <span className="h-[6px] w-[92px] rounded-full border border-line bg-white transition group-hover:border-line-strong group-active:border-line-strong" />
+            <span className="h-[6px] w-[92px] rounded-full border border-line bg-surface transition group-hover:border-line-strong group-active:border-line-strong" />
           </div>
           {skillSuggestions.length > 0 && (
-            <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-white shadow-[0_18px_45px_-24px_rgba(20,18,14,0.55)]">
+            <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_45px_-24px_rgba(20,18,14,0.55)]">
               {skillSuggestions.map((skill) => (
                 <button
                   key={skill.id}
@@ -181,6 +322,31 @@ export function Composer({
                     {skill.description && (
                       <span className="mt-0.5 block truncate text-[11px] text-muted">
                         {skill.description}
+                      </span>
+                    )}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+          {ruleSuggestions.length > 0 && (
+            <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_45px_-24px_rgba(20,18,14,0.55)]">
+              {ruleSuggestions.map((rule) => (
+                <button
+                  key={rule.id}
+                  type="button"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => applyRuleSuggestion(rule.name)}
+                  className="flex w-full items-start gap-2 px-3 py-2 text-left transition hover:bg-canvas"
+                >
+                  <BookOpen className="mt-0.5 size-3.5 shrink-0 text-brand" strokeWidth={1.9} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-mono text-[11.5px] font-semibold text-ink">
+                      #{rule.name}
+                    </span>
+                    {rule.description && (
+                      <span className="mt-0.5 block truncate text-[11px] text-muted">
+                        {rule.description}
                       </span>
                     )}
                   </span>
@@ -210,49 +376,57 @@ export function Composer({
                 : "flex items-center justify-between gap-3 pb-2 pl-3 pr-2.5"
             }
           >
-            {running ? (
-              <div className="flex min-w-0 items-center gap-1.5 text-[12px] text-faint">
-                <Loader2 className="size-3.5 shrink-0 animate-spin text-brand" strokeWidth={2} />
-                <span className="truncate text-muted">
-                  {waitingApproval ? "等待你确认终端命令…" : "正在处理，请稍候…"}
-                </span>
-              </div>
-            ) : (
-              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                <span
-                  title="在本机运行"
-                  className="inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-lg bg-canvas px-2 text-[12px] text-muted"
-                >
-                  <Monitor className="size-3.5 shrink-0" strokeWidth={1.8} />
-                  本地
-                </span>
-                <WorkspaceMenu
-                  workspace={workspace}
-                  workspaces={workspaces}
-                  selectable={workspaceSelectable}
-                  onSelect={onSelectWorkspace}
-                  onCreate={onCreateWorkspace}
-                  onBrowse={onWorkspaceClick}
-                />
-                {workspace && <BranchMenu workspace={workspace} />}
-                <ApprovalModeMenu mode={approvalMode} disabled={running} />
-              </div>
-            )}
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span
+                title="在本机运行"
+                className="inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-lg bg-canvas px-2 text-[12px] text-muted"
+              >
+                <Monitor className="size-3.5 shrink-0" strokeWidth={1.8} />
+                本地
+              </span>
+              <WorkspaceMenu
+                workspace={workspace}
+                workspaces={workspaces}
+                selectable={workspaceSelectable}
+                onSelect={onSelectWorkspace}
+                onCreate={onCreateWorkspace}
+                onBrowse={onWorkspaceClick}
+              />
+              {workspace && <BranchMenu workspace={workspace} />}
+              <ApprovalModeMenu mode={approvalMode} disabled={running} />
+            </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              {!running && (
-                <ModelMenu modelName={modelName} onOpenSettings={onOpenSettings} />
-              )}
+              <ModelMenu modelName={modelName} onOpenSettings={onOpenSettings} />
               <ContextUsage {...contextUsage} />
               {running ? (
-                <button
-                  type="button"
-                  onClick={onStop}
-                  aria-label="停止"
-                  title="停止对话"
-                  className="flex size-8 shrink-0 items-center justify-center rounded-[10px] bg-ink text-white transition duration-150 hover:bg-ink-soft active:scale-95"
-                >
-                  <Square className="size-3.5" fill="currentColor" strokeWidth={0} />
-                </button>
+                <>
+                  {value.trim().length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onSend}
+                      disabled={!canSend}
+                      aria-label="加入队列"
+                      title="加入队列（Enter）"
+                      className={cn(
+                        "flex size-8 shrink-0 items-center justify-center rounded-[10px] transition duration-150",
+                        canSend
+                          ? "bg-brand text-white shadow-[0_6px_16px_-8px_rgba(27,92,75,0.85)] hover:bg-brand-strong active:scale-95"
+                          : "bg-canvas text-faint",
+                      )}
+                    >
+                      <ArrowUp className="size-4" strokeWidth={2.3} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onStop}
+                    aria-label="停止"
+                    title="停止对话"
+                    className="flex size-8 shrink-0 items-center justify-center rounded-[10px] bg-ink text-canvas transition duration-150 hover:bg-ink-soft active:scale-95"
+                  >
+                    <Square className="size-3.5" fill="currentColor" strokeWidth={0} />
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"

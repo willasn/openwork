@@ -36,6 +36,12 @@ export function formatRelativeTime(iso: string): string {
   return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
 }
 
+export function formatFullDateTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 export function formatDateTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
@@ -75,6 +81,15 @@ export function formatTokenCount(count: number | null | undefined): string {
   return `${Math.round(count)}`;
 }
 
+export function formatTokenSpeed(tokensPerSecond: number): string {
+  if (!Number.isFinite(tokensPerSecond) || tokensPerSecond <= 0) return "";
+  const value =
+    tokensPerSecond >= 100
+      ? Math.round(tokensPerSecond)
+      : Math.round(tokensPerSecond * 10) / 10;
+  return `${value} tok/s`;
+}
+
 export function estimateTextTokens(text: string): number {
   if (!text) return 0;
   let ascii = 0;
@@ -111,6 +126,31 @@ export const TOOL_META: Record<
   file_list: { label: "查看目录", description: "列出工作区文件" },
   file_read: { label: "读取文件", description: "读取文本内容" },
   file_write: { label: "写入文件", description: "生成或更新文件" },
+  edit: { label: "编辑文件", description: "按片段精确替换文件内容" },
+  file_move: { label: "移动文件", description: "移动或重命名文件/目录" },
+  file_copy: { label: "复制文件", description: "复制文件或目录" },
+  file_delete: {
+    label: "删除文件",
+    description: "删除文件或目录（需审批）",
+    needsApproval: true,
+  },
+  file_mkdir: { label: "创建目录", description: "在工作区创建目录" },
+  grep: { label: "搜索内容", description: "按正则搜索文本内容" },
+  glob: { label: "查找文件", description: "按通配符查找文件路径" },
+  explore: { label: "探索调查", description: "子代理只读调查并返回结论" },
+  task: { label: "子代理任务", description: "交给子代理独立完成并返回摘要" },
+  task_status: { label: "子任务状态", description: "查询后台子任务进度与结果" },
+  todo_write: { label: "更新计划", description: "维护当前任务的待办清单" },
+  process_start: {
+    label: "启动进程",
+    description: "后台启动长驻进程（需审批）",
+    needsApproval: true,
+  },
+  process_output: { label: "读取进程输出", description: "增量读取后台进程输出" },
+  process_input: { label: "写入进程输入", description: "向后台进程输入数据" },
+  process_signal: { label: "进程信号", description: "中断或结束后台进程" },
+  process_stop: { label: "结束进程", description: "结束后台进程" },
+  process_list: { label: "进程列表", description: "查看当前任务的后台进程" },
   terminal_run: {
     label: "终端命令",
     description: "运行脚本与命令（需审批）",

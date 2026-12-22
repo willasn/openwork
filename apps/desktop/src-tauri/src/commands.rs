@@ -9,17 +9,20 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::agent;
+use crate::computer;
+use crate::config::ConfigStore;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::llm;
 use crate::mcp::{self, WorkspaceDirs};
 use crate::mcp_manager::{self, McpManager};
 use crate::models::*;
+use crate::rules;
 use crate::skills::{self, SkillRegistry};
+use crate::snapshots;
 use crate::state::AppState;
 use crate::websearch;
 
-const KEY_MAX_ITERATIONS: &str = "max_iterations";
 const KEY_APPROVAL_MODE: &str = "approval_mode";
 const KEY_ACTIVE_WORKSPACE: &str = "active_workspace_id";
 const CONTEXT_WINDOW_OPTIONS: [&str; 5] = ["200K", "400K", "600K", "800K", "1M"];
@@ -79,9 +82,9 @@ fn normalize_workspace_folders(raw_folders: &[String]) -> AppResult<Vec<String>>
     Ok(folders)
 }
 
-fn public_settings(db: &Db) -> AppResult<PublicSettings> {
-    let active_pair = db.active_model_provider()?;
-    let active = agent::provider_config(db).ok();
+fn public_settings(db: &Db, config: &ConfigStore) -> AppResult<PublicSettings> {
+    let active_pair = config.active_model_provider()?;
+    let active = agent::provider_config(config, db).ok();
     let base_url = active
         .as_ref()
         .map(|config| config.base_url.clone())
@@ -104,7 +107,6 @@ fn public_settings(db: &Db) -> AppResult<PublicSettings> {
         .as_ref()
         .map(|config| config.api_key.clone())
         .unwrap_or_default();
-    let max_iterations = agent::max_iterations(db);
     let has_api_key = !api_key.trim().is_empty();
     let api_key_hint = api_key_hint(&api_key);
     let configured = active.is_some();
@@ -115,11 +117,17 @@ fn public_settings(db: &Db) -> AppResult<PublicSettings> {
         active_provider_id: active_pair.map(|(provider, _)| provider.id),
         has_api_key,
         api_key_hint,
-        max_iterations,
         approval_mode: agent::approval_mode(db).as_str().to_string(),
+        theme: db
+            .get_setting(KEY_THEME)
+            .ok()
+            .flatten()
+            .filter(|value| matches!(value.as_str(), "light" | "dark" | "system"))
+            .unwrap_or_else(|| "light".to_string()),
         web_search_enabled: websearch::enabled(db),
         web_search_provider: websearch::selected_provider(db).id.to_string(),
         web_search_api_key_hints: websearch::api_key_hints(db),
+        computer_control_enabled: computer::enabled(db),
         configured,
     })
 }
@@ -133,75 +141,6 @@ fn title_from_content(content: &str, max_chars: usize) -> String {
     }
 }
 
-fn render_context_transcript(summary: Option<&str>, messages: &[Message]) -> String {
-    let summary_block = summary
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| format!("【此前对话摘要】\n{value}"))
-        .unwrap_or_default();
-    let mut parts: Vec<String> = Vec::new();
-    for message in messages {
-        match message.role.as_str() {
-            "user" => {
-                let content = truncate_chars(message.content.trim(), 4000);
-                if !content.is_empty() {
-                    parts.push(format!("用户：\n{content}"));
-                }
-            }
-            "assistant" => {
-                let mut section = truncate_chars(message.content.trim(), 4000);
-                if let Some(calls) = message.tool_calls.as_ref().and_then(Value::as_array) {
-                    for call in calls {
-                        let name = call
-                            .pointer("/function/name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let arguments = call
-                            .pointer("/function/arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if name.is_empty() {
-                            continue;
-                        }
-                        if !section.is_empty() {
-                            section.push('\n');
-                        }
-                        section.push_str(&format!(
-                            "调用工具 {name}({})",
-                            truncate_chars(arguments, 800)
-                        ));
-                    }
-                }
-                if !section.trim().is_empty() {
-                    parts.push(format!("助手：\n{}", truncate_chars(&section, 4000)));
-                }
-            }
-            "tool" => {
-                let content = truncate_chars(message.content.trim(), 2500);
-                if !content.is_empty() {
-                    let name = message.name.as_deref().unwrap_or("工具");
-                    parts.push(format!("工具结果（{name}）：\n{content}"));
-                }
-            }
-            _ => {}
-        }
-    }
-    let body = parts.join("\n\n");
-    let summary_len = summary_block.chars().count();
-    let max_body = 60_000usize.saturating_sub(summary_len + 2);
-    let body = if body.chars().count() > max_body {
-        let skip = body.chars().count() - max_body;
-        body.chars().skip(skip).collect::<String>()
-    } else {
-        body
-    };
-    match (summary_block.is_empty(), body.is_empty()) {
-        (true, _) => body,
-        (false, true) => summary_block,
-        (false, false) => format!("{summary_block}\n\n{body}"),
-    }
-}
-
 async fn load_skill_registry(state: &AppState) -> SkillRegistry {
     let roots = state
         .workspace
@@ -209,7 +148,7 @@ async fn load_skill_registry(state: &AppState) -> SkillRegistry {
         .map(|guard| guard.clone())
         .unwrap_or_default();
     let catalogs = skills::load_catalogs(&state.skills_root, &roots);
-    let mut registry = SkillRegistry::new(catalogs, &state.db);
+    let mut registry = SkillRegistry::new(catalogs, &state.config);
     for (server_id, name, peer) in state.mcp_servers.connected_peers().await {
         registry.add_external_peer(&server_id, &name, peer).await;
     }
@@ -226,20 +165,259 @@ pub async fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppRes
         .or_else(|| workspaces.first().map(|workspace| workspace.id.clone()));
     let tools = mcp::list_tools(&state.mcp).await?;
     let skills = load_skill_registry(&state).await.infos();
+    let manual_rules = manual_rules_for(&state, active_workspace_id.as_deref());
     Ok(Bootstrap {
         app_version: app.package_info().version.to_string(),
         workspaces,
         active_workspace_id,
         db_path: state.db.path().to_string_lossy().to_string(),
-        settings: public_settings(&state.db)?,
+        settings: public_settings(&state.db, &state.config)?,
         tools,
         skills,
+        manual_rules,
+    })
+}
+
+fn resolve_rules_workspace(
+    state: &AppState,
+    workspace_id: Option<&str>,
+) -> AppResult<Option<Workspace>> {
+    if let Some(id) = workspace_id.map(str::trim).filter(|id| !id.is_empty()) {
+        return Ok(Some(
+            state
+                .db
+                .get_workspace(id)?
+                .ok_or_else(|| AppError::msg("工作区不存在"))?,
+        ));
+    }
+    let workspaces = state.db.list_workspaces()?;
+    let active_id = state.db.get_setting(KEY_ACTIVE_WORKSPACE)?;
+    Ok(active_id
+        .and_then(|id| workspaces.iter().find(|workspace| workspace.id == id).cloned())
+        .or_else(|| workspaces.into_iter().next()))
+}
+
+fn rules_registry_for(
+    state: &AppState,
+    roots: &[WorkspaceRoot],
+    provider: &str,
+) -> rules::RuleRegistry {
+    let provider = rules::normalize_provider(provider).unwrap_or("openwork");
+    rules::RuleRegistry::load(roots, &state.rules_root, provider, &state.config)
+}
+
+fn manual_rules_for(state: &AppState, workspace_id: Option<&str>) -> Vec<RuleBrief> {
+    let Ok(workspace) = resolve_rules_workspace(state, workspace_id) else {
+        return Vec::new();
+    };
+    let Some(workspace) = workspace else {
+        return Vec::new();
+    };
+    let roots = build_workspace_roots(&workspace.folders);
+    rules_registry_for(state, &roots, &workspace.rule_provider).manual_briefs()
+}
+
+fn rules_state_for(state: &AppState, workspace_id: Option<&str>) -> AppResult<rules::RulesState> {
+    let workspace = resolve_rules_workspace(state, workspace_id)?;
+    let roots = workspace
+        .as_ref()
+        .map(|workspace| build_workspace_roots(&workspace.folders))
+        .unwrap_or_default();
+    let provider = workspace
+        .as_ref()
+        .map(|workspace| rules::normalize_provider(&workspace.rule_provider).unwrap_or("openwork").to_string())
+        .unwrap_or_else(|| "openwork".to_string());
+    let registry = rules_registry_for(state, &roots, &provider);
+    let (user_enabled, project_enabled) = state.config.memory_enabled().unwrap_or((true, true));
+    let mut memory = Vec::new();
+    let user_path = rules::user_memory_path(&state.memory_root);
+    memory.push(rules::MemoryView {
+        scope: "user".to_string(),
+        root_label: None,
+        path: user_path.to_string_lossy().to_string(),
+        content: std::fs::read_to_string(&user_path).unwrap_or_default(),
+        enabled: user_enabled,
+    });
+    for root in roots.iter() {
+        let path = rules::project_memory_path(&root.path);
+        memory.push(rules::MemoryView {
+            scope: "project".to_string(),
+            root_label: Some(root.label.clone()),
+            path: path.to_string_lossy().to_string(),
+            content: std::fs::read_to_string(&path).unwrap_or_default(),
+            enabled: project_enabled,
+        });
+    }
+    Ok(rules::RulesState {
+        provider,
+        providers: rules::provider_infos(),
+        detected: rules::detect_providers(&roots),
+        rules: registry.views(),
+        memory,
+        manual_rules: registry.manual_briefs(),
     })
 }
 
 #[tauri::command]
+pub fn get_rules_state(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+) -> AppResult<rules::RulesState> {
+    rules_state_for(&state, workspace_id.as_deref())
+}
+
+#[tauri::command]
+pub fn set_rule_provider(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    provider: String,
+) -> AppResult<rules::RulesState> {
+    if state.db.has_active_tasks()? {
+        return Err(AppError::msg("有任务正在运行，暂时无法切换规则类型"));
+    }
+    let normalized = rules::normalize_provider(&provider)
+        .ok_or_else(|| AppError::msg("不支持的规则类型"))?;
+    state
+        .db
+        .set_workspace_rule_provider(workspace_id.trim(), normalized)?;
+    rules_state_for(&state, Some(workspace_id.trim()))
+}
+
+#[tauri::command]
+pub fn set_rule_enabled(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+    rule_id: String,
+    enabled: bool,
+) -> AppResult<rules::RulesState> {
+    state.config.set_rule_enabled(rule_id.trim(), enabled)?;
+    rules_state_for(&state, workspace_id.as_deref())
+}
+
+#[tauri::command]
+pub fn save_rule(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+    input: rules::SaveRuleInput,
+) -> AppResult<rules::RulesState> {
+    let workspace = resolve_rules_workspace(&state, workspace_id.as_deref())?
+        .ok_or_else(|| AppError::msg("当前没有可用工作区"))?;
+    let roots = build_workspace_roots(&workspace.folders);
+    let provider = rules::normalize_provider(&workspace.rule_provider).unwrap_or("openwork");
+    let existing_id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    match existing_id {
+        Some(rule_id) => {
+            let registry = rules_registry_for(&state, &roots, provider);
+            let doc = registry
+                .rules
+                .iter()
+                .find(|rule| rule.id == rule_id)
+                .ok_or_else(|| AppError::msg("规则不存在或已被删除"))?;
+            if input.content.trim().is_empty() {
+                return Err(AppError::msg("规则内容不能为空"));
+            }
+            if input.content.len() as u64 > 1024 * 1024 {
+                return Err(AppError::msg("规则内容过长"));
+            }
+            std::fs::write(&doc.path, &input.content)?;
+        }
+        None => {
+            let name = input.name.as_deref().unwrap_or("");
+            let content = if input.content.trim().is_empty() {
+                rules::default_rule_content(provider, "always")
+            } else {
+                input.content
+            };
+            if content.trim().is_empty() {
+                return Err(AppError::msg("规则内容不能为空"));
+            }
+            rules::create_rule_file(&roots, provider, name, &content)?;
+        }
+    }
+    rules_state_for(&state, Some(&workspace.id))
+}
+
+#[tauri::command]
+pub fn delete_rule(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+    rule_id: String,
+) -> AppResult<rules::RulesState> {
+    let workspace = resolve_rules_workspace(&state, workspace_id.as_deref())?
+        .ok_or_else(|| AppError::msg("当前没有可用工作区"))?;
+    let roots = build_workspace_roots(&workspace.folders);
+    let provider = rules::normalize_provider(&workspace.rule_provider).unwrap_or("openwork");
+    let registry = rules_registry_for(&state, &roots, provider);
+    let doc = registry
+        .rules
+        .iter()
+        .find(|rule| rule.id == rule_id.trim())
+        .ok_or_else(|| AppError::msg("规则不存在或已被删除"))?;
+    std::fs::remove_file(&doc.path)?;
+    let _ = state.config.set_rule_enabled(&doc.id, true);
+    rules_state_for(&state, Some(&workspace.id))
+}
+
+#[tauri::command]
+pub fn save_memory(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+    input: rules::SaveMemoryInput,
+) -> AppResult<rules::RulesState> {
+    match input.scope.trim() {
+        "user" => {
+            if let Some(content) = input.content.as_deref() {
+                rules::write_memory_file(&rules::user_memory_path(&state.memory_root), content)?;
+            }
+            if let Some(enabled) = input.enabled {
+                state.config.set_memory_enabled("user", enabled)?;
+            }
+        }
+        "project" => {
+            let workspace = resolve_rules_workspace(&state, workspace_id.as_deref())?
+                .ok_or_else(|| AppError::msg("当前没有可用工作区"))?;
+            let roots = build_workspace_roots(&workspace.folders);
+            let root = match input.root_label.as_deref().map(str::trim).filter(|label| !label.is_empty()) {
+                Some(label) => roots
+                    .iter()
+                    .find(|root| root.label == label)
+                    .ok_or_else(|| AppError::msg("工作区文件夹不存在"))?,
+                None => roots
+                    .first()
+                    .ok_or_else(|| AppError::msg("当前工作区没有可用文件夹"))?,
+            };
+            if let Some(content) = input.content.as_deref() {
+                rules::write_memory_file(&rules::project_memory_path(&root.path), content)?;
+            }
+            if let Some(enabled) = input.enabled {
+                state.config.set_memory_enabled("project", enabled)?;
+            }
+        }
+        _ => return Err(AppError::msg("未知的记忆作用域")),
+    }
+    rules_state_for(&state, workspace_id.as_deref())
+}
+
+#[tauri::command]
+pub fn open_rules_dir(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+) -> AppResult<()> {
+    let workspace = resolve_rules_workspace(&state, workspace_id.as_deref())?
+        .ok_or_else(|| AppError::msg("当前没有可用工作区"))?;
+    let roots = build_workspace_roots(&workspace.folders);
+    let provider = rules::normalize_provider(&workspace.rule_provider).unwrap_or("openwork");
+    let dir = rules::workspace_rule_dir(&roots, provider)?;
+    open_with_system(&dir, false)
+}
+
+#[tauri::command]
 pub async fn list_mcp_servers(state: State<'_, AppState>) -> AppResult<Vec<McpServerView>> {
-    state.mcp_servers.list_views(&state.db).await
+    state.mcp_servers.list_views(&state.config).await
 }
 
 #[tauri::command]
@@ -255,7 +433,7 @@ pub async fn save_mcp_server(
     {
         Some(id) => Some(
             state
-                .db
+                .config
                 .get_mcp_server(id)?
                 .ok_or_else(|| AppError::msg("MCP 服务不存在或已被删除"))?,
         ),
@@ -273,23 +451,23 @@ pub async fn save_mcp_server(
             || old.url != server.url
             || old.headers != server.headers
     });
-    state.db.save_mcp_server(&server)?;
+    state.config.save_mcp_server(&server)?;
     state
         .mcp_servers
-        .apply_config(&state.db, &server, reconnect)
+        .apply_config(&state.config, &server, reconnect)
         .await
 }
 
 #[tauri::command]
 pub async fn delete_mcp_server(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    state.db.delete_mcp_server(&id)?;
+    state.config.delete_mcp_server(&id)?;
     state.mcp_servers.remove(&id).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn reconnect_mcp_server(state: State<'_, AppState>, id: String) -> AppResult<McpServerView> {
-    state.mcp_servers.refresh(&state.db, &id).await
+    state.mcp_servers.refresh(&state.config, &id).await
 }
 
 #[tauri::command]
@@ -309,7 +487,7 @@ pub async fn set_skill_enabled(
     id: String,
     enabled: bool,
 ) -> AppResult<Vec<SkillInfo>> {
-    skills::set_skill_enabled(&state.db, id.trim(), enabled)?;
+    skills::set_skill_enabled(&state.config, id.trim(), enabled)?;
     Ok(load_skill_registry(&state).await.infos())
 }
 
@@ -415,12 +593,14 @@ pub fn open_session(state: State<'_, AppState>, session_id: String) -> AppResult
     let tasks = db.list_tasks(&session_id)?;
     let artifacts = db.list_artifacts(&session_id)?;
     let audit = db.list_audit(&session_id, 100)?;
+    let file_changes = db.latest_file_changes(&session_id)?;
     Ok(SessionDetail {
         session,
         messages,
         tasks,
         artifacts,
         audit,
+        file_changes,
     })
 }
 
@@ -449,6 +629,21 @@ pub fn set_session_pinned(
 }
 
 #[tauri::command]
+pub fn get_history_stats(state: State<'_, AppState>) -> AppResult<HistoryStats> {
+    state.db.history_stats()
+}
+
+#[tauri::command]
+pub fn clear_history(state: State<'_, AppState>) -> AppResult<HistoryStats> {
+    if state.db.has_running_task()? {
+        return Err(AppError::msg("还有任务正在运行，请等待完成后再清理历史"));
+    }
+    state.db.clear_history()?;
+    snapshots::cleanup(&state.snapshots_root, &state.db);
+    state.db.history_stats()
+}
+
+#[tauri::command]
 pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResult<()> {
     if let Some(task_id) = state.db.running_task_id(&session_id)? {
         state.cancel_approvals_for_task(&task_id);
@@ -456,8 +651,85 @@ pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResu
             "当前会话还有任务正在运行，请等待完成后再删除",
         ));
     }
+    let task_ids = state.db.task_ids_for_session(&session_id)?;
     state.db.delete_session(&session_id)?;
+    snapshots::remove_task_snapshots(&state.snapshots_root, &task_ids);
     Ok(())
+}
+
+#[tauri::command]
+pub fn revert_task_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    paths: Option<Vec<String>>,
+) -> AppResult<Vec<FileChange>> {
+    let task = state
+        .db
+        .get_task(&task_id)?
+        .ok_or_else(|| AppError::msg("任务不存在"))?;
+    let session = state
+        .db
+        .get_session(&task.session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let roots = agent::session_workspace_roots(&state.db, &session)?;
+    let records = state.db.file_change_records(&task_id)?;
+    let selected: Vec<_> = match paths.as_ref() {
+        Some(paths) => records
+            .into_iter()
+            .filter(|record| paths.iter().any(|path| path == &record.path))
+            .collect(),
+        None => records,
+    };
+    if selected.is_empty() {
+        return Err(AppError::msg("没有可还原的文件修改"));
+    }
+    let mut reverted = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for record in &selected {
+        if let Err(error) = snapshots::revert(record, &roots) {
+            failures.push(format!("{}：{}", record.path, error));
+            continue;
+        }
+        state.db.delete_file_change(&task_id, &record.path)?;
+        reverted += 1;
+    }
+    if paths.is_some() && reverted == 0 && !failures.is_empty() {
+        return Err(AppError::msg(failures.join("；")));
+    }
+    let latest_task_id = state.db.latest_task_id(&session.id)?;
+    let latest_changes = state.db.latest_file_changes(&session.id)?;
+    if let Some(latest_id) = latest_task_id {
+        emit_event(
+            &app,
+            AgentEvent::FileChangesUpdated {
+                session_id: session.id.clone(),
+                task_id: latest_id,
+                files: latest_changes,
+            },
+        );
+    }
+    if reverted == 0 && !failures.is_empty() {
+        return Err(AppError::msg(format!(
+            "没有还原成功的文件：{}",
+            failures.join("；")
+        )));
+    }
+    state.db.touch_session(&session.id)?;
+    state
+        .db
+        .file_change_records(&task_id)
+        .map(|records| records.iter().map(FileChangeRecord::to_change).collect())
+}
+
+#[tauri::command]
+pub fn revert_file_change(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    path: String,
+) -> AppResult<Vec<FileChange>> {
+    revert_task_files(app, state, task_id, Some(vec![path]))
 }
 
 #[tauri::command]
@@ -490,42 +762,17 @@ pub async fn compress_session(
             "当前对话为空，无需压缩"
         }));
     }
-    let transcript = render_context_transcript(session.context_summary.as_deref(), &messages);
+    let transcript = agent::render_context_transcript(session.context_summary.as_deref(), &messages);
     if transcript.trim().is_empty() {
         return Err(AppError::msg("当前对话没有可压缩的内容"));
     }
-    let mut provider = agent::provider_config(&state.db)?;
+    let mut provider = agent::provider_config(&state.config, &state.db)?;
     provider.session_id = session_id.clone();
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .build()?;
-    let system = "你是对话上下文压缩助手。请将用户与助手的对话（含工具结果）压缩为简洁、准确、可继续工作的中文摘要。保留目标与约束、关键结论与数据、重要文件路径和命令、已完成事项与待办。只输出摘要正文，不要寒暄，不要编造未出现的信息。";
-    let payload = vec![
-        serde_json::json!({"role": "system", "content": system}),
-        serde_json::json!({"role": "user", "content": format!("请压缩以下对话内容：\n\n{transcript}")}),
-    ];
-    let summary_sink = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let sink = summary_sink.clone();
-    let outcome = llm::stream_chat(&client, &provider, &payload, &[], move |delta| {
-        sink.lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push_str(delta);
-    })
-    .await?;
-    let collected = summary_sink
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    let raw_summary = if outcome.content.trim().is_empty() {
-        collected
-    } else {
-        outcome.content
-    };
-    let summary = truncate_chars(raw_summary.trim(), 12_000);
-    if summary.is_empty() {
-        return Err(AppError::msg("模型返回了空的压缩结果，请稍后重试"));
-    }
+    let summary = agent::summarize_conversation(&client, &provider, &transcript).await?;
     let cutoff_seq = messages
         .iter()
         .map(|message| message.seq)
@@ -558,7 +805,7 @@ pub async fn send_message(
         return Err(AppError::msg("消息过长（上限 30000 字符）"));
     }
     // Fail fast before persisting anything when the model is not configured.
-    agent::provider_config(&state.db)?;
+    agent::provider_config(&state.config, &state.db)?;
     if state.db.running_task_id(&session_id)?.is_some() {
         return Err(AppError::msg(
             "当前会话还有任务正在运行，请等待完成或处理审批",
@@ -574,9 +821,11 @@ pub async fn send_message(
         task_id: None,
         role: "user",
         content: &content,
+        reasoning: None,
         tool_calls: None,
         tool_call_id: None,
         name: None,
+        attachments: None,
     })?;
     let task = state
         .db
@@ -625,8 +874,114 @@ pub async fn send_message(
 }
 
 #[tauri::command]
+pub async fn steer_message(
+    state: State<'_, AppState>,
+    session_id: String,
+    content: String,
+) -> AppResult<bool> {
+    let content = content.trim().to_string();
+    if content.is_empty() {
+        return Err(AppError::msg("消息内容不能为空"));
+    }
+    if content.chars().count() > 30_000 {
+        return Err(AppError::msg("消息过长（上限 30000 字符）"));
+    }
+    let Some(task_id) = state.db.running_task_id(&session_id)? else {
+        return Err(AppError::msg("当前没有运行中的任务"));
+    };
+    state.push_steer(&task_id, content);
+    Ok(true)
+}
+
+#[tauri::command]
 pub fn cancel_task(state: State<'_, AppState>, task_id: String) -> AppResult<bool> {
     Ok(state.cancel_task(&task_id))
+}
+
+#[tauri::command]
+pub async fn resume_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> AppResult<Task> {
+    let task = state
+        .db
+        .get_task(&task_id)?
+        .ok_or_else(|| AppError::msg("任务不存在"))?;
+    if matches!(task.status.as_str(), TASK_RUNNING | TASK_WAITING_APPROVAL) {
+        return Err(AppError::msg("任务仍在运行中"));
+    }
+    if state.db.get_session(&task.session_id)?.is_none() {
+        return Err(AppError::msg("会话不存在或已被删除"));
+    }
+    agent::provider_config(&state.config, &state.db)?;
+    if let Some(running) = state.db.running_task_id(&task.session_id)?
+        && running != task_id
+    {
+        return Err(AppError::msg("当前会话还有任务正在运行，请等待完成后再继续"));
+    }
+    for step in task
+        .steps
+        .iter()
+        .filter(|step| step.status == TASK_RUNNING || step.status == TASK_WAITING_APPROVAL)
+    {
+        let _ = state
+            .db
+            .set_step_status(&step.id, TASK_FAILED, Some("上次执行被中断"));
+    }
+    let updated = state.db.set_task_status(&task_id, TASK_RUNNING, None)?;
+    emit_event(&app, AgentEvent::TaskUpdated { task: updated.clone() });
+    let run_state = state.inner().clone();
+    let run_sink = agent::tauri_sink(app.clone());
+    let session_id = task.session_id.clone();
+    tauri::async_runtime::spawn(agent::run_task(run_sink, run_state, session_id, task_id));
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn get_permissions(
+    state: State<'_, AppState>,
+) -> crate::permissions::PermissionConfig {
+    state.permissions.load()
+}
+
+#[tauri::command]
+pub fn save_permissions(
+    state: State<'_, AppState>,
+    config: crate::permissions::PermissionConfig,
+) -> AppResult<crate::permissions::PermissionConfig> {
+    let mut cleaned = config;
+    cleaned.version = 1;
+    let mut tools = BTreeMap::new();
+    for (key, value) in cleaned.tools {
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let decision = value.trim().to_ascii_lowercase();
+        if !matches!(decision.as_str(), "allow" | "ask" | "deny") {
+            return Err(AppError::msg(format!("无效的工具权限：{value}")));
+        }
+        tools.insert(key, decision);
+    }
+    cleaned.tools = tools;
+    let mut rules = Vec::new();
+    for rule in cleaned.command_rules {
+        let pattern = rule.pattern.trim().to_string();
+        if pattern.is_empty() {
+            continue;
+        }
+        let decision = rule.decision.trim().to_ascii_lowercase();
+        if !matches!(decision.as_str(), "allow" | "ask" | "deny") {
+            return Err(AppError::msg(format!("无效的命令规则决策：{}", rule.decision)));
+        }
+        regex::Regex::new(&pattern)
+            .map_err(|error| AppError::msg(format!("命令规则正则无效（{pattern}）：{error}")))?;
+        rules.push(crate::permissions::CommandRule { pattern, decision });
+    }
+    cleaned.command_rules = rules;
+    state.permissions.save(&cleaned)?;
+    Ok(cleaned)
 }
 
 #[tauri::command]
@@ -634,9 +989,10 @@ pub fn respond_approval(
     state: State<'_, AppState>,
     approval_id: String,
     allow: bool,
+    remember: Option<String>,
 ) -> AppResult<()> {
     state
-        .respond_approval(&approval_id, allow)
+        .respond_approval(&approval_id, allow, remember.as_deref())
         .map_err(AppError::msg)
 }
 
@@ -874,7 +1230,7 @@ async fn fetch_models_impl(
 #[tauri::command]
 pub fn list_model_providers(state: State<'_, AppState>) -> AppResult<Vec<PublicModelProvider>> {
     Ok(state
-        .db
+        .config
         .list_model_providers()?
         .into_iter()
         .map(ModelProvider::into_public)
@@ -914,7 +1270,7 @@ pub fn save_model_provider(
         .filter(|value| !value.is_empty());
     match existing_id {
         Some(id) => {
-            if state.db.get_model_provider(id)?.is_none() {
+            if state.config.get_model_provider(id)?.is_none() {
                 return Err(AppError::msg("模型配置不存在或已被删除"));
             }
             let key_update = if input.clear_api_key {
@@ -922,7 +1278,7 @@ pub fn save_model_provider(
             } else {
                 api_key_input
             };
-            state.db.update_model_provider(
+            state.config.update_model_provider(
                 id,
                 &name,
                 &api_type,
@@ -934,7 +1290,7 @@ pub fn save_model_provider(
             )?;
         }
         None => {
-            let provider = state.db.insert_model_provider(
+            let provider = state.config.insert_model_provider(
                 &name,
                 &api_type,
                 &base_url,
@@ -943,11 +1299,11 @@ pub fn save_model_provider(
                 &model_names,
                 &model_configs,
             )?;
-            state.db.set_active_model(&provider.id, &model_ids[0])?;
+            state.config.set_active_model(&provider.id, &model_ids[0])?;
         }
     }
-    state.db.reconcile_active_model()?;
-    public_settings(&state.db)
+    state.config.reconcile_active_model()?;
+    public_settings(&state.db, &state.config)
 }
 
 #[tauri::command]
@@ -955,9 +1311,9 @@ pub fn delete_model_provider(
     state: State<'_, AppState>,
     provider_id: String,
 ) -> AppResult<PublicSettings> {
-    state.db.delete_model_provider(&provider_id)?;
-    state.db.reconcile_active_model()?;
-    public_settings(&state.db)
+    state.config.delete_model_provider(&provider_id)?;
+    state.config.reconcile_active_model()?;
+    public_settings(&state.db, &state.config)
 }
 
 #[tauri::command]
@@ -967,14 +1323,14 @@ pub fn set_active_model(
     model_id: String,
 ) -> AppResult<PublicSettings> {
     let provider = state
-        .db
+        .config
         .get_model_provider(&provider_id)?
         .ok_or_else(|| AppError::msg("模型配置不存在或已被删除"))?;
     if !provider.model_ids.iter().any(|id| id == &model_id) {
         return Err(AppError::msg("该 Model ID 不在当前配置中"));
     }
-    state.db.set_active_model(&provider_id, &model_id)?;
-    public_settings(&state.db)
+    state.config.set_active_model(&provider_id, &model_id)?;
+    public_settings(&state.db, &state.config)
 }
 
 fn attach_provider_auth(
@@ -1020,15 +1376,21 @@ async fn probe_model_request(
                 "messages": [{ "role": "user", "content": "ping" }]
             }),
         ),
-        _ => (
-            format!("{}/chat/completions", base_url.trim_end_matches('/')),
-            serde_json::json!({
+        _ => {
+            let mut body = serde_json::json!({
                 "model": model_id,
                 "messages": [{ "role": "user", "content": "ping" }],
                 "max_tokens": 1,
                 "stream": false
-            }),
-        ),
+            });
+            if llm::is_deepseek(base_url) {
+                body["thinking"] = serde_json::json!({"type": "disabled"});
+            }
+            (
+                format!("{}/chat/completions", base_url.trim_end_matches('/')),
+                body,
+            )
+        }
     };
     let request = attach_provider_auth(
         client
@@ -1144,7 +1506,7 @@ pub async fn verify_model_provider(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(id) => state.db.get_model_provider(id)?,
+        Some(id) => state.config.get_model_provider(id)?,
         None => None,
     };
     verify_model_provider_impl(input, stored).await
@@ -1161,7 +1523,7 @@ pub async fn fetch_provider_models(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(id) => state.db.get_model_provider(id)?,
+        Some(id) => state.config.get_model_provider(id)?,
         None => None,
     };
     fetch_models_impl(input, stored).await
@@ -1172,22 +1534,30 @@ pub fn save_settings(
     state: State<'_, AppState>,
     input: SettingsInput,
 ) -> AppResult<PublicSettings> {
-    if let Some(max_iterations) = input.max_iterations {
-        let value = max_iterations.clamp(1, 30);
-        state
-            .db
-            .set_setting(KEY_MAX_ITERATIONS, &value.to_string())?;
-    }
     if let Some(mode) = input.approval_mode.as_deref() {
         if !matches!(mode.trim(), APPROVAL_MODE_ASK | APPROVAL_MODE_AUTO | APPROVAL_MODE_FULL) {
             return Err(AppError::msg("未知的权限模式"));
         }
         state.db.set_setting(KEY_APPROVAL_MODE, mode.trim())?;
+        let _ = state.permissions.set_mode(mode.trim());
+    }
+    if let Some(theme) = input.theme.as_deref() {
+        let theme = theme.trim();
+        if !matches!(theme, "light" | "dark" | "system") {
+            return Err(AppError::msg("未知的主题"));
+        }
+        state.db.set_setting(KEY_THEME, theme)?;
     }
     if let Some(enabled) = input.web_search_enabled {
         state
             .db
             .set_setting(KEY_WEB_SEARCH_ENABLED, if enabled { "true" } else { "false" })?;
+    }
+    if let Some(enabled) = input.computer_control_enabled {
+        state.db.set_setting(
+            crate::models::KEY_COMPUTER_CONTROL_ENABLED,
+            if enabled { "true" } else { "false" },
+        )?;
     }
     if let Some(id) = input.web_search_provider.as_deref() {
         let spec = websearch::provider(id).ok_or_else(|| AppError::msg("未知的搜索提供商"))?;
@@ -1211,7 +1581,7 @@ pub fn save_settings(
             .db
             .set_setting(&websearch::key_setting(provider.id), key)?;
     }
-    public_settings(&state.db)
+    public_settings(&state.db, &state.config)
 }
 
 #[tauri::command]
@@ -1221,6 +1591,7 @@ pub fn set_approval_mode(state: State<'_, AppState>, mode: String) -> AppResult<
         return Err(AppError::msg("未知的权限模式"));
     }
     state.db.set_setting(KEY_APPROVAL_MODE, normalized)?;
+    let _ = state.permissions.set_mode(normalized);
     Ok(normalized.to_string())
 }
 

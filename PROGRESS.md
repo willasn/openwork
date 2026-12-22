@@ -31,17 +31,20 @@
 - [x] 路径安全：限制在工作区内，拒绝 `..`、工作区外绝对路径与符号链接逃逸（已有单测）。
 - [~] 终端边界：已做到「默认 cwd = 工作区 + 逐条弹窗审批 + 120s 超时终止 + 输出截断」，但**尚未加 OS 级沙箱**（获批命令以当前用户权限运行，未强制限制只能写工作区/临时目录）。
 - [~] 终端创建的文件不会自动登记为产物（产物页有说明；仅 `file_write` 自动登记）。
+- [x] 电脑控制（默认关闭，设置 → 运行与工具开关）：`screen_capture`（截屏并作为视觉附件返回，含显示器/缩放/焦点窗口/鼠标位置说明）、`window_list`、`window_focus`、`mouse_move`、`mouse_click`、`mouse_drag`、`mouse_scroll`、`key_press`、`type_text`；基于 xcap + enigo，单 Rust 进程内实现；截图坐标由工具自动换算；Ask 模式逐条审批，Auto 模式自动允许，权限页可按工具/通配覆盖；仅主 Agent 可用（子代理结果不带截图）。
+- [~] 电脑控制平台差异：Windows 已内置窗口置前与跨屏移动；macOS 需授予屏幕录制与辅助功能权限（窗口置前走 osascript）；Linux 窗口激活依赖 xdotool；模型需开启「视觉」能力才能读取截图。
 
 ### 4. 模型接入与 Agent 编排
 - [x] OpenAI 兼容 `/chat/completions` 流式请求（reqwest + rustls，Bearer 可选），支持 SSE 增量、工具调用参数分片拼接、`[DONE]`、非流式 JSON 回退、HTTP 错误详情与 401/404 提示。
-- [x] 设置项：完整多模型管理（供应商下拉支持自定义模型 / OpenCodeGo，API 类型、Base URL、API Key、多个 Model ID，可切换当前模型与删除配置）；单页「添加模型」弹窗（接口信息与 Model ID 列表同页，自动拉取勾选或手动添加）；单任务最多工具轮次（1–30，默认 12）、工作区目录；SQLite `model_providers` 表（旧单模型设置启动时自动迁移）。
+- [x] 设置项：完整多模型管理（供应商下拉支持自定义模型 / DeepSeek / OpenCodeGo，API 类型、Base URL、API Key、多个 Model ID，可切换当前模型与删除配置）；单页「添加模型」弹窗（接口信息与 Model ID 列表同页，自动拉取勾选或手动添加）；工作区目录；SQLite `model_providers` 表（旧单模型设置启动时自动迁移）。
+- [x] DeepSeek 接入：预设 Base URL `https://api.deepseek.com`；按模型「思考模式」发送 `thinking` 开关与 `reasoning_effort`（低/高/最大），带工具请求自动回传历史 `reasoning_content`；解析 `prompt_cache_hit_tokens` 缓存用量。
 - [x] 三种协议：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages（均支持流式 SSE、非流式 JSON 回退与工具调用）。
 - [~] API Key 目前**明文存于本机 SQLite**（尚未接系统钥匙串）；界面与进度已注明。
-- [x] Agent 多轮循环：流式回复 → 解析 tool_calls → 顺序执行工具 → 回填 tool 消息 → 继续直到最终回复或轮次上限。
+- [x] Agent 多轮循环：流式回复 → 解析 tool_calls → 顺序执行工具 → 回填 tool 消息 → 持续执行直到最终回复或用户中止（无固定轮次上限）；上下文接近模型窗口（80%）时自动压缩并继续；连续多轮完全相同工具调用时自动停止，防止死循环。
 - [x] 任务状态机：`running → waiting_approval → running → completed / failed`；单会话同时只允许一个运行中任务；失败原因落库并在对话中展示。
 - [x] 历史消息清洗：中断遗留的 tool_calls 自动补合成 tool 结果，孤儿 tool 消息忽略，避免污染后续请求。
 - [x] 终端审批链路：`approval_requested` 事件 → 前端不可关闭弹窗 → 允许/拒绝 → oneshot 回传；10 分钟未决自动按拒绝处理；允许后写审计（decision/exitCode/duration/output preview）。
-- [~] 尚无「停止/取消任务」按钮、无 token/上下文长度管理、无自动标题生成（标题取首条用户消息前 40 字）、无温度等生成参数。
+- [~] 尚无「停止/取消任务」按钮、无自动标题生成（标题取首条用户消息前 40 字）、无温度等生成参数。
 
 ### 5. 桌面工作台界面
 - [x] 三栏布局：侧栏（品牌、新建任务、搜索、会话列表、工作区/设置入口）+ 主对话区 + 右侧过程侧栏（任务 / 产物 / 记录）。
@@ -51,10 +54,10 @@
 - [x] 右侧栏「任务」：任务列表、状态徽标、工具步骤（参数、命令、目的、输出折叠、拒绝/失败/等待态）。
 - [x] 右侧栏「产物」：文件类型图标、大小、相对路径、打开、在文件夹中显示（由系统默认程序打开）。
 - [x] 右侧栏「记录」：终端审计（命令、允许/拒绝、退出码、耗时、输出预览、工作目录、时间）。
-- [x] 弹窗：设置（模型/工作区/工具列表/轮次）、终端审批（命令、目的、工作目录、风险提示、允许/拒绝、多请求排队）、Toast。
+- [x] 弹窗：设置（模型/工作区/MCP 服务/技能/权限/运行与工具/主题）、终端审批（命令、目的、工作目录、风险提示、允许/拒绝、多请求排队）、Toast。
 - [x] 快捷键：`⌘N` 新建任务、`⌘,` 打开设置；顶栏点击标题可重命名，侧栏删除需二次确认；会话/消息搜索。
 - [x] 工作区文件面板（人工侧）：点击侧栏「当前工作区」打开弹窗，懒加载文件树（跳过 `.git` / `node_modules` / 符号链接）、文本文件编辑器（行号、Tab 缩进、⌘S 保存、未保存切换/关闭确认）、新建文本文件、二进制/超限文件提示并用系统程序打开；路径同样限制在工作区内。
-- [~] 未做：附件上传、消息重新生成/编辑、托盘、系统通知、自动更新、浅色/深色主题切换。
+- [~] 未做：附件上传、消息重新生成/编辑、托盘、系统通知、自动更新。
 
 ### 6. 验证与测试
 - [x] `cargo test`：**51 项全部通过**（另有 1 项需真实 MCP 服务的忽略用例），覆盖 DB 读写/搜索/级联/中断恢复、内置 MCP 文件往返与越界拒绝、内置 MCP Skills 协议、外部 MCP stdio 与 Streamable HTTP 往返调用、技能加载/禁用/命名空间/越界拒绝/文件夹导入、SSE 解析与 Mock 服务（Chat Completions / Responses / Anthropic）、模型列表解析、历史清洗，以及 4 条 Agent 端到端用例（file_write 多轮工具调用、终端审批允许并落审计、终端审批拒绝不执行、技能注入与 skill_read 读取）。
@@ -82,6 +85,14 @@
 - [x] HTTP 传输自动化测试：本地 Mock Streamable HTTP MCP 服务验证握手（discover 回退 initialize）、自定义 Authorization 请求头、`tools/list` 与 `tools/call`，错误凭据返回连接失败。
 - [x] 真实第三方 MCP 冒烟（pterm，`http://127.0.0.1:39218/mcp`）：连接与工具发现（5 个工具）通过；按约束仅对「跑道25M」调用 `connect`，返回 `CONNECT_TIMEOUT`（需先在 pterm 界面完成认证/信任主机指纹），因此未继续 `exec`，未使用其他连接。
 - [x] Release 打包复测：新增依赖后 `OpenWork.app` **10.81 MiB**（仍在 8–20 MB 目标内）；冷启动未复测。
+
+### 8. 规则与记忆
+- [x] 每个工作区绑定单一规则类型（`rule_provider`，默认 OpenWork），只加载所选方言的规则，互不混载；切换类型不改动磁盘文件。
+- [x] 兼容适配器：OpenWork `.openwork/rules`、Trae `.trae/rules`（`alwaysApply`/`globs`/`description`）、Qoder `.qoder/rules`（`trigger: always_on/glob/model_decision/manual`、`glob`/`paths`、`alwaysApply`）、OpenCode `.opencode/rules` + `AGENTS.md` + `opencode.json(c).instructions` 本地路径、CodeBuddy `.codebuddy/rules/project-rules/*.mdc`、Claude Code（`.claude/rules` / `CLAUDE.md`）、DSH `.dsh/rules`；根目录 `AGENTS.md` 保持通用基线。
+- [x] 四种触发方式：始终生效注入固定前缀；glob 规则在任务触及匹配文件（工具读写/@提及）后动态追加且每条只注入一次；模型决策规则在提示中列索引并由 `rule_read` 按需读取；手动规则通过输入框 `#规则名`（带自动补全）触发。单文件截断 6k、始终生效合计 12k。
+- [x] 记忆：用户级 `app_data/memory/USER.md` 与项目级 `<root>/.openwork/MEMORY.md`（上限 8KB），`memory` 工具支持 read/append/replace（写入落审计），`## 摘要`（或前 1500 字）注入系统提示，完整内容按需读取。
+- [x] 设置新增「规则与记忆」分区：规则类型下拉与已检测方言提示、规则列表（来源/触发徽标、启停、编辑原文、新建、删除、打开目录）、用户/项目记忆卡片（编辑、启停）。
+- [x] 测试：规则解析/触发映射/glob/方言隔离/OpenCode instructions/激活与禁用、记忆读写与上限、Agent 端到端（仅加载所选方言、记忆工具与摘要注入、glob 与手动规则激活）；Rust 测试 104 项全部通过。
 
 ## 未开始（桌面端下一步，按优先级）
 

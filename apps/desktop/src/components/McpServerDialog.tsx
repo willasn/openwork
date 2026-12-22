@@ -6,7 +6,7 @@ import { errorMessage } from "../lib/utils";
 import { Modal } from "./Modal";
 
 const INPUT_CLASS =
-  "w-full rounded-xl border border-line bg-white px-3 py-2.5 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8";
+  "w-full rounded-xl border border-line bg-surface px-3 py-2.5 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8";
 
 function parseLines(text: string): string[] {
   return text
@@ -110,7 +110,7 @@ export function McpServerDialog({
       }}
       className="max-w-[560px]"
     >
-      <div className="flex max-h-[min(760px,calc(100vh_-_48px))] flex-col overflow-hidden rounded-[24px] border border-line bg-[#f2f1ee] shadow-[0_32px_90px_-36px_rgba(20,18,14,0.6)]">
+      <div className="flex max-h-[min(760px,calc(100vh_-_48px))] flex-col overflow-hidden rounded-[24px] border border-line bg-canvas shadow-[0_32px_90px_-36px_rgba(20,18,14,0.6)]">
         <header className="flex shrink-0 items-center justify-between px-5 pb-3 pt-4">
           <div className="flex items-center gap-2">
             <Plug className="size-4 text-brand" strokeWidth={1.9} />
@@ -123,7 +123,7 @@ export function McpServerDialog({
             onClick={onClose}
             disabled={saving}
             aria-label="关闭"
-            className="rounded-lg p-1.5 text-faint transition hover:bg-white/70 hover:text-ink disabled:opacity-60"
+            className="rounded-lg p-1.5 text-faint transition hover:bg-surface/70 hover:text-ink disabled:opacity-60"
           >
             <X className="size-4" strokeWidth={1.9} />
           </button>
@@ -254,7 +254,7 @@ export function McpServerDialog({
             type="button"
             disabled={testing || saving}
             onClick={() => void handleTest()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-white px-3.5 py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-surface px-3.5 py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
           >
             {testing && <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />}
             测试连接
@@ -264,7 +264,7 @@ export function McpServerDialog({
               type="button"
               onClick={onClose}
               disabled={saving || testing}
-              className="rounded-xl border border-line bg-white px-4 py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
+              className="rounded-xl border border-line bg-surface px-4 py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
             >
               取消
             </button>

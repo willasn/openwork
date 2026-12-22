@@ -136,7 +136,7 @@ export function ApprovalModeMenu({ mode, disabled }: { mode: ApprovalMode; disab
                   <span
                     className={cn(
                       "mt-0.5 block text-[11.5px] leading-[1.6]",
-                      option.danger ? "text-[#a2472f]" : "text-muted",
+                      option.danger ? "text-danger" : "text-muted",
                     )}
                   >
                     {option.description}

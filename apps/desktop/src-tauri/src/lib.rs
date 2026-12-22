@@ -1,13 +1,21 @@
 mod agent;
 mod browser;
 mod commands;
+mod computer;
+mod config;
 mod db;
 mod error;
 mod llm;
 mod mcp;
 mod mcp_manager;
 mod models;
+mod notify;
+mod permissions;
+mod process;
+mod rules;
+mod runtime;
 mod skills;
+mod snapshots;
 mod state;
 mod terminal;
 mod webfetch;
@@ -18,6 +26,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+use crate::config::ConfigStore;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::mcp_manager::McpManager;
@@ -65,6 +74,15 @@ fn init_state(app: &tauri::AppHandle) -> AppResult<AppState> {
     if recovered > 0 {
         eprintln!("[openwork] marked {recovered} interrupted task(s) as failed");
     }
+    let snapshots_root = app_dir.join("snapshots");
+    std::fs::create_dir_all(&snapshots_root)?;
+    snapshots::cleanup(&snapshots_root, &db);
+    let screenshots_root = app_dir.join("screenshots");
+    std::fs::create_dir_all(&screenshots_root)?;
+    let config = ConfigStore::open(&app_dir)?;
+    config.migrate_from_db(&db)?;
+    let permissions = crate::permissions::PermissionStore::open(&app_dir)?;
+    permissions.set_mode(crate::agent::approval_mode(&db).as_str())?;
 
     let workspaces = db.list_workspaces()?;
     let active_id = db
@@ -78,28 +96,55 @@ fn init_state(app: &tauri::AppHandle) -> AppResult<AppState> {
         .unwrap_or_default();
 
     let skills_root = skills::ensure_global_skills_dir(&app_dir);
+    let rules_root = app_dir.join("rules");
+    std::fs::create_dir_all(&rules_root)?;
+    let memory_root = app_dir.join("memory");
+    std::fs::create_dir_all(&memory_root)?;
     let skill_catalogs = skills::load_catalogs(&skills_root, &roots);
     let workspace_state = Arc::new(RwLock::new(roots));
     let mcp_peer = tauri::async_runtime::block_on(mcp::start_builtin_mcp(
         workspace_state.clone(),
         skill_catalogs,
     ))?;
+    let processes = crate::process::ProcessManager::default();
+    {
+        let handle = app.clone();
+        processes.set_on_change(std::sync::Arc::new(move |info| {
+            use tauri::Emitter;
+            let event = crate::models::AgentEvent::ProcessUpdated {
+                session_id: info.session_id.clone(),
+                task_id: info.task_id.clone(),
+                process: crate::models::ProcessSnapshot::from_info(&info),
+                delta: None,
+                cursor: 0,
+            };
+            let _ = handle.emit(event.name(), event);
+        }));
+    }
     let mcp_servers = McpManager::new();
-    let connect_db = db.clone();
+    let connect_config = config.clone();
     let connect_manager = mcp_servers.clone();
     tauri::async_runtime::spawn(async move {
-        connect_manager.connect_all(connect_db);
+        connect_manager.connect_all(connect_config);
     });
 
     Ok(AppState {
         db,
+        config,
         workspace: workspace_state,
         mcp: mcp_peer,
         mcp_servers,
         skills_root,
+        rules_root,
+        memory_root,
+        snapshots_root,
+        screenshots_root,
         approvals: Arc::new(Mutex::new(HashMap::new())),
         cancels: Arc::new(Mutex::new(HashMap::new())),
+        steers: Arc::new(Mutex::new(HashMap::new())),
         terminals: TerminalManager::default(),
+        processes,
+        permissions,
     })
 }
 
@@ -108,9 +153,11 @@ pub fn run() {
     let headless = is_headless();
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             let state = init_state(app.handle())?;
             app.manage(state);
+            crate::notify::install(app.handle());
             if headless {
                 #[cfg(target_os = "macos")]
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -141,11 +188,20 @@ pub fn run() {
             commands::rename_session,
             commands::set_session_pinned,
             commands::delete_session,
+            commands::get_history_stats,
+            commands::clear_history,
             commands::compress_session,
+            commands::revert_task_files,
+            commands::revert_file_change,
             commands::send_message,
+            commands::steer_message,
             commands::cancel_task,
+            commands::resume_task,
             commands::respond_approval,
+            commands::get_permissions,
+            commands::save_permissions,
             commands::save_settings,
+            runtime::get_runtime_environment,
             commands::list_mcp_servers,
             commands::save_mcp_server,
             commands::delete_mcp_server,
@@ -155,6 +211,13 @@ pub fn run() {
             commands::set_skill_enabled,
             commands::open_skills_dir,
             commands::import_skills,
+            commands::get_rules_state,
+            commands::set_rule_provider,
+            commands::set_rule_enabled,
+            commands::save_rule,
+            commands::delete_rule,
+            commands::save_memory,
+            commands::open_rules_dir,
             commands::list_model_providers,
             commands::save_model_provider,
             commands::delete_model_provider,
@@ -184,10 +247,14 @@ pub fn run() {
             commands::search_workspace_files,
             commands::open_workspace_file,
             commands::open_workspace_in,
+            process::list_agent_processes,
+            process::stop_agent_process,
             terminal::terminal_create,
             terminal::terminal_write,
             terminal::terminal_resize,
             terminal::terminal_kill,
+            terminal::clipboard_read,
+            terminal::clipboard_write,
             browser::browser_open,
             browser::browser_set_bounds,
             browser::browser_history,

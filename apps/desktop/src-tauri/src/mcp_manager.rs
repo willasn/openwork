@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
-use crate::db::Db;
+use crate::config::ConfigStore;
 use crate::error::{AppError, AppResult};
 use crate::mcp;
 use crate::models::*;
@@ -284,10 +284,10 @@ impl McpManager {
         }
     }
 
-    /// Connects all enabled servers from the database in the background.
-    pub fn connect_all(self, db: Db) {
+    /// Connects all enabled servers from the config file in the background.
+    pub fn connect_all(self, config: ConfigStore) {
         tokio::spawn(async move {
-            let Ok(servers) = db.list_mcp_servers() else {
+            let Ok(servers) = config.list_mcp_servers() else {
                 return;
             };
             let known: HashSet<String> = servers.iter().map(|server| server.id.clone()).collect();
@@ -298,10 +298,10 @@ impl McpManager {
             for server in servers {
                 if server.enabled {
                     let this = self.clone();
-                    let db = db.clone();
+                    let config = config.clone();
                     let id = server.id.clone();
                     tokio::spawn(async move {
-                        let _ = this.refresh(&db, &id).await;
+                        let _ = this.refresh(&config, &id).await;
                     });
                 } else {
                     let this = self.clone();
@@ -324,8 +324,8 @@ impl McpManager {
     }
 
     /// Reconnects one server from its saved configuration.
-    pub async fn refresh(&self, db: &Db, id: &str) -> AppResult<McpServerView> {
-        let config = db
+    pub async fn refresh(&self, store: &ConfigStore, id: &str) -> AppResult<McpServerView> {
+        let config = store
             .get_mcp_server(id)?
             .ok_or_else(|| AppError::msg("MCP 服务不存在或已被删除"))?;
         self.disconnect(id).await;
@@ -382,7 +382,7 @@ impl McpManager {
     /// Updates runtime metadata without reconnecting when possible.
     pub async fn apply_config(
         &self,
-        db: &Db,
+        store: &ConfigStore,
         server: &McpServer,
         reconnect: bool,
     ) -> AppResult<McpServerView> {
@@ -391,7 +391,7 @@ impl McpManager {
             guard.contains_key(&server.id)
         };
         if reconnect || !exists {
-            return self.refresh(db, &server.id).await;
+            return self.refresh(store, &server.id).await;
         }
         {
             let mut guard = self.inner.write().await;
@@ -432,8 +432,8 @@ impl McpManager {
         }
     }
 
-    pub async fn list_views(&self, db: &Db) -> AppResult<Vec<McpServerView>> {
-        let servers = db.list_mcp_servers()?;
+    pub async fn list_views(&self, store: &ConfigStore) -> AppResult<Vec<McpServerView>> {
+        let servers = store.list_mcp_servers()?;
         let mut out = Vec::new();
         for server in servers {
             out.push(self.view_for(&server).await);
@@ -621,6 +621,11 @@ pub fn normalize_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_config() -> ConfigStore {
+        let dir = std::env::temp_dir().join(format!("openwork-mcp-config-{}", new_id()));
+        ConfigStore::open(&dir).unwrap()
+    }
 
     fn server(name: &str) -> McpServer {
         McpServer {
@@ -829,7 +834,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn http_server_connects_with_headers_and_calls_tools() {
         let (url, handle) = spawn_mock_http_mcp("test-token").await;
-        let db = Db::open_in_memory().unwrap();
+        let store = temp_config();
         let mut config = server("remote");
         config.transport = MCP_TRANSPORT_HTTP.to_string();
         config.command.clear();
@@ -838,10 +843,10 @@ mod tests {
             "Authorization".to_string(),
             "Bearer test-token".to_string(),
         )]);
-        db.save_mcp_server(&config).unwrap();
+        store.save_mcp_server(&config).unwrap();
 
         let manager = McpManager::new();
-        let view = manager.refresh(&db, &config.id).await.unwrap();
+        let view = manager.refresh(&store, &config.id).await.unwrap();
         assert_eq!(view.status, "connected", "error: {:?}", view.last_error);
         assert_eq!(view.tools.len(), 1, "tools: {:?}", view.tools);
         assert_eq!(view.tools[0].name, "echo");
@@ -861,8 +866,8 @@ mod tests {
             "Authorization".to_string(),
             "Bearer wrong-token".to_string(),
         )]);
-        db.save_mcp_server(&bad).unwrap();
-        let bad_view = manager.refresh(&db, &bad.id).await.unwrap();
+        store.save_mcp_server(&bad).unwrap();
+        let bad_view = manager.refresh(&store, &bad.id).await.unwrap();
         assert_eq!(bad_view.status, "error");
         assert!(bad_view.last_error.is_some());
         manager.remove(&bad.id).await;
@@ -894,10 +899,10 @@ mod tests {
             disabled_tools: Vec::new(),
         };
         let config = normalize_input(&input, None).unwrap();
-        let db = Db::open_in_memory().unwrap();
-        db.save_mcp_server(&config).unwrap();
+        let store = temp_config();
+        store.save_mcp_server(&config).unwrap();
         let manager = McpManager::new();
-        let view = manager.refresh(&db, &config.id).await.unwrap();
+        let view = manager.refresh(&store, &config.id).await.unwrap();
         assert_eq!(view.status, "connected", "error: {:?}", view.last_error);
         println!("LIVE TOOLS:");
         for tool in &view.tools {
@@ -1005,17 +1010,17 @@ for line in sys.stdin:
         )
         .unwrap();
 
-        let db = Db::open_in_memory().unwrap();
+        let store = temp_config();
         let mut config = server("mock");
         config.command = "python3".to_string();
         config.args = vec![
             "-u".to_string(),
             script.to_string_lossy().to_string(),
         ];
-        db.save_mcp_server(&config).unwrap();
+        store.save_mcp_server(&config).unwrap();
 
         let manager = McpManager::new();
-        let view = manager.refresh(&db, &config.id).await.unwrap();
+        let view = manager.refresh(&store, &config.id).await.unwrap();
         assert_eq!(view.status, "connected", "error: {:?}", view.last_error);
         assert_eq!(view.tools.len(), 1, "tools: {:?}", view.tools);
         assert_eq!(view.tools[0].name, "echo");

@@ -100,7 +100,7 @@ function chromeFor(theme: "light" | "dark") {
     divider: "border-line",
     surface: "bg-surface",
     banner: "border-line/80 bg-amber-soft text-muted",
-    bannerButton: "text-brand hover:bg-white/70",
+    bannerButton: "text-brand hover:bg-surface/70",
     errorTitle: "text-danger",
     retry: "border-line text-ink-soft hover:bg-canvas",
     activeRing: "shadow-[inset_0_0_0_1px_rgba(27,92,75,0.35)]",
@@ -230,6 +230,30 @@ function TerminalPane({
       fit.fit();
       terminal = term;
       termRef.current = term;
+      term.attachCustomKeyEventHandler((event) => {
+        if (event.type !== "keydown" || (!event.ctrlKey && !event.metaKey)) return true;
+        const key = event.key.toLowerCase();
+        if (key === "c") {
+          const selection = term.getSelection();
+          if (!selection && !event.shiftKey) return true;
+          if (selection) {
+            event.preventDefault();
+            void api.writeClipboard(selection).catch(() => {});
+          }
+          return false;
+        }
+        if (key === "v") {
+          event.preventDefault();
+          void api
+            .readClipboard()
+            .then((text) => {
+              if (text) term.paste(text);
+            })
+            .catch(() => {});
+          return false;
+        }
+        return true;
+      });
 
       const unlistenOutput = await api.listenTerminalOutput((payload) => {
         if (currentId && payload.id === currentId) {

@@ -5,32 +5,53 @@ use std::sync::{Arc, Mutex, RwLock};
 use rmcp::{RoleClient, service::Peer};
 use tokio::sync::{oneshot, watch};
 
+use crate::config::ConfigStore;
 use crate::db::Db;
 use crate::mcp_manager::McpManager;
 use crate::models::WorkspaceRoot;
+use crate::permissions::PermissionStore;
+use crate::process::ProcessManager;
 use crate::terminal::TerminalManager;
+
+#[derive(Debug, Clone)]
+pub struct ApprovalReply {
+    pub allow: bool,
+    pub remember: Option<String>,
+}
 
 pub struct PendingApproval {
     pub task_id: String,
-    pub sender: oneshot::Sender<bool>,
+    pub sender: oneshot::Sender<ApprovalReply>,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
+    pub config: ConfigStore,
     pub workspace: Arc<RwLock<Vec<WorkspaceRoot>>>,
     pub mcp: Peer<RoleClient>,
     pub mcp_servers: McpManager,
     pub skills_root: PathBuf,
+    pub rules_root: PathBuf,
+    pub memory_root: PathBuf,
+    pub snapshots_root: PathBuf,
+    pub screenshots_root: PathBuf,
     pub approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
     pub cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pub steers: Arc<Mutex<HashMap<String, Vec<String>>>>,
     pub terminals: TerminalManager,
+    pub processes: ProcessManager,
+    pub permissions: PermissionStore,
 }
 
 impl AppState {
     pub fn cancel_approvals_for_task(&self, task_id: &str) {
-        let mut guard = self.approvals.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, pending| pending.task_id != task_id);
+        let remaining = {
+            let mut guard = self.approvals.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, pending| pending.task_id != task_id);
+            guard.len()
+        };
+        crate::notify::sync_badge(remaining);
     }
 
     /// Drops pending approvals for a task and returns their ids so callers can notify the UI.
@@ -42,6 +63,9 @@ impl AppState {
             .map(|(id, _)| id.clone())
             .collect();
         guard.retain(|_, pending| pending.task_id != task_id);
+        let remaining = guard.len();
+        drop(guard);
+        crate::notify::sync_badge(remaining);
         ids
     }
 
@@ -68,17 +92,44 @@ impl AppState {
         }
     }
 
-    pub fn respond_approval(&self, approval_id: &str, allow: bool) -> Result<(), String> {
+    pub fn push_steer(&self, task_id: &str, content: String) {
+        let mut guard = self.steers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(task_id.to_string()).or_default().push(content);
+    }
+
+    pub fn take_steers(&self, task_id: &str) -> Vec<String> {
+        let mut guard = self.steers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(task_id).unwrap_or_default()
+    }
+
+    pub fn clear_steers(&self, task_id: &str) {
+        let mut guard = self.steers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(task_id);
+    }
+
+    pub fn respond_approval(
+        &self,
+        approval_id: &str,
+        allow: bool,
+        remember: Option<&str>,
+    ) -> Result<(), String> {
         let pending = {
             let mut guard = self.approvals.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(approval_id)
+            let pending = guard.remove(approval_id);
+            let remaining = guard.len();
+            drop(guard);
+            crate::notify::sync_badge(remaining);
+            pending
         };
         let Some(pending) = pending else {
             return Err("审批请求已失效（可能已被处理或任务已结束）".to_string());
         };
         pending
             .sender
-            .send(allow)
+            .send(ApprovalReply {
+                allow,
+                remember: remember.map(str::to_string),
+            })
             .map_err(|_| "任务已结束，审批未送达".to_string())
     }
 }

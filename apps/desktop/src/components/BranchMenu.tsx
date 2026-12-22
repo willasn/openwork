@@ -126,7 +126,7 @@ export function BranchMenu({ workspace }: { workspace: Workspace }) {
               onChange={(event) => setQuery(event.target.value)}
               placeholder="搜索分支"
               aria-label="搜索分支"
-              className="w-full rounded-xl border border-transparent bg-canvas py-1.5 pl-8 pr-2.5 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-line-strong/60 focus:bg-white"
+              className="w-full rounded-xl border border-transparent bg-canvas py-1.5 pl-8 pr-2.5 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-line-strong/60 focus:bg-surface"
             />
           </div>
           <div className="px-2 pb-1 pt-2.5 text-[11.5px] font-semibold text-muted">本地分支</div>

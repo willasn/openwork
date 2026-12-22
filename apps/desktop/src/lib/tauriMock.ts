@@ -8,12 +8,15 @@ import type {
   Bootstrap,
   CreateWorkspaceInput,
   FetchModelsInput,
+  FileChange,
   GitBranchInfo,
+  HistoryStats,
   Message,
   ModelConfig,
   ModelProvider,
   ModelProviderInput,
   PublicSettings,
+  RulesState,
   SearchHit,
   SendMessageResult,
   Session,
@@ -78,6 +81,14 @@ const TOOLS: ToolInfo[] = [
   { name: "file_list", description: "列出工作区内的目录与文件" },
   { name: "file_read", description: "读取工作区内的文本文件" },
   { name: "file_write", description: "写入或创建文本文件" },
+  { name: "edit", description: "按精确片段替换修改已有文本文件" },
+  { name: "file_move", description: "移动或重命名文件与目录" },
+  { name: "file_copy", description: "复制文件与目录" },
+  { name: "file_delete", description: "删除文件或目录（需审批）" },
+  { name: "file_mkdir", description: "创建目录" },
+  { name: "grep", description: "按正则表达式搜索工作区文本内容" },
+  { name: "glob", description: "按通配符查找工作区文件路径" },
+  { name: "explore", description: "子代理只读调查并返回结论" },
   { name: "terminal_run", description: "在工作区运行终端命令（需审批）" },
   { name: "web_search", description: "联网搜索网页并返回摘要与来源链接" },
   { name: "web_fetch", description: "读取网页正文并转换为 Markdown" },
@@ -85,6 +96,40 @@ const TOOLS: ToolInfo[] = [
 
 function offsetIso(seconds: number): string {
   return new Date(Date.parse(NOW) + seconds * 1000).toISOString();
+}
+
+function mockRulesState(provider: string): RulesState {
+  return {
+    provider,
+    providers: [
+      { id: "openwork", label: "OpenWork", directory: ".openwork/rules" },
+      { id: "trae", label: "Trae", directory: ".trae/rules" },
+      { id: "qoder", label: "Qoder", directory: ".qoder/rules" },
+      { id: "opencode", label: "OpenCode", directory: ".opencode/rules" },
+      { id: "codebuddy", label: "CodeBuddy", directory: ".codebuddy/rules/project-rules" },
+      { id: "claude", label: "Claude Code", directory: ".claude/rules" },
+      { id: "dsh", label: "DSH", directory: ".dsh/rules" },
+    ],
+    detected: [],
+    rules: [],
+    memory: [
+      {
+        scope: "user",
+        rootLabel: null,
+        path: "/mock/memory/USER.md",
+        content: "",
+        enabled: true,
+      },
+      {
+        scope: "project",
+        rootLabel: "workspace",
+        path: "/mock/workspace/.openwork/MEMORY.md",
+        content: "",
+        enabled: true,
+      },
+    ],
+    manualRules: [],
+  };
 }
 
 function createInitialState(): MockState {
@@ -139,6 +184,7 @@ function createInitialState(): MockState {
         taskId: "t-1",
         role: "assistant",
         content: "我先看一下工作区里的资料。",
+        reasoning: "先列出工作区目录，再读取关键文件确认内容，最后给出摘要。",
         toolCalls: [
           {
             id: "call_list",
@@ -286,11 +332,12 @@ function createInitialState(): MockState {
       activeProviderId: "mp-1",
       hasApiKey: true,
       apiKeyHint: "••••mock",
-      maxIterations: 12,
       approvalMode: "ask",
+      theme: "light",
       webSearchEnabled: false,
       webSearchProvider: "exa",
       webSearchApiKeyHints: {},
+      computerControlEnabled: false,
       configured: true,
     },
     sessions: [session1, session2],
@@ -309,6 +356,7 @@ function createInitialState(): MockState {
           cachedTokens: 1200,
           reasoningTokens: 0,
           generationMs: 500,
+          firstTokenMs: 180,
           createdAt: offsetIso(-3500),
           finishedAt: offsetIso(-3400),
           steps,
@@ -457,6 +505,18 @@ export function installTauriMock(): void {
     timers.push(
       window.setTimeout(() => {
         void emitAgentEvent({
+          type: "assistantReasoningDelta",
+          sessionId,
+          taskId: task.id,
+          messageId: assistantMessageId,
+          delta: "先整理回复要点。",
+        });
+      }, 60),
+    );
+
+    timers.push(
+      window.setTimeout(() => {
+        void emitAgentEvent({
           type: "assistantDelta",
           sessionId,
           taskId: task.id,
@@ -489,6 +549,7 @@ export function installTauriMock(): void {
           taskId: task.id,
           role: "assistant",
           content: fullReply,
+          reasoning: "先整理回复要点。",
           createdAt: now,
         };
         (state.messages[sessionId] ??= []).push(assistantMessage);
@@ -501,6 +562,7 @@ export function installTauriMock(): void {
           cachedTokens: 900,
           reasoningTokens: 0,
           generationMs: 500,
+          firstTokenMs: 180,
         };
         saveTask(finishedTask);
         const updatedSession = { ...session, updatedAt: now };
@@ -562,6 +624,23 @@ export function installTauriMock(): void {
 
   const str = (value: unknown): string => (typeof value === "string" ? value : "");
 
+  const textBytes = (value: string) => new TextEncoder().encode(value).length;
+  const historyStats = (): HistoryStats => {
+    let count = 0;
+    let bytes = 0;
+    for (const session of state.sessions) {
+      if (session.contextSummary) bytes += textBytes(session.contextSummary);
+      for (const message of state.messages[session.id] ?? []) {
+        count += 1;
+        bytes += textBytes(message.content);
+        if (message.reasoning) bytes += textBytes(message.reasoning);
+        if (message.toolCalls?.length) bytes += textBytes(JSON.stringify(message.toolCalls));
+        if (message.attachments?.length) bytes += textBytes(JSON.stringify(message.attachments));
+      }
+    }
+    return { count, bytes };
+  };
+
   const handleCommand = (cmd: string, args: Record<string, unknown>): unknown => {
     switch (cmd) {
       case "get_bootstrap": {
@@ -573,6 +652,7 @@ export function installTauriMock(): void {
           settings: { ...state.settings },
           tools: TOOLS,
           skills: [],
+          manualRules: [],
         };
         return bootstrap;
       }
@@ -608,6 +688,7 @@ export function installTauriMock(): void {
           tasks: state.tasks[sessionId] ?? [],
           artifacts: state.artifacts[sessionId] ?? [],
           audit: state.audit[sessionId] ?? [],
+          fileChanges: [],
         };
         return detail;
       }
@@ -637,6 +718,36 @@ export function installTauriMock(): void {
         delete state.artifacts[sessionId];
         delete state.audit[sessionId];
         return null;
+      }
+      case "get_history_stats":
+        return historyStats();
+      case "clear_history": {
+        const running = Object.values(state.tasks).some((tasks) =>
+          tasks.some((task) => task.status === "running" || task.status === "waiting_approval"),
+        );
+        if (running) throw new Error("还有任务正在运行，请等待完成后再清理历史");
+        state.sessions = [];
+        state.messages = {};
+        state.tasks = {};
+        state.artifacts = {};
+        state.audit = {};
+        return historyStats();
+      }
+      case "revert_task_files":
+      case "revert_file_change": {
+        const taskId = str(args.taskId);
+        const path = str(args.path);
+        let remaining: FileChange[] = [];
+        for (const sessionId of Object.keys(state.tasks)) {
+          const task = (state.tasks[sessionId] ?? []).find((item) => item.id === taskId);
+          if (!task) continue;
+          const current = task.fileChanges ?? [];
+          const next =
+            args.path && path ? current.filter((item) => item.path !== path) : [];
+          task.fileChanges = next;
+          remaining = next;
+        }
+        return remaining;
       }
       case "compress_session": {
         const sessionId = str(args.sessionId);
@@ -709,6 +820,26 @@ export function installTauriMock(): void {
 
         const result: SendMessageResult = { session: updatedSession, message: userMessage, task };
         return result;
+      }
+      case "steer_message": {
+        const sessionId = str(args.sessionId);
+        const content = str(args.content).trim();
+        const running = (state.tasks[sessionId] ?? []).find(
+          (task) => task.status === "running" || task.status === "waiting_approval",
+        );
+        if (!running) throw new Error("当前没有运行中的任务");
+        const messages = (state.messages[sessionId] ??= []);
+        const message: Message = {
+          seq: messages.length + 1,
+          id: nextId("m"),
+          sessionId,
+          role: "user",
+          content,
+          createdAt: new Date().toISOString(),
+        };
+        messages.push(message);
+        void emitAgentEvent({ type: "messageCreated", message });
+        return true;
       }
       case "cancel_task": {
         const taskId = str(args.taskId);
@@ -834,11 +965,13 @@ export function installTauriMock(): void {
         }
         state.settings = {
           ...state.settings,
-          maxIterations: input.maxIterations ?? state.settings.maxIterations,
           approvalMode: input.approvalMode ?? state.settings.approvalMode,
+          theme: input.theme ?? state.settings.theme,
           webSearchEnabled: input.webSearchEnabled ?? state.settings.webSearchEnabled,
           webSearchProvider: provider,
           webSearchApiKeyHints: hints,
+          computerControlEnabled:
+            input.computerControlEnabled ?? state.settings.computerControlEnabled,
         };
         return { ...state.settings };
       }
@@ -885,6 +1018,28 @@ export function installTauriMock(): void {
         return null;
       case "import_skills":
         return { imported: [], skipped: [], errors: [] };
+      case "get_rules_state":
+      case "set_rule_enabled":
+      case "save_rule":
+      case "delete_rule":
+      case "save_memory": {
+        const workspaceId = str(args.workspaceId) || state.activeWorkspaceId;
+        const workspace = state.workspaces.find((item) => item.id === workspaceId);
+        return mockRulesState(workspace?.ruleProvider || "openwork");
+      }
+      case "set_rule_provider": {
+        const workspaceId = str(args.workspaceId);
+        const provider = str(args.provider) || "openwork";
+        const workspace = state.workspaces.find((item) => item.id === workspaceId);
+        if (!workspace) throw new Error("工作区不存在");
+        const updated: Workspace = { ...workspace, ruleProvider: provider };
+        state.workspaces = state.workspaces.map((item) =>
+          item.id === workspaceId ? updated : item,
+        );
+        return mockRulesState(provider);
+      }
+      case "open_rules_dir":
+        return null;
       case "verify_model_provider": {
         const input = (args.input ?? {}) as VerifyModelProviderInput;
         const baseUrl = str(input.baseUrl).trim().replace(/\/+$/, "");
@@ -911,6 +1066,9 @@ export function installTauriMock(): void {
         }
         if (str(input.providerId) === "fail" || baseUrl.includes("invalid")) {
           throw new Error("获取模型列表失败（HTTP 404）：模型列表接口不可用");
+        }
+        if (baseUrl.includes("deepseek.com")) {
+          return ["deepseek-flash", "deepseek-v4-pro"];
         }
         return input.apiType === "anthropic_messages"
           ? ["claude-haiku-4-5", "claude-opus-4-1", "claude-sonnet-4-5"]
@@ -1035,6 +1193,7 @@ export function installTauriMock(): void {
           icon: str(input.icon) || "folder",
           color: str(input.color) || "#1b5c4b",
           pinned: false,
+          ruleProvider: "openwork",
           createdAt: now,
           updatedAt: now,
         };
@@ -1151,6 +1310,36 @@ export function installTauriMock(): void {
         return state.artifacts[str(args.sessionId)] ?? [];
       case "list_tasks":
         return state.tasks[str(args.sessionId)] ?? [];
+      case "list_agent_processes":
+        return [];
+      case "stop_agent_process":
+        return null;
+      case "get_runtime_environment":
+        return {
+          os: "macos",
+          arch: "aarch64",
+          shell: "/bin/zsh",
+          node: "v24.22.1",
+          python: {
+            program: "python3",
+            version: "Python 3.12.4",
+            libraries: ["python-docx", "openpyxl", "python-pptx"],
+            missingLibraries: ["pymupdf"],
+          },
+          git: "git version 2.51.0",
+        };
+      case "clipboard_write":
+        return null;
+      case "get_permissions":
+        return {
+          version: 1,
+          mode: "auto",
+          tools: { file_delete: "ask" },
+          commandRules: [],
+          pathRules: [],
+        };
+      case "save_permissions":
+        return args.config;
       case "list_audit":
         return state.audit[str(args.sessionId)] ?? [];
       case "list_workspace_dir": {

@@ -4,7 +4,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ComponentType,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
@@ -13,34 +12,34 @@ import {
   Ban,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   Coins,
-  FilePlus,
-  FileText,
-  FolderSearch,
-  Globe,
   Loader2,
+  RotateCcw,
   ShieldAlert,
-  Terminal,
-  Wrench,
   XCircle,
+  Zap,
 } from "lucide-react";
 import type { Message, Task, TaskStep } from "../lib/types";
 import {
   cn,
-  formatClock,
+  formatDuration,
+  formatFullDateTime,
   formatRunDuration,
   formatTokenCount,
+  formatTokenSpeed,
+  isTaskActive,
   toolLabel,
 } from "../lib/utils";
+import { useAppStore } from "../store/useAppStore";
 import { LogoMark } from "./Brand";
 import { Markdown } from "./Markdown";
-
-type IconType = ComponentType<{ className?: string; strokeWidth?: number }>;
 
 interface StreamingInfo {
   taskId: string;
   messageId: string;
   content: string;
+  reasoning: string;
 }
 
 interface AssistantTurn {
@@ -57,35 +56,61 @@ type Turn =
 
 type TimelineSegment =
   | { kind: "text"; key: string; content: string; streaming?: boolean }
+  | { kind: "reasoning"; key: string; content: string; streaming?: boolean }
   | { kind: "step"; key: string; step: TaskStep };
 
 function UserMessage({ message }: { message: Message }) {
+  const createdAt = formatFullDateTime(message.createdAt);
   return (
-    <div className="flex animate-fade-up justify-end">
+    <div className="flex animate-fade-up flex-col items-end gap-1">
       <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md border border-brand/10 bg-brand-soft px-4 py-3 text-[14px] leading-[1.7] text-ink shadow-[0_1px_1px_rgba(27,92,75,0.04)]">
         {message.content}
       </div>
+      {createdAt && <span className="text-[12px] text-faint tabular-nums">{createdAt}</span>}
     </div>
   );
 }
 
-function stepIcon(name: string): IconType {
-  switch (name) {
-    case "file_list":
-      return FolderSearch;
-    case "file_read":
-      return FileText;
-    case "file_write":
-      return FilePlus;
-    case "terminal_run":
-      return Terminal;
-    case "web_search":
-      return Globe;
-    case "web_fetch":
-      return FileText;
-    default:
-      return Wrench;
-  }
+interface TurnMark {
+  key: string;
+  content: string;
+}
+
+function TurnRail({ marks, onJump }: { marks: TurnMark[]; onJump: (key: string) => void }) {
+  const [hovered, setHovered] = useState<number | null>(null);
+  const active = hovered === null ? null : (marks[hovered] ?? null);
+  return (
+    <div className="pointer-events-none absolute right-4 top-1/2 z-10 -translate-y-1/2">
+      <div
+        className="pointer-events-auto relative flex flex-col items-end gap-1.5 py-1"
+        onMouseLeave={() => setHovered(null)}
+      >
+        {marks.map((mark, index) => (
+          <button
+            key={mark.key}
+            type="button"
+            aria-label={`定位到第 ${index + 1} 轮对话`}
+            onMouseEnter={() => setHovered(index)}
+            onClick={() => {
+              setHovered(null);
+              onJump(mark.key);
+            }}
+            className={cn(
+              "h-[2px] rounded-full transition-all duration-150",
+              hovered === index ? "w-4 bg-ink/60" : "w-2.5 bg-line-strong hover:bg-ink/40",
+            )}
+          />
+        ))}
+        {active && (
+          <div className="pointer-events-none absolute right-full top-1/2 mr-3 w-[280px] -translate-y-1/2 rounded-xl border border-line bg-surface p-3.5 shadow-[0_20px_50px_-24px_rgba(20,18,14,0.45)]">
+            <div className="scroll-thin max-h-[min(300px,45vh)] overflow-y-auto whitespace-pre-wrap break-words text-[12.5px] leading-[1.7] text-ink-soft">
+              {active.content}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function stepStatusMeta(status: string): {
@@ -146,7 +171,6 @@ function parseArguments(raw: string | undefined): Record<string, unknown> | null
 }
 
 function ProcessStep({ step }: { step: TaskStep }) {
-  const Icon = stepIcon(step.name);
   const status = stepStatusMeta(step.status);
   const detail = step.detail ?? {};
   const command = typeof detail.command === "string" ? detail.command : "";
@@ -167,26 +191,26 @@ function ProcessStep({ step }: { step: TaskStep }) {
             : "";
   const expandable = Boolean(output || reason) || (step.name === "terminal_run" && Boolean(command));
   const [open, setOpen] = useState(step.status === "failed" || step.status === "waiting_approval");
+  const showLabel =
+    step.status === "running" ||
+    step.status === "waiting_approval" ||
+    step.status === "failed" ||
+    step.status === "denied";
 
   return (
     <div
       className={cn(
-        "overflow-hidden rounded-xl border transition",
-        step.status === "failed"
-          ? "border-danger/20 bg-danger-soft/25"
-          : step.status === "waiting_approval"
-            ? "border-amber/25 bg-amber-soft/30"
-            : "border-line/70 bg-panel/70",
-        open && "bg-white/80",
+        "rounded-lg transition",
+        step.status === "failed" && "bg-danger-soft/40",
+        step.status === "waiting_approval" && "bg-amber-soft/50",
+        open && expandable && "bg-surface/80 ring-1 ring-line/60",
       )}
     >
-      <div className="flex items-center gap-2 px-2.5 py-1.5">
-        <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-white text-muted ring-1 ring-line/80">
-          <Icon className="size-3" strokeWidth={1.8} />
+      <div className="flex items-center gap-2 px-2 py-1.5">
+        <span className={cn("flex size-3.5 shrink-0 items-center justify-center", status.tone)}>
+          {status.icon}
         </span>
-        <span className="shrink-0 text-[12px] font-medium text-ink-soft">
-          {toolLabel(step.name)}
-        </span>
+        <span className="shrink-0 text-[12px] text-ink-soft">{toolLabel(step.name)}</span>
         {target ? (
           <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted" title={target}>
             {target}
@@ -194,10 +218,9 @@ function ProcessStep({ step }: { step: TaskStep }) {
         ) : (
           <span className="flex-1" />
         )}
-        <span className={cn("inline-flex shrink-0 items-center gap-1 text-[11px]", status.tone)}>
-          {status.icon}
-          {status.label}
-        </span>
+        {showLabel && (
+          <span className={cn("shrink-0 text-[11px]", status.tone)}>{status.label}</span>
+        )}
         {expandable && (
           <button
             type="button"
@@ -215,9 +238,9 @@ function ProcessStep({ step }: { step: TaskStep }) {
         )}
       </div>
       {open && expandable && (
-        <div className="space-y-1.5 border-t border-line/60 px-2.5 py-2">
+        <div className="space-y-1.5 border-t border-line/60 px-2 py-1.5">
           {step.name === "terminal_run" && command && (
-            <code className="block break-all rounded-lg border border-line/70 bg-[#f4f1eb] px-2.5 py-1.5 font-mono text-[10.5px] leading-[1.6] text-ink-soft">
+            <code className="block break-all rounded-lg border border-line/70 bg-canvas px-2.5 py-1.5 font-mono text-[10.5px] leading-[1.6] text-ink-soft">
               {command}
             </code>
           )}
@@ -225,9 +248,185 @@ function ProcessStep({ step }: { step: TaskStep }) {
             <div className="text-[11px] leading-[1.55] text-muted">目的：{reason}</div>
           )}
           {output && (
-            <pre className="scroll-thin max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-[10.5px] leading-[1.6] text-muted">
+            <pre className="scroll-thin max-h-44 overflow-auto whitespace-pre-wrap break-words font-mono text-[10.5px] leading-[1.6] text-muted">
               {output}
             </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ProcessNote({ content }: { content: string }) {
+  return (
+    <div className="px-2 py-1.5">
+      <Markdown content={content} className="markdown-compact" />
+    </div>
+  );
+}
+
+function ReasoningNote({ content, thinking }: { content: string; thinking: boolean }) {
+  const [open, setOpen] = useState(false);
+  const preview = useMemo(() => {
+    const line = content
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .find(Boolean);
+    return (line ?? content).replace(/\s+/g, " ");
+  }, [content]);
+
+  return (
+    <div className={cn("rounded-lg transition", open && "bg-surface/80 ring-1 ring-line/60")}>
+      <div className="flex items-center gap-2 px-2 py-1.5">
+        <span
+          className={cn(
+            "flex size-3.5 shrink-0 items-center justify-center",
+            thinking ? "text-brand" : "text-muted",
+          )}
+        >
+          {thinking ? (
+            <Loader2 className="size-2.5 animate-spin" strokeWidth={2.2} />
+          ) : (
+            <CheckCircle2 className="size-2.5 text-brand" strokeWidth={2.1} />
+          )}
+        </span>
+        <span className="shrink-0 text-[12px] text-ink-soft">
+          {thinking ? "思考中" : "已思考"}
+        </span>
+        {open ? (
+          <span className="flex-1" />
+        ) : (
+          <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted" title={preview}>
+            {preview}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={() => setOpen((value) => !value)}
+          aria-label={open ? "收起思考过程" : "展开思考过程"}
+          aria-expanded={open}
+          title={open ? "收起思考过程" : "展开思考过程"}
+          className="-mr-1 flex size-5 shrink-0 items-center justify-center rounded-md text-faint transition hover:bg-canvas hover:text-ink"
+        >
+          <ChevronDown
+            className={cn("size-3 transition-transform", open && "rotate-180")}
+            strokeWidth={2}
+          />
+        </button>
+      </div>
+      {open && (
+        <div className="border-t border-line/60 px-2 py-1.5">
+          <div className="scroll-thin max-h-56 overflow-y-auto whitespace-pre-wrap break-words text-[11px] leading-[1.65] text-muted">
+            {content}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function formatElapsed(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return minutes > 0 ? `${minutes}分${seconds}秒` : `${seconds}秒`;
+}
+
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+interface ProcessBoxProps {
+  items: TimelineSegment[];
+  task: Task | null;
+  active: boolean;
+}
+
+function ProcessBox({ items, task, active }: ProcessBoxProps) {
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? active;
+  const now = useNow(active);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const stickToBottom = useRef(true);
+
+  const toolCount = items.reduce((count, item) => count + (item.kind === "step" ? 1 : 0), 0);
+  const hasReasoning = items.some((item) => item.kind === "reasoning");
+  const waiting = task?.status === "waiting_approval";
+  const startedAt = task?.createdAt ? Date.parse(task.createdAt) : NaN;
+  const elapsed = active && Number.isFinite(startedAt) ? formatElapsed(now - startedAt) : "";
+  const title = active
+    ? waiting
+      ? "等待确认"
+      : "正在执行中"
+    : toolCount > 0
+      ? `执行工具 ${toolCount} 次`
+      : hasReasoning
+        ? "已思考"
+        : "执行过程";
+
+  useEffect(() => {
+    if (!open || !active) return;
+    const element = bodyRef.current;
+    if (!element || !stickToBottom.current) return;
+    element.scrollTop = element.scrollHeight;
+  }, [open, active, items]);
+
+  useEffect(() => {
+    if (open) stickToBottom.current = true;
+  }, [open]);
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-line/70 bg-panel/60">
+      <button
+        type="button"
+        onClick={() => setUserOpen((value) => !(value ?? active))}
+        aria-expanded={open}
+        title={open ? "收起执行过程" : "展开执行过程"}
+        className="flex w-full items-center gap-2 px-2.5 py-2 text-left transition hover:bg-panel"
+      >
+        <ChevronRight
+          className={cn("size-3.5 shrink-0 text-faint transition-transform", open && "rotate-90")}
+          strokeWidth={2}
+        />
+        {active && (
+          <Loader2 className="size-3 shrink-0 animate-spin text-brand" strokeWidth={2.2} />
+        )}
+        <span className={cn("text-[12px] font-medium", active ? "text-ink-soft" : "text-muted")}>
+          {title}
+        </span>
+        {elapsed && <span className="text-[11.5px] tabular-nums text-faint">· {elapsed}</span>}
+      </button>
+      {open && (
+        <div
+          ref={bodyRef}
+          onScroll={() => {
+            const element = bodyRef.current;
+            if (!element) return;
+            stickToBottom.current =
+              element.scrollHeight - element.scrollTop - element.clientHeight < 24;
+          }}
+          className="scroll-thin max-h-[240px] overflow-y-auto border-t border-line/60 px-1 py-1"
+        >
+          {items.map((item, index) =>
+            item.kind === "text" ? (
+              <ProcessNote key={item.key} content={item.content} />
+            ) : item.kind === "reasoning" ? (
+              <ReasoningNote
+                key={item.key}
+                content={item.content}
+                thinking={active && item.streaming === true && index === items.length - 1}
+              />
+            ) : (
+              <ProcessStep key={item.key} step={item.step} />
+            ),
           )}
         </div>
       )}
@@ -315,6 +514,7 @@ function buildTimeline(
   steps: TaskStep[],
   live: boolean,
   streamingContent: string,
+  streamingReasoning: string,
 ): TimelineSegment[] {
   const segments: TimelineSegment[] = [];
   const pending = [...steps];
@@ -325,6 +525,13 @@ function buildTimeline(
   };
 
   for (const message of turn.messages) {
+    if (message.reasoning && message.reasoning.trim().length > 0) {
+      segments.push({
+        kind: "reasoning",
+        key: `reasoning-${message.id}`,
+        content: message.reasoning,
+      });
+    }
     if (message.content.trim().length > 0) {
       segments.push({ kind: "text", key: `text-${message.id}`, content: message.content });
     }
@@ -356,6 +563,14 @@ function buildTimeline(
   }
   for (const step of pending) {
     segments.push({ kind: "step", key: step.id, step });
+  }
+  if (live && streamingReasoning.trim().length > 0) {
+    segments.push({
+      kind: "reasoning",
+      key: `stream-reasoning-${turn.key}`,
+      content: streamingReasoning,
+      streaming: true,
+    });
   }
   if (live && streamingContent.trim().length > 0) {
     segments.push({
@@ -505,9 +720,17 @@ function TaskOutcome({ task, className }: { task: Task; className?: string }) {
     ? Date.parse(task.finishedAt) - Date.parse(task.createdAt)
     : NaN;
   const duration = formatRunDuration(durationMs);
-  const toolCount = task.steps.length;
   const model = task.model?.trim() ?? "";
   const hasTokens = (task.inputTokens ?? 0) + (task.outputTokens ?? 0) > 0;
+  const speed =
+    (task.outputTokens ?? 0) > 0 && (task.generationMs ?? 0) > 0
+      ? formatTokenSpeed(((task.outputTokens ?? 0) * 1000) / (task.generationMs ?? 0))
+      : "";
+  const firstTokenLatency = task.firstTokenMs ?? 0;
+  const speedTitle =
+    firstTokenLatency > 0
+      ? `输出速度\n首字延迟 ${formatDuration(firstTokenLatency)}`
+      : "输出速度";
   return (
     <div
       className={cn(
@@ -532,12 +755,6 @@ function TaskOutcome({ task, className }: { task: Task; className?: string }) {
           <span>用时 {duration}</span>
         </>
       )}
-      {toolCount > 0 && (
-        <>
-          <span aria-hidden="true">·</span>
-          <span>工具调用 {toolCount} 次</span>
-        </>
-      )}
       {model && (
         <>
           <span aria-hidden="true">·</span>
@@ -552,6 +769,18 @@ function TaskOutcome({ task, className }: { task: Task; className?: string }) {
           <TokenStats task={task} />
         </>
       )}
+      {speed && (
+        <>
+          <span aria-hidden="true">·</span>
+          <span
+            className="inline-flex items-center gap-1 tabular-nums"
+            title={speedTitle}
+          >
+            <Zap className="size-3" strokeWidth={1.8} />
+            {speed}
+          </span>
+        </>
+      )}
     </div>
   );
 }
@@ -561,6 +790,7 @@ interface AssistantMessageProps {
   task: Task | null;
   live: boolean;
   streamingContent: string;
+  streamingReasoning: string;
 }
 
 const AssistantMessage = memo(function AssistantMessage({
@@ -568,16 +798,21 @@ const AssistantMessage = memo(function AssistantMessage({
   task,
   live,
   streamingContent,
+  streamingReasoning,
 }: AssistantMessageProps) {
   const steps = task?.steps ?? EMPTY_STEPS;
   const segments = useMemo(
-    () => buildTimeline(turn, steps, live, streamingContent),
-    [turn, steps, live, streamingContent],
+    () => buildTimeline(turn, steps, live, streamingContent, streamingReasoning),
+    [turn, steps, live, streamingContent, streamingReasoning],
   );
+  const active = task ? isTaskActive(task) : live;
+  const lastSegment = segments[segments.length - 1];
+  const conclusion = lastSegment?.kind === "text" ? lastSegment : null;
+  const processItems = conclusion ? segments.slice(0, -1) : segments;
+  const showProcess = processItems.length > 0;
+  const showThinking = active && !conclusion && !showProcess;
   const createdAt = turn.createdAt || task?.createdAt || "";
-  const showThinking =
-    live && !segments.some((segment) => segment.kind === "text" && segment.streaming);
-  const hasBody = segments.length > 0 || showThinking;
+  const hasBody = showProcess || Boolean(conclusion) || showThinking;
 
   return (
     <div className="flex animate-fade-up gap-3.5">
@@ -588,45 +823,95 @@ const AssistantMessage = memo(function AssistantMessage({
         {(live || hasBody) && (
           <div className="mb-2 flex items-center gap-2 text-[12px]">
             <span className="font-semibold text-ink">OpenWork</span>
-            {createdAt && <span className="text-faint">{formatClock(createdAt)}</span>}
+            {createdAt && (
+              <span className="tabular-nums text-faint">{formatFullDateTime(createdAt)}</span>
+            )}
             {live && <span className="text-faint">正在回复</span>}
           </div>
         )}
         {hasBody && (
           <div className="space-y-3">
-            {segments.map((segment) =>
-              segment.kind === "text" ? (
-                <div key={segment.key} className={cn(segment.streaming && "streaming-caret")}>
-                  <Markdown content={segment.content} />
-                </div>
-              ) : (
-                <ProcessStep key={segment.key} step={segment.step} />
-              ),
+            {showProcess && <ProcessBox items={processItems} task={task} active={active} />}
+            {conclusion && (
+              <div className={cn(conclusion.streaming && "streaming-caret")}>
+                <Markdown content={conclusion.content} />
+              </div>
             )}
             {showThinking && <ThinkingIndicator />}
           </div>
         )}
         {task && <TaskOutcome task={task} className={hasBody ? "mt-3" : undefined} />}
+        {task &&
+          !active &&
+          task.fileChanges?.some((file) => file.reversible !== false) && (
+            <div>
+              <RevertTaskFilesButton taskId={task.id} />
+            </div>
+          )}
       </div>
     </div>
   );
 });
 
-function FailedTaskCard({ error }: { error: string }) {
+function RevertTaskFilesButton({ taskId }: { taskId: string }) {
+  const revertTaskFiles = useAppStore((state) => state.revertTaskFiles);
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={async () => {
+        setBusy(true);
+        try {
+          await revertTaskFiles(taskId);
+        } finally {
+          setBusy(false);
+        }
+      }}
+      className="mt-2 inline-flex items-center gap-1 rounded-md text-[11.5px] text-faint transition hover:text-ink disabled:opacity-60"
+    >
+      <RotateCcw className="size-3" strokeWidth={1.8} />
+      {busy ? "正在撤销…" : "撤销本次文件修改"}
+    </button>
+  );
+}
+
+function FailedTaskCard({ task }: { task: Task }) {
+  const resumeTask = useAppStore((state) => state.resumeTask);
+  const [resuming, setResuming] = useState(false);
+  const error = task.error ?? "任务执行被中断";
   const configHint = /模型|HTTP|连接|API|响应|超时/i.test(error);
   return (
     <div className="flex animate-fade-up items-start gap-3 rounded-2xl border border-danger/15 bg-danger-soft/70 px-4 py-3.5">
       <AlertCircle className="mt-0.5 size-4 shrink-0 text-danger" strokeWidth={2} />
       <div className="min-w-0">
-        <div className="text-[13px] font-semibold text-danger">这次任务没有完成</div>
-        <div className="mt-1 whitespace-pre-wrap break-words text-[12.5px] leading-[1.7] text-[#7f3a28]">
+        <div className="text-[13px] font-semibold text-danger">
+          {task.status === "interrupted" ? "上次任务被中断" : "这次任务没有完成"}
+        </div>
+        <div className="mt-1 whitespace-pre-wrap break-words text-[12.5px] leading-[1.7] text-danger">
           {error}
         </div>
         {configHint && (
-          <div className="mt-1.5 text-[11.5px] leading-[1.6] text-[#95604f]">
+          <div className="mt-1.5 text-[11.5px] leading-[1.6] text-danger/75">
             可以在左下角设置里检查模型配置，然后重新发送。
           </div>
         )}
+        <button
+          type="button"
+          disabled={resuming}
+          onClick={async () => {
+            setResuming(true);
+            try {
+              await resumeTask(task.id);
+            } finally {
+              setResuming(false);
+            }
+          }}
+          className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
+        >
+          <RotateCcw className="size-3" strokeWidth={1.8} />
+          {resuming ? "正在继续…" : "继续运行"}
+        </button>
       </div>
     </div>
   );
@@ -672,10 +957,41 @@ export function MessageList({
     };
     return { list: [...baseTurns, liveTurn], liveKey: liveTurn.key };
   }, [baseTurns, messages, streaming]);
-  const failedError =
-    latestTask?.status === "failed" && latestTask.error ? latestTask.error : null;
+  const failedTask =
+    latestTask &&
+    (latestTask.status === "failed" || latestTask.status === "interrupted")
+      ? latestTask
+      : null;
+  const failedError = failedTask ? (failedTask.error ?? "任务未完成") : null;
   const showEmpty = !loading && turns.list.length === 0 && !failedError;
   const taskById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
+  const turnMarks = useMemo<TurnMark[]>(
+    () =>
+      turns.list
+        .filter((turn): turn is Extract<Turn, { kind: "user" }> => turn.kind === "user")
+        .map((turn) => ({ key: turn.key, content: turn.message.content })),
+    [turns.list],
+  );
+  const totalContentLength = useMemo(
+    () =>
+      turns.list.reduce((sum, turn) => {
+        if (turn.kind === "user") return sum + turn.message.content.length;
+        return sum + turn.messages.reduce((acc, message) => acc + message.content.length, 0);
+      }, 0),
+    [turns.list],
+  );
+  const showTurnRail =
+    !loading && turnMarks.length > 0 && (turnMarks.length > 3 || totalContentLength > 1000);
+  const jumpToTurn = (key: string) => {
+    const container = scrollRef.current;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(
+      `[data-turn-key="${CSS.escape(key)}"]`,
+    );
+    if (!target) return;
+    stickToBottom.current = false;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
 
   useEffect(() => {
     stickToBottom.current = true;
@@ -691,6 +1007,7 @@ export function MessageList({
     turns.list,
     tasks,
     streaming?.content,
+    streaming?.reasoning,
     streaming?.messageId,
     failedError,
     loading,
@@ -698,41 +1015,49 @@ export function MessageList({
   ]);
 
   return (
-    <div
-      ref={scrollRef}
-      onScroll={() => {
-        const element = scrollRef.current;
-        if (!element) return;
-        stickToBottom.current =
-          element.scrollHeight - element.scrollTop - element.clientHeight < 110;
-      }}
-      className="scroll-thin min-h-0 flex-1 overflow-y-auto"
-    >
-      {loading ? (
-        <div className="flex h-full items-center justify-center gap-2.5 text-[12.5px] text-muted">
-          <Loader2 className="size-4 animate-spin" strokeWidth={2} />
-          正在载入任务…
-        </div>
-      ) : showEmpty ? null : (
-        <div className="mx-auto w-full max-w-[800px] space-y-7 px-7 pb-8 pt-7">
-          {turns.list.map((turn) => {
-            if (turn.kind === "user") {
-              return <UserMessage key={turn.key} message={turn.message} />;
-            }
-            const live = turns.liveKey === turn.key;
-            return (
-              <AssistantMessage
-                key={turn.key}
-                turn={turn}
-                task={turn.taskId ? (taskById.get(turn.taskId) ?? null) : null}
-                live={live}
-                streamingContent={live ? (streaming?.content ?? "") : ""}
-              />
-            );
-          })}
-          {failedError && latestTask?.status === "failed" && <FailedTaskCard error={failedError} />}
-        </div>
-      )}
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={scrollRef}
+        onScroll={() => {
+          const element = scrollRef.current;
+          if (!element) return;
+          stickToBottom.current =
+            element.scrollHeight - element.scrollTop - element.clientHeight < 110;
+        }}
+        className="scroll-thin min-h-0 flex-1 overflow-y-auto"
+      >
+        {loading ? (
+          <div className="flex h-full items-center justify-center gap-2.5 text-[12.5px] text-muted">
+            <Loader2 className="size-4 animate-spin" strokeWidth={2} />
+            正在载入任务…
+          </div>
+        ) : showEmpty ? null : (
+          <div className="mx-auto w-full max-w-[800px] space-y-7 px-7 pb-8 pt-7">
+            {turns.list.map((turn) => {
+              if (turn.kind === "user") {
+                return (
+                  <div key={turn.key} data-turn-key={turn.key}>
+                    <UserMessage message={turn.message} />
+                  </div>
+                );
+              }
+              const live = turns.liveKey === turn.key;
+              return (
+                <AssistantMessage
+                  key={turn.key}
+                  turn={turn}
+                  task={turn.taskId ? (taskById.get(turn.taskId) ?? null) : null}
+                  live={live}
+                  streamingContent={live ? (streaming?.content ?? "") : ""}
+                  streamingReasoning={live ? (streaming?.reasoning ?? "") : ""}
+                />
+              );
+            })}
+            {failedTask && <FailedTaskCard task={failedTask} />}
+          </div>
+        )}
+      </div>
+      {showTurnRail && <TurnRail marks={turnMarks} onJump={jumpToTurn} />}
     </div>
   );
 }

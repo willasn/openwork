@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "dev:headless": "OPENWORK_HEADLESS=1 tauri dev",
+    "dev:nowatch": "tauri dev --no-watch",
     "dev:backend": "cargo run --manifest-path src-tauri/Cargo.toml -- --headless",
     "dev:e2e": "VITE_TAURI_MOCK=1 vite --port 1422 --strictPort --bypass-lock",
     "build": "tsc && vite build",

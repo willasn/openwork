@@ -103,7 +103,7 @@ export function WorkspaceOpenMenu({ workspace }: { workspace: Workspace | null }
 
   return (
     <div ref={rootRef} className="relative shrink-0">
-      <div className="flex h-8 items-stretch overflow-hidden rounded-[10px] border border-line bg-white shadow-[0_1px_2px_rgba(31,30,27,0.04)]">
+      <div className="flex h-8 items-stretch overflow-hidden rounded-[10px] border border-line bg-surface shadow-[0_1px_2px_rgba(31,30,27,0.04)]">
         <button
           type="button"
           aria-label={`在${current.label}中打开工作区`}

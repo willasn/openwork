@@ -55,18 +55,44 @@ const API_TYPES: { value: ApiType; label: string; placeholder: string; hint: str
   },
 ];
 
-type ProviderPreset = "custom" | "opencode_go";
+type ProviderPreset = "custom" | "deepseek" | "opencode_go";
 
 const PROVIDER_PRESETS: { value: ProviderPreset; label: string }[] = [
   { value: "custom", label: "自定义模型" },
+  { value: "deepseek", label: "DeepSeek" },
   { value: "opencode_go", label: "OpenCodeGo" },
 ];
 
+const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 const OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
 const FETCH_DEBOUNCE_MS = 500;
 
+function presetForBaseUrl(value?: string): ProviderPreset {
+  const url = (value ?? "").trim();
+  if (url === OPENCODE_GO_BASE_URL) return "opencode_go";
+  try {
+    if (new URL(url).hostname === "api.deepseek.com") return "deepseek";
+  } catch {
+    // Not a valid URL, fall back to custom.
+  }
+  return "custom";
+}
+
+function presetModelConfig(preset: ProviderPreset): ModelConfig {
+  const config = defaultModelConfig();
+  if (preset === "deepseek") {
+    return {
+      ...config,
+      capabilities: ["thinking"],
+      thinkingEfforts: allThinkingEfforts(),
+      thinkingEffort: DEFAULT_THINKING_EFFORT,
+    };
+  }
+  return config;
+}
+
 const INPUT_CLASS =
-  "h-11 w-full rounded-xl border border-line bg-white text-[13.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8";
+  "h-11 w-full rounded-xl border border-line bg-surface text-[13.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8";
 
 function isValidHttpUrl(value: string): boolean {
   try {
@@ -87,8 +113,7 @@ export function AddModelDialog({
   const saveModelProvider = useAppStore((state) => state.saveModelProvider);
   const isEdit = Boolean(provider);
   const initialModels = provider?.modelIds ?? [];
-  const initialPreset: ProviderPreset =
-    provider?.baseUrl === OPENCODE_GO_BASE_URL ? "opencode_go" : "custom";
+  const initialPreset: ProviderPreset = presetForBaseUrl(provider?.baseUrl);
 
   const [preset, setPreset] = useState<ProviderPreset>(initialPreset);
   const [apiType, setApiType] = useState<ApiType>(provider?.apiType ?? "chat_completions");
@@ -233,7 +258,10 @@ export function AddModelDialog({
     setManualIds([]);
     setDisplayNames({});
     setModelConfigs({});
-    if (next === "opencode_go") {
+    if (next === "deepseek") {
+      setApiType("chat_completions");
+      setBaseUrl(DEEPSEEK_BASE_URL);
+    } else if (next === "opencode_go") {
       setApiType("chat_completions");
       setBaseUrl(OPENCODE_GO_BASE_URL);
     } else {
@@ -249,7 +277,7 @@ export function AddModelDialog({
     if (!selected.includes(modelId)) {
       setDisplayNames((prev) => ({ ...prev, [modelId]: prev[modelId] ?? modelId }));
       setModelConfigs((prev) =>
-        prev[modelId] ? prev : { ...prev, [modelId]: defaultModelConfig() },
+        prev[modelId] ? prev : { ...prev, [modelId]: presetModelConfig(preset) },
       );
     }
   };
@@ -266,7 +294,7 @@ export function AddModelDialog({
     setSelected((prev) => (prev.includes(value) ? prev : [...prev, value]));
     setDisplayNames((prev) => ({ ...prev, [value]: prev[value] ?? value }));
     setModelConfigs((prev) =>
-      prev[value] ? prev : { ...prev, [value]: defaultModelConfig() },
+      prev[value] ? prev : { ...prev, [value]: presetModelConfig(preset) },
     );
     setManualInput("");
     manualRef.current?.focus();
@@ -426,7 +454,7 @@ export function AddModelDialog({
       }}
       className="max-w-[600px]"
     >
-      <div className="flex max-h-[min(760px,calc(100vh_-_48px))] flex-col overflow-hidden rounded-[24px] border border-line bg-[#f2f1ee] shadow-[0_32px_90px_-36px_rgba(20,18,14,0.6)]">
+      <div className="flex max-h-[min(760px,calc(100vh_-_48px))] flex-col overflow-hidden rounded-[24px] border border-line bg-canvas shadow-[0_32px_90px_-36px_rgba(20,18,14,0.6)]">
         <header className="flex shrink-0 items-center justify-between px-5 pb-3 pt-4">
           <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-ink">
             {isEdit ? "编辑模型" : "添加模型"}
@@ -436,7 +464,7 @@ export function AddModelDialog({
               type="button"
               title="填写接口信息后自动获取该服务支持的 Model ID 列表"
               aria-label="添加模型说明"
-              className="flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-white/70 hover:text-ink"
+              className="flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface/70 hover:text-ink"
             >
               <MessageCircleQuestion className="size-4" strokeWidth={1.8} />
             </button>
@@ -447,7 +475,7 @@ export function AddModelDialog({
               }}
               disabled={saving}
               aria-label={isEdit ? "关闭编辑模型" : "关闭添加模型"}
-              className="flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-white/70 hover:text-ink disabled:opacity-50"
+              className="flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface/70 hover:text-ink disabled:opacity-50"
             >
               <X className="size-4" strokeWidth={1.9} />
             </button>
@@ -455,7 +483,7 @@ export function AddModelDialog({
         </header>
 
         <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-          <div className="rounded-[18px] bg-white p-5 shadow-[0_1px_2px_rgba(20,18,14,0.04)] ring-1 ring-black/[0.04]">
+          <div className="rounded-[18px] bg-surface p-5 shadow-[0_1px_2px_rgba(20,18,14,0.04)] ring-1 ring-black/[0.04]">
             <div className="space-y-4">
               <div>
                 <label
@@ -569,7 +597,7 @@ export function AddModelDialog({
                       <button
                         type="button"
                         onClick={() => void loadModels(baseUrl.trim(), apiType, apiKey.trim())}
-                        className="inline-flex items-center gap-1 rounded-lg border border-line bg-white px-2.5 py-1 text-[11.5px] font-medium text-ink-soft transition hover:bg-canvas"
+                        className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-[11.5px] font-medium text-ink-soft transition hover:bg-canvas"
                       >
                         <RefreshCw className="size-3" strokeWidth={2} />
                         重试
@@ -589,7 +617,7 @@ export function AddModelDialog({
                       aria-expanded={pickerOpen}
                       onClick={() => setPickerOpen((prev) => !prev)}
                       className={cn(
-                        "flex h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-line bg-white px-3.5 text-left outline-none transition focus-visible:border-brand/40 focus-visible:ring-4 focus-visible:ring-brand/8",
+                        "flex h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3.5 text-left outline-none transition focus-visible:border-brand/40 focus-visible:ring-4 focus-visible:ring-brand/8",
                         pickerOpen && "border-brand/40 ring-4 ring-brand/8",
                       )}
                     >
@@ -615,7 +643,7 @@ export function AddModelDialog({
                     {pickerOpen && (
                       <div
                         ref={pickerPanelRef}
-                        className="mt-2 rounded-xl border border-line/80 bg-white p-1.5"
+                        className="mt-2 rounded-xl border border-line/80 bg-surface p-1.5"
                       >
                         {fetched.length > 6 && (
                           <div className="relative mb-1.5">
@@ -625,7 +653,7 @@ export function AddModelDialog({
                               onChange={(event) => setFilter(event.target.value)}
                               placeholder="搜索 Model ID…"
                               aria-label="搜索 Model ID"
-                              className="h-9 w-full rounded-xl border border-line bg-panel/50 pl-8 pr-3 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:bg-white focus:ring-4 focus:ring-brand/8"
+                              className="h-9 w-full rounded-xl border border-line bg-panel/50 pl-8 pr-3 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:bg-surface focus:ring-4 focus:ring-brand/8"
                             />
                           </div>
                         )}
@@ -649,7 +677,7 @@ export function AddModelDialog({
                                     type="checkbox"
                                     checked={checked}
                                     onChange={() => toggleModel(modelId)}
-                                    className="size-3.5 shrink-0 accent-[#1b5c4b]"
+                                    className="size-3.5 shrink-0 accent-brand"
                                   />
                                   <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-ink">
                                     {modelId}
@@ -663,7 +691,7 @@ export function AddModelDialog({
                           <button
                             type="button"
                             onClick={() => setPickerOpen(false)}
-                            className="rounded-lg bg-canvas px-2.5 py-1 text-[11.5px] font-medium text-ink-soft transition hover:bg-[#e8e6e0] hover:text-ink"
+                            className="rounded-lg bg-canvas px-2.5 py-1 text-[11.5px] font-medium text-ink-soft transition hover:bg-rail-strong hover:text-ink"
                           >
                             完成
                           </button>
@@ -713,7 +741,7 @@ export function AddModelDialog({
                       type="button"
                       onClick={addManualModel}
                       disabled={!manualInput.trim()}
-                      className="h-11 shrink-0 rounded-xl border border-line bg-white px-3.5 text-[12.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-45"
+                      className="h-11 shrink-0 rounded-xl border border-line bg-surface px-3.5 text-[12.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-45"
                     >
                       添加
                     </button>
@@ -776,7 +804,7 @@ export function AddModelDialog({
                                       "h-6 rounded-lg border px-2 font-mono text-[11px] transition",
                                       active
                                         ? "border-brand/30 bg-brand-soft font-medium text-brand"
-                                        : "border-line bg-white text-muted hover:border-line-strong hover:text-ink-soft",
+                                        : "border-line bg-surface text-muted hover:border-line-strong hover:text-ink-soft",
                                     )}
                                   >
                                     {option}
@@ -799,7 +827,7 @@ export function AddModelDialog({
                                       "h-6 rounded-lg border px-2 font-mono text-[11px] transition",
                                       active
                                         ? "border-brand bg-brand font-medium text-white"
-                                        : "border-line bg-white text-muted hover:border-line-strong hover:text-ink-soft",
+                                        : "border-line bg-surface text-muted hover:border-line-strong hover:text-ink-soft",
                                     )}
                                   >
                                     {option}
@@ -825,7 +853,7 @@ export function AddModelDialog({
                                       "flex h-8 items-center justify-center gap-1.5 rounded-lg border text-[12px] transition",
                                       active
                                         ? "border-brand/30 bg-brand-soft font-medium text-brand"
-                                        : "border-line bg-white text-muted hover:border-line-strong hover:text-ink-soft",
+                                        : "border-line bg-surface text-muted hover:border-line-strong hover:text-ink-soft",
                                     )}
                                   >
                                     <Icon className="size-3.5" strokeWidth={1.8} />
@@ -856,10 +884,10 @@ export function AddModelDialog({
                                     className={cn(
                                       "h-7 rounded-lg border text-[11.5px] transition",
                                       !thinkingEnabled
-                                        ? "cursor-not-allowed border-line/60 bg-white/60 text-faint opacity-55"
+                                        ? "cursor-not-allowed border-line/60 bg-surface/60 text-faint opacity-55"
                                         : active
                                           ? "border-brand/30 bg-brand-soft font-medium text-brand"
-                                          : "border-line bg-white text-muted hover:border-line-strong hover:text-ink-soft",
+                                          : "border-line bg-surface text-muted hover:border-line-strong hover:text-ink-soft",
                                     )}
                                   >
                                     {option.label}
@@ -890,7 +918,7 @@ export function AddModelDialog({
               if (!saving) onClose();
             }}
             disabled={saving}
-            className="rounded-xl px-3.5 py-2.5 text-[13px] font-medium text-ink-soft transition hover:bg-white/70 disabled:opacity-50"
+            className="rounded-xl px-3.5 py-2.5 text-[13px] font-medium text-ink-soft transition hover:bg-surface/70 disabled:opacity-50"
           >
             取消
           </button>

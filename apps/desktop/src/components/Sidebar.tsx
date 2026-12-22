@@ -181,7 +181,7 @@ function SessionRow({
 
   if (confirming) {
     return (
-      <div className="flex items-center justify-between gap-2 rounded-xl bg-white/80 px-3 py-2.5 ring-1 ring-line">
+      <div className="flex items-center justify-between gap-2 rounded-xl bg-surface/80 px-3 py-2.5 ring-1 ring-line">
         <span className="truncate text-[12px] text-ink-soft">删除这个任务？</span>
         <div className="flex shrink-0 items-center gap-1">
           <button
@@ -211,8 +211,8 @@ function SessionRow({
       className={cn(
         "group relative flex items-center rounded-xl transition-all",
         active
-          ? "bg-white shadow-[0_1px_2px_rgba(31,30,27,0.05)] ring-1 ring-line"
-          : "hover:bg-white/55",
+          ? "bg-surface shadow-[0_1px_2px_rgba(31,30,27,0.05)] ring-1 ring-line"
+          : "hover:bg-surface/55",
       )}
     >
       {renaming ? (
@@ -242,7 +242,7 @@ function SessionRow({
                 setRenaming(false);
               }
             }}
-            className="min-w-0 flex-1 rounded-md border border-brand/35 bg-white px-1.5 py-0.5 text-[13px] font-medium text-ink outline-none ring-2 ring-brand/10"
+            className="min-w-0 flex-1 rounded-md border border-brand/35 bg-surface px-1.5 py-0.5 text-[13px] font-medium text-ink outline-none ring-2 ring-brand/10"
           />
         </div>
       ) : (
@@ -428,7 +428,7 @@ export function Sidebar({
           onClick={onToggle}
           aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"}
           title={collapsed ? "展开侧边栏" : "收起侧边栏"}
-          className="absolute right-1.5 top-[19px] flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-white/70 hover:text-ink"
+          className="absolute right-1.5 top-[19px] flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface/70 hover:text-ink"
         >
           <PanelIcon side="left" />
         </button>
@@ -442,7 +442,7 @@ export function Sidebar({
             startDraft();
             onCloseAutomations();
           }}
-          className="group flex w-full items-center gap-2.5 rounded-xl border border-line-strong/70 bg-white px-3 py-2.5 text-[13px] font-semibold text-ink shadow-[0_1px_2px_rgba(31,30,27,0.04)] transition hover:border-brand/35 hover:shadow-[0_5px_16px_-10px_rgba(27,92,75,0.55)] active:scale-[0.995]"
+          className="group flex w-full items-center gap-2.5 rounded-xl border border-line-strong/70 bg-surface px-3 py-2.5 text-[13px] font-semibold text-ink shadow-[0_1px_2px_rgba(31,30,27,0.04)] transition hover:border-brand/35 hover:shadow-[0_5px_16px_-10px_rgba(27,92,75,0.55)] active:scale-[0.995]"
         >
           <span className="flex size-6 items-center justify-center rounded-lg bg-brand text-white transition group-hover:bg-brand-strong">
             <Plus className="size-4" strokeWidth={2.3} />
@@ -459,7 +459,7 @@ export function Sidebar({
             onChange={(event) => setQuery(event.target.value)}
             placeholder="搜索会话与消息"
             aria-label="搜索会话与消息"
-            className="w-full rounded-xl border border-transparent bg-white/45 py-2 pl-8 pr-7 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-line-strong/70 focus:bg-white/85"
+            className="w-full rounded-xl border border-transparent bg-surface/45 py-2 pl-8 pr-7 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-line-strong/70 focus:bg-surface/85"
           />
           {query && (
             <button
@@ -472,7 +472,7 @@ export function Sidebar({
             </button>
           )}
         </div>
-        <button type="button" onClick={onOpenAutomations} className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-white/60 hover:text-ink">
+        <button type="button" onClick={onOpenAutomations} className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-surface/60 hover:text-ink">
           <CalendarClock className="size-4 text-muted" strokeWidth={1.8} />自动化
         </button>
         </div>
@@ -488,7 +488,7 @@ export function Sidebar({
             onClick={openWorkspaceDialog}
             aria-label="新建工作区"
             title="新建工作区"
-            className="flex size-6 shrink-0 items-center justify-center rounded-lg text-faint transition hover:bg-white/60 hover:text-ink"
+            className="flex size-6 shrink-0 items-center justify-center rounded-lg text-faint transition hover:bg-surface/60 hover:text-ink"
           >
             <Plus className="size-3.5" strokeWidth={2} />
           </button>
@@ -502,8 +502,8 @@ export function Sidebar({
                   className={cn(
                     "group relative flex items-center rounded-xl transition-all",
                     active
-                      ? "bg-white shadow-[0_1px_2px_rgba(31,30,27,0.05)] ring-1 ring-line"
-                      : "hover:bg-white/55",
+                      ? "bg-surface shadow-[0_1px_2px_rgba(31,30,27,0.05)] ring-1 ring-line"
+                      : "hover:bg-surface/55",
                   )}
                 >
                   <button
@@ -593,7 +593,7 @@ export function Sidebar({
               <button
                 type="button"
                 onClick={openWorkspaceDialog}
-                className="flex w-full items-center gap-2 rounded-xl border border-dashed border-line-strong px-2.5 py-2 text-left text-[12.5px] font-medium text-muted transition hover:border-brand/40 hover:bg-white/60 hover:text-ink"
+                className="flex w-full items-center gap-2 rounded-xl border border-dashed border-line-strong px-2.5 py-2 text-left text-[12.5px] font-medium text-muted transition hover:border-brand/40 hover:bg-surface/60 hover:text-ink"
               >
                 <FolderPlus className="size-4 shrink-0" strokeWidth={1.8} />
                 新建工作区
@@ -652,7 +652,7 @@ export function Sidebar({
                       onCloseAutomations();
                       void openSession(hit.sessionId);
                     }}
-                    className="block w-full rounded-xl px-3 py-2.5 text-left transition hover:bg-white/60"
+                    className="block w-full rounded-xl px-3 py-2.5 text-left transition hover:bg-surface/60"
                   >
                     <div className="truncate text-[12px] font-medium text-ink-soft">
                       {hit.sessionTitle}
@@ -681,7 +681,7 @@ export function Sidebar({
           onClick={openSettings}
           aria-label="设置"
           title="设置"
-          className="flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-white/60 hover:text-ink"
+          className="flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface/60 hover:text-ink"
         >
           <Settings className="size-4" strokeWidth={1.8} />
         </button>

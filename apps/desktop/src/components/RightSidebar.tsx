@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Check, FolderOpen, Globe, Maximize2, Minimize2, PanelRight, Plus, SquareTerminal, X,
+  Activity, Check, FolderOpen, Globe, Maximize2, Minimize2, PanelRight, Plus, SquareTerminal, X,
 } from "lucide-react";
 import { cn } from "../lib/utils";
 import { useAppStore, type RightPanelTab } from "../store/useAppStore";
 import { BrowserPanel } from "./BrowserPanel";
 import { FilesPanel, type FilesPanelHandle } from "./FilesPanel";
+import { ProcessPanel } from "./ProcessPanel";
 import { TerminalPanel } from "./TerminalPanel";
 
 const mac = navigator.platform.startsWith("Mac");
@@ -13,6 +14,7 @@ const tools = {
   files: { label: "工作区文件", icon: FolderOpen, shortcut: mac ? "⌘ ⌥ E" : "Ctrl Alt E" },
   browser: { label: "浏览器", icon: Globe, shortcut: mac ? "⌘ T" : "Ctrl T" },
   terminal: { label: "终端", icon: SquareTerminal, shortcut: mac ? "⌘ ⇧ J" : "Ctrl Shift J" },
+  processes: { label: "Agent 进程", icon: Activity, shortcut: "" },
 };
 const toolIds = Object.keys(tools) as RightPanelTab[];
 const iconButton = "flex size-8 shrink-0 items-center justify-center rounded-lg text-muted transition hover:bg-canvas hover:text-ink";
@@ -101,7 +103,7 @@ export function RightSidebar({
                 key={id}
                 className={cn(
                   "flex items-center rounded-lg",
-                  active ? "bg-[#eeefed] text-ink" : "text-muted hover:bg-canvas hover:text-ink",
+                  active ? "bg-canvas text-ink" : "text-muted hover:bg-canvas hover:text-ink",
                 )}
               >
                 {active && (
@@ -126,7 +128,7 @@ export function RightSidebar({
                   {!active && <Icon className="size-4" strokeWidth={1.8} />}
                   <span
                     className={cn(
-                      !active && tabs.length === 3 && "hidden @[420px]:inline",
+                      !active && tabs.length >= 3 && "hidden @[480px]:inline",
                       !active && tabs.length === 2 && "hidden @[330px]:inline",
                     )}
                   >
@@ -214,12 +216,14 @@ export function RightSidebar({
                     onClick={() => openTool(id)}
                     className="flex items-center gap-3 rounded-xl border border-line/80 bg-surface px-3 py-[11px] text-left transition hover:border-line-strong hover:shadow-sm"
                   >
-                    <span className="grid size-[46px] place-items-center rounded-lg bg-[#f7f7f6] text-muted">
+                    <span className="grid size-[46px] place-items-center rounded-lg bg-canvas text-muted">
                       <Icon className="size-5" strokeWidth={1.8} />
                     </span>
                     <span className="flex flex-col gap-1 text-[14px] font-semibold">
                       {title}
-                      <kbd className="font-sans text-[12px] font-medium text-muted">{shortcut}</kbd>
+                      {shortcut && (
+                        <kbd className="font-sans text-[12px] font-medium text-muted">{shortcut}</kbd>
+                      )}
                     </span>
                   </button>
                 );
@@ -240,6 +244,11 @@ export function RightSidebar({
         {tabs.includes("terminal") && (
           <div className={cn("absolute inset-0 flex flex-col", tab !== "terminal" && "hidden")}>
             <TerminalPanel workspaceId={workspaceId} />
+          </div>
+        )}
+        {tabs.includes("processes") && (
+          <div className={cn("absolute inset-0 flex flex-col", tab !== "processes" && "hidden")}>
+            <ProcessPanel />
           </div>
         )}
       </div>

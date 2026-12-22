@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentEvent,
+  AgentProcess,
   Automation,
   AutomationInput,
   ApprovalMode,
@@ -11,12 +12,21 @@ import type {
   BrowserBounds,
   CreateWorkspaceInput,
   FetchModelsInput,
+  FileChange,
   GitBranchInfo,
+  HistoryStats,
   McpServerInput,
   McpServerView,
   ModelProvider,
   ModelProviderInput,
+  PermissionConfig,
+  ProcessInfo,
   PublicSettings,
+  RuleBrief,
+  RulesState,
+  RuntimeEnvironment,
+  SaveMemoryInput,
+  SaveRuleInput,
   SearchHit,
   SendMessageResult,
   SkillImportResult,
@@ -57,15 +67,36 @@ export const api = {
     invoke<Session>("set_session_pinned", { sessionId, pinned }),
   deleteSession: (sessionId: string) =>
     invoke<void>("delete_session", { sessionId }),
+  getHistoryStats: () => invoke<HistoryStats>("get_history_stats"),
+  clearHistory: () => invoke<HistoryStats>("clear_history"),
   compressSession: (sessionId: string) =>
     invoke<Session>("compress_session", { sessionId }),
+  revertTaskFiles: (taskId: string, paths?: string[]) =>
+    invoke<FileChange[]>("revert_task_files", { taskId, paths: paths ?? null }),
+  revertFileChange: (taskId: string, path: string) =>
+    invoke<FileChange[]>("revert_file_change", { taskId, path }),
   sendMessage: (sessionId: string, content: string) =>
     invoke<SendMessageResult>("send_message", { sessionId, content }),
+  steerMessage: (sessionId: string, content: string) =>
+    invoke<boolean>("steer_message", { sessionId, content }),
   cancelTask: (taskId: string) => invoke<boolean>("cancel_task", { taskId }),
-  respondApproval: (approvalId: string, allow: boolean) =>
-    invoke<void>("respond_approval", { approvalId, allow }),
+  resumeTask: (taskId: string) => invoke<Task>("resume_task", { taskId }),
+  respondApproval: (
+    approvalId: string,
+    allow: boolean,
+    remember?: "session" | "always" | null,
+  ) => invoke<void>("respond_approval", { approvalId, allow, remember: remember ?? null }),
+  listAgentProcesses: (sessionId: string) =>
+    invoke<AgentProcess[]>("list_agent_processes", { sessionId }),
+  stopAgentProcess: (processId: string) =>
+    invoke<ProcessInfo>("stop_agent_process", { processId }),
+  getPermissions: () => invoke<PermissionConfig>("get_permissions"),
+  savePermissions: (config: PermissionConfig) =>
+    invoke<PermissionConfig>("save_permissions", { config }),
   saveSettings: (input: SettingsInput) =>
     invoke<PublicSettings>("save_settings", { input }),
+  getRuntimeEnvironment: (refresh = false) =>
+    invoke<RuntimeEnvironment>("get_runtime_environment", { refresh }),
   listMcpServers: () => invoke<McpServerView[]>("list_mcp_servers"),
   saveMcpServer: (input: McpServerInput) =>
     invoke<McpServerView>("save_mcp_server", { input }),
@@ -80,6 +111,27 @@ export const api = {
   openSkillsDir: () => invoke<void>("open_skills_dir"),
   importSkills: (paths: string[]) =>
     invoke<SkillImportResult>("import_skills", { paths }),
+  getRulesState: (workspaceId?: string | null) =>
+    invoke<RulesState>("get_rules_state", { workspaceId: workspaceId ?? null }),
+  setRuleProvider: (workspaceId: string, provider: string) =>
+    invoke<RulesState>("set_rule_provider", { workspaceId, provider }),
+  setRuleEnabled: (workspaceId: string | null, ruleId: string, enabled: boolean) =>
+    invoke<RulesState>("set_rule_enabled", {
+      workspaceId: workspaceId ?? null,
+      ruleId,
+      enabled,
+    }),
+  saveRule: (workspaceId: string | null, input: SaveRuleInput) =>
+    invoke<RulesState>("save_rule", { workspaceId: workspaceId ?? null, input }),
+  deleteRule: (workspaceId: string | null, ruleId: string) =>
+    invoke<RulesState>("delete_rule", { workspaceId: workspaceId ?? null, ruleId }),
+  saveMemory: (workspaceId: string | null, input: SaveMemoryInput) =>
+    invoke<RulesState>("save_memory", { workspaceId: workspaceId ?? null, input }),
+  openRulesDir: (workspaceId?: string | null) =>
+    invoke<void>("open_rules_dir", { workspaceId: workspaceId ?? null }),
+  listManualRules: async (workspaceId?: string | null): Promise<RuleBrief[]> =>
+    (await invoke<RulesState>("get_rules_state", { workspaceId: workspaceId ?? null }))
+      .manualRules,
   listModelProviders: () => invoke<ModelProvider[]>("list_model_providers"),
   saveModelProvider: (input: ModelProviderInput) =>
     invoke<PublicSettings>("save_model_provider", { input }),
@@ -150,6 +202,8 @@ export const api = {
   resizeTerminal: (id: string, cols: number, rows: number) =>
     invoke<void>("terminal_resize", { id, cols, rows }),
   killTerminal: (id: string) => invoke<void>("terminal_kill", { id }),
+  readClipboard: () => invoke<string>("clipboard_read"),
+  writeClipboard: (text: string) => invoke<void>("clipboard_write", { text }),
   listenTerminalOutput: (handler: (event: TerminalOutputEvent) => void): Promise<UnlistenFn> =>
     listen<TerminalOutputEvent>("terminal-output", (event) => handler(event.payload)),
   listenTerminalExit: (handler: (event: TerminalExitEvent) => void): Promise<UnlistenFn> =>

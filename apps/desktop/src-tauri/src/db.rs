@@ -103,6 +103,7 @@ impl Db {
                 icon TEXT NOT NULL,
                 color TEXT NOT NULL,
                 pinned INTEGER NOT NULL DEFAULT 0,
+                rule_provider TEXT NOT NULL DEFAULT 'openwork',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -134,6 +135,7 @@ impl Db {
                 cached_tokens INTEGER NOT NULL DEFAULT 0,
                 reasoning_tokens INTEGER NOT NULL DEFAULT 0,
                 generation_ms INTEGER NOT NULL DEFAULT 0,
+                first_token_ms INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 finished_at TEXT
             );
@@ -145,9 +147,11 @@ impl Db {
                 task_id TEXT,
                 role TEXT NOT NULL,
                 content TEXT NOT NULL DEFAULT '',
+                reasoning TEXT,
                 tool_calls TEXT,
                 tool_call_id TEXT,
                 name TEXT,
+                attachments TEXT,
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, seq);
@@ -164,6 +168,29 @@ impl Db {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_steps_task ON task_steps(task_id, seq);
+            CREATE TABLE IF NOT EXISTS task_todos (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                status TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (task_id, id)
+            );
+            CREATE TABLE IF NOT EXISTS task_file_changes (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                added INTEGER NOT NULL DEFAULT 0,
+                removed INTEGER NOT NULL DEFAULT 0,
+                baseline_exists INTEGER NOT NULL DEFAULT 0,
+                snapshot_path TEXT,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (task_id, path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_file_changes_session ON task_file_changes(session_id, updated_at);
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -186,6 +213,7 @@ impl Db {
                 command TEXT NOT NULL,
                 cwd TEXT NOT NULL,
                 decision TEXT NOT NULL,
+                rule_source TEXT,
                 exit_code INTEGER,
                 duration_ms INTEGER,
                 output_preview TEXT,
@@ -236,12 +264,49 @@ impl Db {
                 [],
             )?;
         }
+        if !Self::has_column(&conn, "workspaces", "rule_provider")? {
+            conn.execute(
+                "ALTER TABLE workspaces ADD COLUMN rule_provider TEXT NOT NULL DEFAULT 'openwork'",
+                [],
+            )?;
+        }
         if !Self::has_column(&conn, "sessions", "context_summary")? {
             conn.execute("ALTER TABLE sessions ADD COLUMN context_summary TEXT", [])?;
         }
         if !Self::has_column(&conn, "sessions", "context_cutoff_seq")? {
             conn.execute(
                 "ALTER TABLE sessions ADD COLUMN context_cutoff_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "messages", "reasoning")? {
+            conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT", [])?;
+        }
+        if !Self::has_column(&conn, "messages", "attachments")? {
+            conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT", [])?;
+        }
+        if !Self::has_column(&conn, "audit_log", "rule_source")? {
+            conn.execute("ALTER TABLE audit_log ADD COLUMN rule_source TEXT", [])?;
+        }
+        if !Self::has_column(&conn, "task_file_changes", "baseline_exists")? {
+            conn.execute(
+                "ALTER TABLE task_file_changes ADD COLUMN baseline_exists INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "task_file_changes", "snapshot_path")? {
+            conn.execute(
+                "ALTER TABLE task_file_changes ADD COLUMN snapshot_path TEXT",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE task_file_changes SET snapshot_path = 'skipped' WHERE snapshot_path IS NULL",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "task_file_changes", "deleted")? {
+            conn.execute(
+                "ALTER TABLE task_file_changes ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -275,6 +340,12 @@ impl Db {
         if !Self::has_column(&conn, "tasks", "generation_ms")? {
             conn.execute(
                 "ALTER TABLE tasks ADD COLUMN generation_ms INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "tasks", "first_token_ms")? {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN first_token_ms INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -411,15 +482,16 @@ impl Db {
             icon: row.get(3)?,
             color: row.get(4)?,
             pinned: row.get(5)?,
-            created_at: row.get(6)?,
-            updated_at: row.get(7)?,
+            rule_provider: row.get(6)?,
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
         })
     }
 
     pub fn list_workspaces(&self) -> AppResult<Vec<Workspace>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, name, folders, icon, color, pinned, created_at, updated_at
+            "SELECT id, name, folders, icon, color, pinned, rule_provider, created_at, updated_at
              FROM workspaces ORDER BY pinned DESC, created_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map([], Self::workspace_from_row)?;
@@ -434,7 +506,7 @@ impl Db {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT id, name, folders, icon, color, pinned, created_at, updated_at
+                "SELECT id, name, folders, icon, color, pinned, rule_provider, created_at, updated_at
                  FROM workspaces WHERE id = ?1",
                 params![id],
                 Self::workspace_from_row,
@@ -457,14 +529,15 @@ impl Db {
             icon: icon.to_string(),
             color: color.to_string(),
             pinned: false,
+            rule_provider: "openwork".to_string(),
             created_at: now.clone(),
             updated_at: now,
         };
         let folders_raw = serde_json::to_string(&workspace.folders)?;
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO workspaces(id, name, folders, icon, color, pinned, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO workspaces(id, name, folders, icon, color, pinned, rule_provider, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 workspace.id,
                 workspace.name,
@@ -472,6 +545,7 @@ impl Db {
                 workspace.icon,
                 workspace.color,
                 workspace.pinned as i64,
+                workspace.rule_provider,
                 workspace.created_at,
                 workspace.updated_at
             ],
@@ -508,6 +582,21 @@ impl Db {
             let changed = conn.execute(
                 "UPDATE workspaces SET pinned = ?1 WHERE id = ?2",
                 params![pinned as i64, id],
+            )?;
+            if changed == 0 {
+                return Err(AppError::msg("工作区不存在"));
+            }
+        }
+        self.get_workspace(id)?
+            .ok_or_else(|| AppError::msg("工作区不存在"))
+    }
+
+    pub fn set_workspace_rule_provider(&self, id: &str, provider: &str) -> AppResult<Workspace> {
+        {
+            let conn = self.conn();
+            let changed = conn.execute(
+                "UPDATE workspaces SET rule_provider = ?1, updated_at = ?2 WHERE id = ?3",
+                params![provider, now_iso(), id],
             )?;
             if changed == 0 {
                 return Err(AppError::msg("工作区不存在"));
@@ -1064,11 +1153,62 @@ impl Db {
         Ok(())
     }
 
+    pub fn history_stats(&self) -> AppResult<HistoryStats> {
+        let conn = self.conn();
+        let (count, bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(
+                length(CAST(content AS BLOB))
+                + COALESCE(length(CAST(reasoning AS BLOB)), 0)
+                + COALESCE(length(CAST(tool_calls AS BLOB)), 0)
+                + COALESCE(length(CAST(attachments AS BLOB)), 0)
+            ), 0) FROM messages",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let summary_bytes: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(length(CAST(context_summary AS BLOB))), 0) FROM sessions",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(HistoryStats {
+            count,
+            bytes: bytes + summary_bytes,
+        })
+    }
+
+    pub fn has_running_task(&self) -> AppResult<bool> {
+        let conn = self.conn();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM tasks WHERE status IN (?1, ?2) LIMIT 1",
+                params![TASK_RUNNING, TASK_WAITING_APPROVAL],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn clear_history(&self) -> AppResult<()> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM messages", [])?;
+        tx.execute("DELETE FROM sessions", [])?;
+        tx.execute("DELETE FROM audit_log", [])?;
+        tx.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])?;
+        tx.commit()?;
+        conn.execute_batch("VACUUM")?;
+        Ok(())
+    }
+
     // ---------- messages ----------
 
     fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
-        let tool_calls_raw: Option<String> = row.get(6)?;
+        let tool_calls_raw: Option<String> = row.get(7)?;
         let tool_calls = tool_calls_raw.and_then(|raw| serde_json::from_str(&raw).ok());
+        let attachments_raw: Option<String> = row.get(11)?;
+        let attachments = attachments_raw
+            .and_then(|raw| serde_json::from_str::<Vec<MessageAttachment>>(&raw).ok())
+            .filter(|items| !items.is_empty());
         Ok(Message {
             seq: row.get(0)?,
             id: row.get(1)?,
@@ -1076,10 +1216,12 @@ impl Db {
             task_id: row.get(3)?,
             role: row.get(4)?,
             content: row.get(5)?,
+            reasoning: row.get(6)?,
             tool_calls,
-            tool_call_id: row.get(7)?,
-            name: row.get(8)?,
-            created_at: row.get(9)?,
+            tool_call_id: row.get(8)?,
+            name: row.get(9)?,
+            attachments,
+            created_at: row.get(10)?,
         })
     }
 
@@ -1091,18 +1233,28 @@ impl Db {
             Some(value) => Some(serde_json::to_string(value)?),
             None => None,
         };
+        let attachments = msg
+            .attachments
+            .filter(|items| !items.is_empty())
+            .map(|items| items.to_vec());
+        let attachments_raw = match &attachments {
+            Some(items) => Some(serde_json::to_string(items)?),
+            None => None,
+        };
         conn.execute(
-            "INSERT INTO messages(id, session_id, task_id, role, content, tool_calls, tool_call_id, name, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO messages(id, session_id, task_id, role, content, reasoning, tool_calls, tool_call_id, name, attachments, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 id,
                 msg.session_id,
                 msg.task_id,
                 msg.role,
                 msg.content,
+                msg.reasoning,
                 tool_calls_raw,
                 msg.tool_call_id,
                 msg.name,
+                attachments_raw,
                 created_at
             ],
         )?;
@@ -1114,9 +1266,11 @@ impl Db {
             task_id: msg.task_id.map(str::to_string),
             role: msg.role.to_string(),
             content: msg.content.to_string(),
+            reasoning: msg.reasoning.map(str::to_string),
             tool_calls: msg.tool_calls.cloned(),
             tool_call_id: msg.tool_call_id.map(str::to_string),
             name: msg.name.map(str::to_string),
+            attachments,
             created_at,
         })
     }
@@ -1124,7 +1278,7 @@ impl Db {
     pub fn list_messages(&self, session_id: &str) -> AppResult<Vec<Message>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT seq, id, session_id, task_id, role, content, tool_calls, tool_call_id, name, created_at
+            "SELECT seq, id, session_id, task_id, role, content, reasoning, tool_calls, tool_call_id, name, created_at, attachments
              FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map(params![session_id], Self::message_from_row)?;
@@ -1211,9 +1365,12 @@ impl Db {
             cached_tokens: 0,
             reasoning_tokens: 0,
             generation_ms: 0,
+            first_token_ms: 0,
             created_at: now_iso(),
             finished_at: None,
             steps: Vec::new(),
+            file_changes: Vec::new(),
+            todos: Vec::new(),
         };
         let conn = self.conn();
         conn.execute(
@@ -1257,10 +1414,54 @@ impl Db {
         Ok(out)
     }
 
+    fn todos_for_task(conn: &Connection, task_id: &str) -> AppResult<Vec<Todo>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, content, status FROM task_todos WHERE task_id = ?1 ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(params![task_id], |row| {
+            Ok(Todo {
+                id: row.get(0)?,
+                content: row.get(1)?,
+                status: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_task_todos(&self, task_id: &str, todos: &[Todo]) -> AppResult<Vec<Todo>> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM task_todos WHERE task_id = ?1", params![task_id])?;
+        let now = now_iso();
+        for (position, todo) in todos.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO task_todos(task_id, id, content, status, position, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    task_id,
+                    todo.id,
+                    todo.content,
+                    todo.status,
+                    position as i64,
+                    now
+                ],
+            )?;
+        }
+        Self::todos_for_task(&conn, task_id)
+    }
+
+    pub fn list_task_todos(&self, task_id: &str) -> AppResult<Vec<Todo>> {
+        let conn = self.conn();
+        Self::todos_for_task(&conn, task_id)
+    }
+
     fn task_by_id(conn: &Connection, id: &str) -> AppResult<Option<Task>> {
         let task = conn
             .query_row(
-                "SELECT id, session_id, title, status, error, model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, generation_ms, created_at, finished_at
+                "SELECT id, session_id, title, status, error, model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, generation_ms, first_token_ms, created_at, finished_at
                  FROM tasks WHERE id = ?1",
                 params![id],
                 |row| {
@@ -1276,9 +1477,12 @@ impl Db {
                         cached_tokens: row.get(8)?,
                         reasoning_tokens: row.get(9)?,
                         generation_ms: row.get(10)?,
-                        created_at: row.get(11)?,
-                        finished_at: row.get(12)?,
+                        first_token_ms: row.get(11)?,
+                        created_at: row.get(12)?,
+                        finished_at: row.get(13)?,
                         steps: Vec::new(),
+                        file_changes: Vec::new(),
+                        todos: Vec::new(),
                     })
                 },
             )
@@ -1286,6 +1490,8 @@ impl Db {
         match task {
             Some(mut task) => {
                 task.steps = Self::steps_for_task(conn, &task.id)?;
+                task.file_changes = Self::file_changes_for_task(conn, &task.id)?;
+                task.todos = Self::todos_for_task(conn, &task.id)?;
                 Ok(Some(task))
             }
             None => Ok(None),
@@ -1325,6 +1531,143 @@ impl Db {
             .optional()?)
     }
 
+    pub fn upsert_file_change(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        path: &str,
+        added: u32,
+        removed: u32,
+        deleted: bool,
+        baseline_exists: bool,
+        snapshot_path: Option<&str>,
+    ) -> AppResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO task_file_changes(task_id, session_id, path, added, removed, baseline_exists, snapshot_path, deleted, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT(task_id, path) DO UPDATE SET
+                added = excluded.added,
+                removed = excluded.removed,
+                baseline_exists = excluded.baseline_exists,
+                snapshot_path = excluded.snapshot_path,
+                deleted = excluded.deleted,
+                updated_at = excluded.updated_at",
+            params![
+                task_id,
+                session_id,
+                path,
+                added,
+                removed,
+                i64::from(baseline_exists),
+                snapshot_path,
+                i64::from(deleted),
+                now_iso()
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn file_change_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileChangeRecord> {
+        Ok(FileChangeRecord {
+            path: row.get(0)?,
+            added: row.get::<_, i64>(1)?.max(0) as u32,
+            removed: row.get::<_, i64>(2)?.max(0) as u32,
+            deleted: row.get::<_, i64>(3)? != 0,
+            baseline_exists: row.get::<_, i64>(4)? != 0,
+            snapshot_path: row.get(5)?,
+        })
+    }
+
+    fn file_change_records_for_task(
+        conn: &Connection,
+        task_id: &str,
+    ) -> AppResult<Vec<FileChangeRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT path, added, removed, deleted, baseline_exists, snapshot_path
+             FROM task_file_changes WHERE task_id = ?1 ORDER BY path ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id], Self::file_change_record_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn file_changes_for_task(conn: &Connection, task_id: &str) -> AppResult<Vec<FileChange>> {
+        Ok(Self::file_change_records_for_task(conn, task_id)?
+            .iter()
+            .map(FileChangeRecord::to_change)
+            .collect())
+    }
+
+    pub fn file_change_records(&self, task_id: &str) -> AppResult<Vec<FileChangeRecord>> {
+        let conn = self.conn();
+        Self::file_change_records_for_task(&conn, task_id)
+    }
+
+    pub fn delete_file_change(&self, task_id: &str, path: &str) -> AppResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM task_file_changes WHERE task_id = ?1 AND path = ?2",
+            params![task_id, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_task_id(&self, session_id: &str) -> AppResult<Option<String>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id FROM tasks WHERE session_id = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn task_ids_for_session(&self, session_id: &str) -> AppResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id FROM tasks WHERE session_id = ?1")?;
+        let ids = stmt
+            .query_map(params![session_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
+    }
+
+    /// Returns `(task_id, latest change time)` for every task that recorded file changes,
+    /// newest first.
+    pub fn file_change_task_activity(&self) -> AppResult<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT task_id, MAX(updated_at) AS latest FROM task_file_changes
+             GROUP BY task_id ORDER BY latest DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_task_snapshot_skipped(&self, task_id: &str) -> AppResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE task_file_changes SET snapshot_path = 'skipped'
+             WHERE task_id = ?1 AND (snapshot_path IS NULL OR snapshot_path <> 'skipped')",
+            params![task_id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the changed files of the latest task in this session.
+    pub fn latest_file_changes(&self, session_id: &str) -> AppResult<Vec<FileChange>> {
+        let Some(task_id) = self.latest_task_id(session_id)? else {
+            return Ok(Vec::new());
+        };
+        let conn = self.conn();
+        Self::file_changes_for_task(&conn, &task_id)
+    }
+
     pub fn set_task_status(&self, id: &str, status: &str, error: Option<&str>) -> AppResult<Task> {
         let terminal = matches!(status, TASK_COMPLETED | TASK_FAILED | TASK_CANCELLED);
         {
@@ -1362,16 +1705,18 @@ impl Db {
         cached_tokens: i64,
         reasoning_tokens: i64,
         generation_ms: i64,
+        first_token_ms: i64,
     ) -> AppResult<()> {
         let conn = self.conn();
         conn.execute(
-            "UPDATE tasks SET input_tokens = ?1, output_tokens = ?2, cached_tokens = ?3, reasoning_tokens = ?4, generation_ms = ?5 WHERE id = ?6",
+            "UPDATE tasks SET input_tokens = ?1, output_tokens = ?2, cached_tokens = ?3, reasoning_tokens = ?4, generation_ms = ?5, first_token_ms = ?6 WHERE id = ?7",
             params![
                 input_tokens,
                 output_tokens,
                 cached_tokens,
                 reasoning_tokens,
                 generation_ms,
+                first_token_ms,
                 id
             ],
         )?;
@@ -1384,8 +1729,8 @@ impl Db {
             "UPDATE tasks SET status = ?1, error = ?2, finished_at = ?3
              WHERE status IN (?4, ?5)",
             params![
-                TASK_FAILED,
-                "应用在任务执行期间退出，任务已中断，请重新发送。",
+                TASK_INTERRUPTED,
+                "应用在任务执行期间退出，任务已中断，可点击“继续运行”恢复。",
                 now_iso(),
                 TASK_RUNNING,
                 TASK_WAITING_APPROVAL
@@ -1557,8 +1902,8 @@ impl Db {
         let id = new_id();
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO audit_log(id, session_id, task_id, tool, command, cwd, decision, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO audit_log(id, session_id, task_id, tool, command, cwd, decision, rule_source, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 id,
                 audit.session_id,
@@ -1567,6 +1912,7 @@ impl Db {
                 audit.command,
                 audit.cwd,
                 audit.decision,
+                audit.rule_source,
                 now_iso()
             ],
         )?;
@@ -1591,7 +1937,7 @@ impl Db {
     pub fn list_audit(&self, session_id: &str, limit: u32) -> AppResult<Vec<AuditEntry>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT seq, id, session_id, task_id, tool, command, cwd, decision, exit_code,
+            "SELECT seq, id, session_id, task_id, tool, command, cwd, decision, rule_source, exit_code,
                     duration_ms, output_preview, created_at
              FROM audit_log WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
         )?;
@@ -1605,10 +1951,11 @@ impl Db {
                 command: row.get(5)?,
                 cwd: row.get(6)?,
                 decision: row.get(7)?,
-                exit_code: row.get(8)?,
-                duration_ms: row.get(9)?,
-                output_preview: row.get(10)?,
-                created_at: row.get(11)?,
+                rule_source: row.get(8)?,
+                exit_code: row.get(9)?,
+                duration_ms: row.get(10)?,
+                output_preview: row.get(11)?,
+                created_at: row.get(12)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1632,9 +1979,11 @@ mod tests {
             task_id: None,
             role: "user",
             content: "帮我整理本周的项目进度周报",
+            reasoning: None,
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            attachments: None,
         })
         .unwrap();
         let messages = db.list_messages(&session.id).unwrap();
@@ -1666,14 +2015,66 @@ mod tests {
             task_id: None,
             role: "user",
             content: "alpha beta gamma delta",
+            reasoning: None,
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            attachments: None,
         })
         .unwrap();
         assert_eq!(db.search_messages("beta", 10).unwrap().len(), 1);
         db.delete_session(&session.id).unwrap();
         assert!(db.search_messages("beta", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_stats_and_clear_remove_all_sessions_and_messages() {
+        let db = Db::open_in_memory().unwrap();
+        let session = db.create_session("测试", Some("ws-1")).unwrap();
+        let task = db.create_task(&session.id, "任务").unwrap();
+        db.insert_message(NewMessage {
+            session_id: &session.id,
+            task_id: Some(&task.id),
+            role: "user",
+            content: "alpha beta gamma",
+            reasoning: Some("thinking"),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+        })
+        .unwrap();
+        db.insert_message(NewMessage {
+            session_id: &session.id,
+            task_id: Some(&task.id),
+            role: "assistant",
+            content: "delta epsilon",
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+        })
+        .unwrap();
+        db.set_session_context(&session.id, "摘要", 2).unwrap();
+        assert!(db.has_running_task().unwrap());
+        let stats = db.history_stats().unwrap();
+        assert_eq!(stats.count, 2);
+        let expected = ("alpha beta gamma".len()
+            + "thinking".len()
+            + "delta epsilon".len()
+            + "摘要".len()) as i64;
+        assert_eq!(stats.bytes, expected);
+
+        db.clear_history().unwrap();
+        assert_eq!(
+            db.history_stats().unwrap(),
+            HistoryStats { count: 0, bytes: 0 }
+        );
+        assert!(db.list_sessions().unwrap().is_empty());
+        assert!(db.list_tasks(&session.id).unwrap().is_empty());
+        assert!(db.search_messages("beta", 10).unwrap().is_empty());
+        assert!(!db.has_running_task().unwrap());
     }
 
     #[test]
@@ -1694,7 +2095,7 @@ mod tests {
             .unwrap();
         assert_eq!(db.recover_interrupted_tasks().unwrap(), 1);
         let recovered = db.get_task(&task.id).unwrap().unwrap();
-        assert_eq!(recovered.status, TASK_FAILED);
+        assert_eq!(recovered.status, TASK_INTERRUPTED);
         assert!(recovered.error.unwrap().contains("中断"));
         assert_eq!(recovered.steps[0].id, step.id);
         assert_eq!(recovered.steps[0].status, "failed");
@@ -1719,7 +2120,7 @@ mod tests {
         db.set_step_status(&step.id, "completed", Some("已写入"))
             .unwrap();
         db.set_task_model(&task.id, "测试模型").unwrap();
-        db.set_task_usage(&task.id, 300, 120, 200, 40, 1000).unwrap();
+        db.set_task_usage(&task.id, 300, 120, 200, 40, 1000, 120).unwrap();
         assert!(db.running_task_id(&session.id).unwrap().as_deref() == Some(task.id.as_str()));
         let updated = db.set_task_status(&task.id, TASK_COMPLETED, None).unwrap();
         assert_eq!(updated.steps.len(), 1);
@@ -1730,6 +2131,7 @@ mod tests {
         assert_eq!(updated.cached_tokens, 200);
         assert_eq!(updated.reasoning_tokens, 40);
         assert_eq!(updated.generation_ms, 1000);
+        assert_eq!(updated.first_token_ms, 120);
         assert!(db.running_task_id(&session.id).unwrap().is_none());
 
         let artifact = db

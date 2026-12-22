@@ -213,7 +213,7 @@ export function BrowserPanel({ active }: { active: boolean }) {
             autoComplete="off"
             aria-label="浏览器地址"
             placeholder="输入网址"
-            className="h-7 w-full rounded-lg border border-line bg-panel/70 px-2.5 font-mono text-[11.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:bg-white"
+            className="h-7 w-full rounded-lg border border-line bg-panel/70 px-2.5 font-mono text-[11.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:bg-surface"
           />
         </form>
         <button
@@ -235,21 +235,21 @@ export function BrowserPanel({ active }: { active: boolean }) {
             type="button"
             aria-label="关闭错误提示"
             onClick={() => setError(null)}
-            className="shrink-0 rounded-md p-1 transition hover:bg-white/50"
+            className="shrink-0 rounded-md p-1 transition hover:bg-surface/50"
           >
             <X className="size-3.5" />
           </button>
         </div>
       )}
 
-      <div className="relative min-h-0 flex-1 bg-white">
+      <div className="relative min-h-0 flex-1 bg-surface">
         <div
           ref={viewportRef}
           className="absolute inset-0 flex items-center justify-center bg-panel/30 px-8 text-center"
         >
           {!hasPage && (
             <div className="flex flex-col items-center gap-2.5">
-              <span className="flex size-11 items-center justify-center rounded-2xl border border-line bg-white text-muted">
+              <span className="flex size-11 items-center justify-center rounded-2xl border border-line bg-surface text-muted">
                 <Globe className="size-5" strokeWidth={1.6} />
               </span>
               <p className="text-[12px] leading-[1.65] text-muted">输入网址开始浏览</p>

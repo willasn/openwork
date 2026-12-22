@@ -94,7 +94,7 @@ export function Select<T extends string>({
           }
         }}
         className={cn(
-          "flex h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-line bg-white px-3.5 text-left text-[13.5px] font-medium text-ink outline-none transition focus-visible:border-brand/40 focus-visible:ring-4 focus-visible:ring-brand/8",
+          "flex h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3.5 text-left text-[13.5px] font-medium text-ink outline-none transition focus-visible:border-brand/40 focus-visible:ring-4 focus-visible:ring-brand/8",
           open && "border-brand/40 ring-4 ring-brand/8",
           disabled && "cursor-default opacity-55",
         )}

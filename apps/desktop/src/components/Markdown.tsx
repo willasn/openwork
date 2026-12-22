@@ -1,8 +1,17 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 import { api } from "../lib/api";
+import { getResolvedTheme, subscribeResolvedTheme } from "../lib/theme";
 import { cn } from "../lib/utils";
 
 const REMARK_PLUGINS = [remarkGfm];
@@ -65,7 +74,10 @@ function loadHighlighter(): Promise<Highlighter> {
         import("shiki/engine/javascript"),
       ]);
       return createHighlighterCore({
-        themes: [import("shiki/themes/github-light.mjs")],
+        themes: [
+          import("shiki/themes/github-light.mjs"),
+          import("shiki/themes/github-dark.mjs"),
+        ],
         langs: [
           import("shiki/langs/bash.mjs"),
           import("shiki/langs/css.mjs"),
@@ -97,6 +109,7 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
   const normalized = useMemo(() => normalizeLang(lang), [lang]);
+  const resolvedTheme = useSyncExternalStore(subscribeResolvedTheme, getResolvedTheme);
 
   useEffect(() => {
     let cancelled = false;
@@ -106,7 +119,10 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
       .then((highlighter) => {
         if (cancelled) return null;
         try {
-          return highlighter.codeToHtml(code, { lang: normalized, theme: "github-light" });
+          return highlighter.codeToHtml(code, {
+            lang: normalized,
+            theme: resolvedTheme === "dark" ? "github-dark" : "github-light",
+          });
         } catch {
           return null;
         }
@@ -120,7 +136,7 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
     return () => {
       cancelled = true;
     };
-  }, [code, normalized]);
+  }, [code, normalized, resolvedTheme]);
 
   useEffect(
     () => () => {
@@ -143,8 +159,8 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
   const label = normalized === "text" ? "文本" : normalized;
 
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-line bg-[#f7f5f0]">
-      <div className="flex items-center justify-between border-b border-line/80 bg-[#f1eee7] py-1.5 pl-3.5 pr-2">
+    <div className="my-3 overflow-hidden rounded-xl border border-line bg-panel">
+      <div className="flex items-center justify-between border-b border-line/80 bg-canvas py-1.5 pl-3.5 pr-2">
         <span className="font-mono text-[10.5px] font-medium uppercase tracking-[0.08em] text-muted">
           {label}
         </span>
@@ -152,7 +168,7 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
           type="button"
           onClick={() => void copy()}
           aria-label="复制代码"
-          className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-muted transition hover:bg-white hover:text-ink"
+          className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-muted transition hover:bg-surface hover:text-ink"
         >
           {copied ? (
             <>
@@ -212,7 +228,7 @@ const markdownComponents: Components = {
   },
   table({ children }) {
     return (
-      <div className="scroll-thin my-3 overflow-x-auto rounded-xl border border-line bg-white">
+      <div className="scroll-thin my-3 overflow-x-auto rounded-xl border border-line bg-surface">
         <table>{children}</table>
       </div>
     );

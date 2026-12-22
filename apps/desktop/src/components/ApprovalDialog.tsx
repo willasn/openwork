@@ -3,10 +3,12 @@ import {
   Folder,
   Loader2,
   MessageSquareText,
+  MousePointer2,
   Play,
   Plug,
   ShieldAlert,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
@@ -26,7 +28,7 @@ export function ApprovalDialog() {
   const sessions = useAppStore((state) => state.sessions);
   const respondApproval = useAppStore((state) => state.respondApproval);
   const approval = approvals.length > 0 ? approvals[0] : null;
-  const [busy, setBusy] = useState<"allow" | "deny" | null>(null);
+  const [busy, setBusy] = useState<"allow" | "deny" | "session" | "always" | null>(null);
 
   useEffect(() => {
     setBusy(null);
@@ -35,13 +37,18 @@ export function ApprovalDialog() {
   if (!approval) return null;
 
   const isMcp = approval.kind === "mcp";
+  const isFile = approval.kind === "file";
+  const isComputer = approval.kind === "computer";
   const sessionTitle =
     sessions.find((session) => session.id === approval.sessionId)?.title ?? "";
 
-  const decide = async (allow: boolean) => {
-    setBusy(allow ? "allow" : "deny");
+  const decide = async (
+    allow: boolean,
+    remember?: "session" | "always",
+  ) => {
+    setBusy(allow ? (remember ?? "allow") : "deny");
     try {
-      await respondApproval(approval.approvalId, allow);
+      await respondApproval(approval.approvalId, allow, remember ?? null);
     } finally {
       setBusy(null);
     }
@@ -57,6 +64,10 @@ export function ApprovalDialog() {
           <div className="relative flex size-11 shrink-0 items-center justify-center rounded-2xl bg-amber-soft text-amber">
             {isMcp ? (
               <Plug className="size-5" strokeWidth={1.9} />
+            ) : isFile ? (
+              <Trash2 className="size-5" strokeWidth={1.9} />
+            ) : isComputer ? (
+              <MousePointer2 className="size-5" strokeWidth={1.9} />
             ) : (
               <Terminal className="size-5" strokeWidth={1.9} />
             )}
@@ -65,10 +76,22 @@ export function ApprovalDialog() {
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-ink">
-                {isMcp ? "需要你确认这次工具调用" : "需要你确认这条命令"}
+                {isMcp
+                  ? "需要你确认这次工具调用"
+                  : isFile
+                    ? "需要你确认这次文件操作"
+                    : isComputer
+                      ? "需要你确认这次电脑操作"
+                      : "需要你确认这条命令"}
               </h2>
               <span className="rounded-full bg-amber-soft px-2 py-0.5 text-[10.5px] font-medium text-amber">
-                {isMcp ? "外部 MCP" : "终端执行"}
+                {isMcp
+                  ? "外部 MCP"
+                  : isFile
+                    ? "文件操作"
+                    : isComputer
+                      ? "电脑操作"
+                      : "终端执行"}
               </span>
             </div>
             <p className="mt-1.5 text-[12.5px] leading-[1.7] text-muted">
@@ -76,6 +99,16 @@ export function ApprovalDialog() {
                 <>
                   Agent 想通过 MCP 服务「{approval.mcpServer ?? approval.cwd}」调用工具
                   <span className="font-medium text-ink-soft"> {approval.mcpTool ?? approval.command}</span>
+                  {sessionTitle ? `（任务「${sessionTitle}」）` : ""}，确认后才会执行。
+                </>
+              ) : isFile ? (
+                <>
+                  Agent 想修改当前工作区内的文件
+                  {sessionTitle ? `（任务「${sessionTitle}」）` : ""}，确认后才会执行。
+                </>
+              ) : isComputer ? (
+                <>
+                  Agent 想模拟鼠标或键盘操作本机桌面
                   {sessionTitle ? `（任务「${sessionTitle}」）` : ""}，确认后才会执行。
                 </>
               ) : (
@@ -101,10 +134,12 @@ export function ApprovalDialog() {
           ) : (
             <div>
               <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-faint">
-                命令
+                {isFile || isComputer ? "操作" : "命令"}
               </div>
               <pre className="scroll-thin max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[#2c3a35] bg-[#18231f] px-4 py-3.5 font-mono text-[12.5px] leading-[1.7] text-[#e8f0ec]">
-                <span className="mr-2 select-none text-[#7fae9d]">$</span>
+                {!isFile && !isComputer && (
+                  <span className="mr-2 select-none text-[#7fae9d]">$</span>
+                )}
                 {approval.command}
               </pre>
             </div>
@@ -123,12 +158,14 @@ export function ApprovalDialog() {
           <div className="flex items-start gap-2.5 rounded-xl border border-line bg-panel/60 px-3.5 py-2.5">
             {isMcp ? (
               <Plug className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.9} />
+            ) : isComputer ? (
+              <MousePointer2 className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.9} />
             ) : (
               <Folder className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.9} />
             )}
             <div className="min-w-0">
               <div className="text-[10.5px] font-medium text-faint">
-                {isMcp ? "MCP 服务" : "工作目录"}
+                {isMcp ? "MCP 服务" : isComputer ? "操作范围" : "工作目录"}
               </div>
               <div className="mt-0.5 break-all font-mono text-[11px] leading-[1.55] text-ink-soft">
                 {isMcp ? (approval.mcpServer ?? approval.cwd) : approval.cwd}
@@ -136,26 +173,37 @@ export function ApprovalDialog() {
             </div>
           </div>
 
-          <div className="flex items-start gap-2 rounded-xl bg-amber-soft/60 px-3.5 py-2.5 text-[11.5px] leading-[1.65] text-[#7a5219]">
+          <div className="flex items-start gap-2 rounded-xl bg-amber-soft/60 px-3.5 py-2.5 text-[11.5px] leading-[1.65] text-amber">
             <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-amber" strokeWidth={2} />
             <span>
               {isMcp
                 ? "工具由外部 MCP 服务提供，可能读写文件或访问网络，请确认内容安全后再允许。拒绝后 Agent 会说明情况或换方案。"
-                : "命令会以你的用户权限在本机执行，请确认内容安全后再允许。拒绝后 Agent 会换一种方式继续，或向你说明原因。"}
+                : isFile
+                  ? "删除操作会立即从工作区移除目标，删除后可用任务快照还原（跳过快照的大文件/二进制除外）。拒绝后 Agent 会说明情况或换方案。"
+                  : isComputer
+                    ? "鼠标与键盘操作会直接作用于本机桌面上的应用，请确认操作内容与目的后再允许。拒绝后 Agent 会说明情况或换方案。"
+                    : "命令会以你的用户权限在本机执行，请确认内容安全后再允许。拒绝后 Agent 会换一种方式继续，或向你说明原因。"}
             </span>
           </div>
         </div>
 
         <div className="mt-5 flex items-center justify-between gap-3 border-t border-line bg-panel/60 px-6 py-4">
           <div className="min-w-0 text-[11px] text-faint">
-            {approvals.length > 1 ? `还有 ${approvals.length - 1} 个待确认请求` : "等待你的决定…"}
+            <div>
+              {approvals.length > 1 ? `还有 ${approvals.length - 1} 个待确认请求` : "等待你的决定…"}
+            </div>
+            {approval.ruleSource && (
+              <div className="mt-0.5 truncate font-mono text-[10px]" title={approval.ruleSource}>
+                规则：{approval.ruleSource}
+              </div>
+            )}
           </div>
-          <div className="flex shrink-0 gap-2">
+          <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
             <button
               type="button"
               disabled={busy !== null}
               onClick={() => void decide(false)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-white px-4 py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
+              className="inline-flex items-center gap-1 rounded-xl border border-line bg-surface px-3 py-2 text-[12px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
             >
               {busy === "deny" ? (
                 <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
@@ -167,15 +215,39 @@ export function ApprovalDialog() {
             <button
               type="button"
               disabled={busy !== null}
+              onClick={() => void decide(true, "session")}
+              title="本次应用运行期间自动允许同类操作（按工具或该命令）"
+              className="inline-flex items-center gap-1 rounded-xl border border-line bg-surface px-3 py-2 text-[12px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
+            >
+              {busy === "session" ? (
+                <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+              ) : null}
+              本会话允许
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void decide(true, "always")}
+              title="写入 permissions.json，重启后仍生效"
+              className="inline-flex items-center gap-1 rounded-xl border border-line bg-surface px-3 py-2 text-[12px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
+            >
+              {busy === "always" ? (
+                <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+              ) : null}
+              始终允许
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
               onClick={() => void decide(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-[12.5px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(27,92,75,0.85)] transition hover:bg-brand-strong disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-3.5 py-2 text-[12px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(27,92,75,0.85)] transition hover:bg-brand-strong disabled:opacity-60"
             >
               {busy === "allow" ? (
                 <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />
               ) : (
                 <Play className="size-3.5" fill="currentColor" strokeWidth={0} />
               )}
-              允许执行
+              允许一次
             </button>
           </div>
         </div>
