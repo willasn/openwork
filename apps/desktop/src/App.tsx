@@ -14,6 +14,7 @@ import { ChatView } from "./components/ChatView";
 import { CreateWorkspaceDialog } from "./components/CreateWorkspaceDialog";
 import { LogoMark } from "./components/Brand";
 import { RightSidebar } from "./components/RightSidebar";
+import { SearchDialog } from "./components/SearchDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { TerminalPanel } from "./components/TerminalPanel";
@@ -38,7 +39,7 @@ function BootScreen() {
 function BootError({ message }: { message: string }) {
   return (
     <div className="flex h-screen w-screen items-center justify-center bg-canvas px-8">
-      <div className="w-full max-w-[460px] rounded-2xl border border-line bg-surface p-6 shadow-[0_24px_60px_-40px_rgba(20,18,14,0.55)]">
+      <div className="w-full max-w-[460px] rounded-2xl border border-line bg-surface p-6 shadow-[0_24px_60px_-40px_rgba(15,23,42,0.55)]">
         <div className="flex items-center gap-2.5">
           <span className="flex size-9 items-center justify-center rounded-xl bg-danger-soft text-danger">
             <AlertTriangle className="size-4.5" strokeWidth={1.9} />
@@ -80,6 +81,7 @@ export default function App() {
   const theme = useAppStore((state) => state.bootstrap?.settings.theme ?? null);
   const [sidebarWidth, setSidebarWidth] = useState(268);
   const [automationsOpen, setAutomationsOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [rightPanelWidth, setRightPanelWidth] = useState(360);
   const [rightPanelMaximized, setRightPanelMaximized] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -222,6 +224,7 @@ export default function App() {
         collapsed={sidebarCollapsed}
         resizing={resizing === "sidebar"}
         onToggle={() => setSidebarCollapsed((value) => !value)}
+        onOpenSearch={() => setSearchOpen(true)}
         onOpenAutomations={() => setAutomationsOpen(true)}
         onCloseAutomations={() => setAutomationsOpen(false)}
       />
@@ -231,15 +234,31 @@ export default function App() {
           aria-orientation="vertical"
           aria-label="调整左侧栏宽度"
           onPointerDown={(event) => beginResize("sidebar", event)}
-          style={{ left: "var(--sidebar-width)" }}
+          onPointerMove={trackPanelHandle}
+          style={{ left: "calc(var(--sidebar-width) + 10px)" }}
           className="group absolute inset-y-0 z-30 w-2.5 -translate-x-1/2 cursor-col-resize touch-none select-none"
         >
-          <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-transparent transition-colors group-hover:bg-line-strong/80 group-active:bg-brand/50" />
+          <div
+            style={{
+              top: "var(--sep-y, 50%)",
+              background:
+                "linear-gradient(to bottom, transparent, rgba(63,109,246,0.14) 28%, rgba(63,109,246,0.85) 50%, rgba(63,109,246,0.14) 72%, transparent)",
+            }}
+            className="pointer-events-none absolute left-1/2 h-[360px] w-px -translate-x-1/2 -translate-y-1/2 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-active:opacity-100"
+          />
+          <div
+            style={{ top: "var(--sep-y, 50%)" }}
+            className="pointer-events-none absolute left-1/2 flex -translate-x-1/2 -translate-y-1/2 flex-col gap-[3px] opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-active:opacity-100"
+          >
+            <span className="h-[1.5px] w-2.5 rounded-full bg-brand/60" />
+            <span className="h-[1.5px] w-2.5 rounded-full bg-brand/60" />
+            <span className="h-[1.5px] w-2.5 rounded-full bg-brand/60" />
+          </div>
         </div>
       )}
       <div
         data-tauri-drag-region
-        className="flex min-w-0 flex-1 px-[10px] pb-[10px] pt-[6px]"
+        className="flex min-w-0 flex-1 px-[10px] pb-[10px]"
       >
         {automationsOpen ? (
           <AutomationView />
@@ -269,7 +288,7 @@ export default function App() {
                   style={{
                     top: "var(--sep-y, 50%)",
                     background:
-                      "linear-gradient(to bottom, transparent, rgba(27,92,75,0.14) 28%, rgba(27,92,75,0.85) 50%, rgba(27,92,75,0.14) 72%, transparent)",
+                      "linear-gradient(to bottom, transparent, rgba(63,109,246,0.14) 28%, rgba(63,109,246,0.85) 50%, rgba(63,109,246,0.14) 72%, transparent)",
                   }}
                   className="pointer-events-none absolute left-1/2 h-[360px] w-px -translate-x-1/2 -translate-y-1/2 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-active:opacity-100"
                 />
@@ -290,6 +309,7 @@ export default function App() {
           </>
         )}
       </div>
+      {searchOpen && <SearchDialog onClose={() => setSearchOpen(false)} />}
       {settingsOpen && <SettingsDialog />}
       {workspaceDialogOpen && <CreateWorkspaceDialog />}
       <ApprovalDialog />

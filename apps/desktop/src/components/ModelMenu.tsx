@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { Check, HelpCircle, Settings, Sparkles, Zap } from "lucide-react";
+import { Check, HelpCircle, Settings, Zap } from "lucide-react";
 import { THINKING_EFFORT_OPTIONS, resolveModelConfig } from "../lib/modelConfig";
 import type { ThinkingEffort } from "../lib/types";
 import { cn } from "../lib/utils";
@@ -118,14 +118,14 @@ export function ModelMenu({ modelName, onOpenSettings }: ModelMenuProps) {
           open ? "bg-rail text-ink" : "bg-canvas text-muted hover:text-ink",
         )}
       >
-        <Sparkles className="size-3.5 shrink-0" strokeWidth={1.8} />
-        <span className="truncate">模型 · {modelName || "未配置"}</span>
+        <Zap className="size-3.5 shrink-0" strokeWidth={1.8} />
+        <span className="truncate">{modelName || "未配置"}</span>
       </button>
 
       {open && (
         <div className="absolute bottom-full right-0 z-30 mb-2">
           <div className="relative" onMouseLeave={scheduleHoverClose}>
-            <div className="w-[268px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_22px_60px_-24px_rgba(20,18,14,0.55)]">
+            <div className="w-[268px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_22px_60px_-24px_rgba(15,23,42,0.55)]">
               <div
                 ref={listRef}
                 role="listbox"
@@ -196,7 +196,7 @@ export function ModelMenu({ modelName, onOpenSettings }: ModelMenuProps) {
                 aria-label={`${hoveredEntry.displayName} 模型设置`}
                 onMouseEnter={cancelHoverClose}
                 style={{ top: detailTop }}
-                className="absolute right-full mr-2 w-[300px] rounded-2xl border border-line bg-surface p-3.5 shadow-[0_22px_60px_-24px_rgba(20,18,14,0.55)]"
+                className="absolute right-full mr-2 w-[300px] rounded-2xl border border-line bg-surface p-3.5 shadow-[0_22px_60px_-24px_rgba(15,23,42,0.55)]"
               >
                 <div className="min-w-0">
                   <div className="truncate text-[13.5px] font-semibold text-ink">

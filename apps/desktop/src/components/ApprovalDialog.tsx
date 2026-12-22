@@ -58,7 +58,7 @@ export function ApprovalDialog() {
     <Modal dismissable={false} className="max-w-[560px]">
       <div
         role="document"
-        className="overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_32px_90px_-32px_rgba(20,18,14,0.65)]"
+        className="overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_32px_90px_-32px_rgba(15,23,42,0.65)]"
       >
         <div className="flex items-start gap-3.5 px-6 pb-5 pt-6">
           <div className="relative flex size-11 shrink-0 items-center justify-center rounded-2xl bg-amber-soft text-amber">
@@ -127,7 +127,7 @@ export function ApprovalDialog() {
               <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-faint">
                 调用参数
               </div>
-              <pre className="scroll-thin max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[#2c3a35] bg-[#18231f] px-4 py-3.5 font-mono text-[12px] leading-[1.65] text-[#e8f0ec]">
+              <pre className="scroll-thin max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[#2a3240] bg-[#10141a] px-4 py-3.5 font-mono text-[12px] leading-[1.65] text-[#e9ecf2]">
                 {prettyJson(approval.mcpArguments)}
               </pre>
             </div>
@@ -136,9 +136,9 @@ export function ApprovalDialog() {
               <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-faint">
                 {isFile || isComputer ? "操作" : "命令"}
               </div>
-              <pre className="scroll-thin max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[#2c3a35] bg-[#18231f] px-4 py-3.5 font-mono text-[12.5px] leading-[1.7] text-[#e8f0ec]">
+              <pre className="scroll-thin max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[#2a3240] bg-[#10141a] px-4 py-3.5 font-mono text-[12.5px] leading-[1.7] text-[#e9ecf2]">
                 {!isFile && !isComputer && (
-                  <span className="mr-2 select-none text-[#7fae9d]">$</span>
+                  <span className="mr-2 select-none text-[#7aa7ff]">$</span>
                 )}
                 {approval.command}
               </pre>
@@ -240,7 +240,7 @@ export function ApprovalDialog() {
               type="button"
               disabled={busy !== null}
               onClick={() => void decide(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-3.5 py-2 text-[12px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(27,92,75,0.85)] transition hover:bg-brand-strong disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-3.5 py-2 text-[12px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(63,109,246,0.85)] transition hover:bg-brand-strong disabled:opacity-60"
             >
               {busy === "allow" ? (
                 <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />

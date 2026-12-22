@@ -1,21 +1,21 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import {
   CalendarClock,
+  ChevronDown,
+  ChevronRight,
   Ellipsis,
   FolderKanban,
   FolderPlus,
   History,
-  MessageSquareText,
   Pencil,
   Pin,
   Plus,
   Search,
   Settings,
   Trash2,
-  X,
 } from "lucide-react";
-import { api } from "../lib/api";
 import type { Session, Workspace } from "../lib/types";
+import { useScrollFade } from "../lib/useScrollFade";
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { Modal } from "./Modal";
@@ -98,7 +98,7 @@ function RowMenu({ label, items }: { label: string; items: RowMenuItem[] }) {
           role="menu"
           aria-label={label}
           style={{ top: pos.top, right: pos.right }}
-          className="fixed z-50 w-[132px] rounded-xl border border-line bg-surface p-1 shadow-[0_18px_40px_-20px_rgba(20,18,14,0.5)]"
+          className="fixed z-50 w-[132px] rounded-xl border border-line bg-surface p-1 shadow-[0_18px_40px_-20px_rgba(15,23,42,0.5)]"
         >
           {items.map((item) => {
             const Icon = item.icon;
@@ -181,7 +181,7 @@ function SessionRow({
 
   if (confirming) {
     return (
-      <div className="flex items-center justify-between gap-2 rounded-xl bg-surface/80 px-3 py-2.5 ring-1 ring-line">
+      <div className="flex items-center justify-between gap-2 rounded-lg bg-surface px-2 py-1.5 ring-1 ring-line">
         <span className="truncate text-[12px] text-ink-soft">删除这个任务？</span>
         <div className="flex shrink-0 items-center gap-1">
           <button
@@ -209,14 +209,12 @@ function SessionRow({
   return (
     <div
       className={cn(
-        "group relative flex items-center rounded-xl transition-all",
-        active
-          ? "bg-surface shadow-[0_1px_2px_rgba(31,30,27,0.05)] ring-1 ring-line"
-          : "hover:bg-surface/55",
+        "group relative flex items-center rounded-lg transition-colors",
+        active ? "bg-brand-soft" : "hover:bg-rail",
       )}
     >
       {renaming ? (
-        <div className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5">
           <span className="size-1.5 shrink-0 rounded-full bg-brand" />
           <input
             autoFocus
@@ -246,7 +244,7 @@ function SessionRow({
           />
         </div>
       ) : (
-        <button type="button" onClick={onOpen} className="min-w-0 flex-1 px-3 py-2.5 text-left">
+        <button type="button" onClick={onOpen} className="min-w-0 flex-1 px-2 py-1.5 text-left">
           <div className="flex items-center gap-2">
             <span
               className={cn(
@@ -257,13 +255,17 @@ function SessionRow({
             <span
               className={cn(
                 "truncate text-[13px] leading-5",
-                active ? "font-semibold text-ink" : "font-medium text-ink-soft",
+                active ? "font-semibold text-brand-strong" : "font-medium text-ink-soft group-hover:text-ink",
               )}
             >
               {session.title || "新对话"}
             </span>
             {session.pinned && (
-              <Pin className="size-3 shrink-0 text-faint" strokeWidth={1.8} aria-label="已置顶" />
+              <Pin
+                className={cn("size-3 shrink-0", active ? "text-brand" : "text-faint")}
+                strokeWidth={1.8}
+                aria-label="已置顶"
+              />
             )}
           </div>
         </button>
@@ -314,12 +316,14 @@ export function Sidebar({
   collapsed,
   resizing,
   onToggle,
+  onOpenSearch,
   onOpenAutomations,
   onCloseAutomations,
 }: {
   collapsed: boolean;
   resizing: boolean;
   onToggle: () => void;
+  onOpenSearch: () => void;
   onOpenAutomations: () => void;
   onCloseAutomations: () => void;
 }) {
@@ -337,25 +341,27 @@ export function Sidebar({
   const deleteWorkspace = useAppStore((state) => state.deleteWorkspace);
   const startDraftInWorkspace = useAppStore((state) => state.startDraftInWorkspace);
   const switchWorkspace = useAppStore((state) => state.switchWorkspace);
-  const searchHits = useAppStore((state) => state.searchHits);
-  const setSearchHits = useAppStore((state) => state.setSearchHits);
 
-  const [query, setQuery] = useState("");
-  const [searching, setSearching] = useState(false);
   const [deletingWorkspace, setDeletingWorkspace] = useState<Workspace | null>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const focusSearchOnExpand = useRef(false);
+  const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Set<string>>(new Set());
+  const { scrollRef: recentScrollRef, fadeRef: recentFadeRef } = useScrollFade<HTMLDivElement>();
 
-  useEffect(() => {
-    if (collapsed || !focusSearchOnExpand.current) return;
-    focusSearchOnExpand.current = false;
-    const frame = window.requestAnimationFrame(() => searchInputRef.current?.focus());
-    return () => window.cancelAnimationFrame(frame);
-  }, [collapsed]);
+  const toggleWorkspaceCollapsed = (id: string) => {
+    setCollapsedWorkspaces((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
-  const expandForSearch = () => {
-    focusSearchOnExpand.current = true;
-    onToggle();
+  const expandWorkspace = (id: string) => {
+    setCollapsedWorkspaces((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
   };
 
   const workspaces = useMemo(() => bootstrap?.workspaces ?? [], [bootstrap?.workspaces]);
@@ -374,44 +380,6 @@ export function Sidebar({
     () => sessions.filter((session) => !session.workspaceId),
     [sessions],
   );
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (!trimmed) {
-      setSearching(false);
-      setSearchHits(null);
-      return;
-    }
-    let cancelled = false;
-    setSearching(true);
-    const timer = window.setTimeout(async () => {
-      try {
-        const hits = await api.searchMessages(trimmed, 12);
-        if (!cancelled) setSearchHits(hits);
-      } catch {
-        if (!cancelled) setSearchHits([]);
-      } finally {
-        if (!cancelled) setSearching(false);
-      }
-    }, 220);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [query, setSearchHits]);
-
-  const filteredSessions = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return unassignedSessions;
-    return unassignedSessions.filter((session) => session.title.toLowerCase().includes(q));
-  }, [query, unassignedSessions]);
-
-  const visibleHits = useMemo(() => {
-    if (!searchHits) return null;
-    const ids = new Set(unassignedSessions.map((session) => session.id));
-    return searchHits.filter((hit) => ids.has(hit.sessionId));
-  }, [searchHits, unassignedSessions]);
-
-  const hasQuery = query.trim().length > 0;
 
   return (
     <>
@@ -422,58 +390,47 @@ export function Sidebar({
         !resizing && "transition-[width] duration-200",
       )}
     >
-      <div data-tauri-drag-region className="relative h-[64px] shrink-0">
+      <div data-tauri-drag-region className="relative h-10 shrink-0">
         <button
           type="button"
           onClick={onToggle}
           aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"}
           title={collapsed ? "展开侧边栏" : "收起侧边栏"}
-          className="absolute right-1.5 top-[19px] flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface/70 hover:text-ink"
+          className="absolute right-1.5 top-1 flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface/70 hover:text-ink"
         >
           <PanelIcon side="left" />
         </button>
       </div>
       {!collapsed && (
-        <div className="space-y-2.5 px-4 pt-1">
+        <div className="space-y-0.5 px-3 pt-1">
         <button
           type="button"
           onClick={() => {
-            setQuery("");
             startDraft();
             onCloseAutomations();
           }}
-          className="group flex w-full items-center gap-2.5 rounded-xl border border-line-strong/70 bg-surface px-3 py-2.5 text-[13px] font-semibold text-ink shadow-[0_1px_2px_rgba(31,30,27,0.04)] transition hover:border-brand/35 hover:shadow-[0_5px_16px_-10px_rgba(27,92,75,0.55)] active:scale-[0.995]"
+          className="flex h-[34px] w-full items-center gap-2 rounded-[10px] px-2 text-[13px] font-semibold text-ink transition hover:bg-rail"
         >
-          <span className="flex size-6 items-center justify-center rounded-lg bg-brand text-white transition group-hover:bg-brand-strong">
-            <Plus className="size-4" strokeWidth={2.3} />
-          </span>
-          新建任务
-          <span className="ml-auto text-[10.5px] font-medium tracking-wide text-faint">⌘N</span>
+          <Plus className="size-4 shrink-0 text-muted" strokeWidth={2} />
+          <span className="flex-1 text-left">新建任务</span>
+          <span className="text-[10.5px] font-medium tracking-wide text-faint">⌘N</span>
         </button>
 
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint" />
-          <input
-            ref={searchInputRef}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索会话与消息"
-            aria-label="搜索会话与消息"
-            className="w-full rounded-xl border border-transparent bg-surface/45 py-2 pl-8 pr-7 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-line-strong/70 focus:bg-surface/85"
-          />
-          {query && (
-            <button
-              type="button"
-              aria-label="清空搜索"
-              onClick={() => setQuery("")}
-              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-faint transition hover:text-ink"
-            >
-              <X className="size-3" />
-            </button>
-          )}
-        </div>
-        <button type="button" onClick={onOpenAutomations} className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-surface/60 hover:text-ink">
-          <CalendarClock className="size-4 text-muted" strokeWidth={1.8} />自动化
+        <button
+          type="button"
+          onClick={onOpenSearch}
+          className="flex h-[34px] w-full items-center gap-2 rounded-[10px] px-2 text-[13px] font-medium text-ink-soft transition hover:bg-rail hover:text-ink"
+        >
+          <Search className="size-4 shrink-0 text-muted" strokeWidth={1.8} />
+          <span className="flex-1 text-left">搜索</span>
+        </button>
+        <button
+          type="button"
+          onClick={onOpenAutomations}
+          className="flex h-[34px] w-full items-center gap-2 rounded-[10px] px-2 text-[13px] font-medium text-ink-soft transition hover:bg-rail hover:text-ink"
+        >
+          <CalendarClock className="size-4 shrink-0 text-muted" strokeWidth={1.8} />
+          <span className="flex-1 text-left">自动化</span>
         </button>
         </div>
       )}
@@ -493,97 +450,116 @@ export function Sidebar({
             <Plus className="size-3.5" strokeWidth={2} />
           </button>
         </div>
-        <div className="space-y-1">
+        <div className="space-y-0.5">
           {workspaces.map((workspace) => {
             const active = workspace.id === activeWorkspaceId;
+            const wsSessions = sessionsByWorkspace.get(workspace.id) ?? [];
+            const collapsedGroup = collapsedWorkspaces.has(workspace.id);
             return (
               <div key={workspace.id}>
-                <div
-                  className={cn(
-                    "group relative flex items-center rounded-xl transition-all",
-                    active
-                      ? "bg-surface shadow-[0_1px_2px_rgba(31,30,27,0.05)] ring-1 ring-line"
-                      : "hover:bg-surface/55",
+                <div className="group relative flex h-8 items-center rounded-lg pl-0.5 pr-1 transition-colors hover:bg-rail">
+                  {wsSessions.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => toggleWorkspaceCollapsed(workspace.id)}
+                      aria-label={collapsedGroup ? "展开会话" : "折叠会话"}
+                      aria-expanded={!collapsedGroup}
+                      className="flex size-4 shrink-0 items-center justify-center text-faint transition hover:text-ink"
+                    >
+                      {collapsedGroup ? (
+                        <ChevronRight className="size-3.5" strokeWidth={1.9} />
+                      ) : (
+                        <ChevronDown className="size-3.5" strokeWidth={1.9} />
+                      )}
+                    </button>
+                  ) : (
+                    <span className="size-4 shrink-0" />
                   )}
-                >
-                  <button
-                  type="button"
-                  onClick={() => void switchWorkspace(workspace.id)}
-                  title={workspace.folders.join("\n")}
-                  className="flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left"
-                >
-                  <WorkspaceIcon
-                    icon={workspace.icon}
-                    color={workspace.color}
-                    className="size-4 shrink-0"
-                  />
-                  <span
-                    className={cn(
-                      "truncate text-[13px]",
-                      active ? "font-semibold text-ink" : "font-medium text-ink-soft",
-                    )}
-                  >
-                    {workspace.name}
-                  </span>
-                  {workspace.pinned && (
-                    <Pin className="size-3 shrink-0 text-faint" strokeWidth={1.8} aria-label="已置顶" />
-                  )}
-                </button>
-                <div
-                  className={cn(
-                    "mr-1 flex shrink-0 items-center gap-0.5 transition-opacity focus-within:opacity-100 group-hover:opacity-100",
-                    active ? "opacity-100" : "opacity-0",
-                  )}
-                >
-                  <RowMenu
-                    label="工作区更多操作"
-                    items={[
-                      {
-                        label: workspace.pinned ? "取消置顶" : "置顶",
-                        icon: Pin,
-                        onSelect: () => void pinWorkspace(workspace.id, !workspace.pinned),
-                      },
-                      {
-                        label: "编辑",
-                        icon: Pencil,
-                        onSelect: () => openWorkspaceEdit(workspace.id),
-                      },
-                      {
-                        label: "删除",
-                        icon: Trash2,
-                        danger: true,
-                        onSelect: () => setDeletingWorkspace(workspace),
-                      },
-                    ]}
-                  />
                   <button
                     type="button"
-                    onClick={() => void startDraftInWorkspace(workspace.id)}
-                    aria-label="新建会话"
-                    title="新建会话"
-                    className="rounded-lg p-1.5 text-faint transition hover:bg-canvas hover:text-ink"
+                    onClick={() => {
+                      expandWorkspace(workspace.id);
+                      void switchWorkspace(workspace.id);
+                    }}
+                    title={workspace.folders.join("\n")}
+                    className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-1.5 text-left"
                   >
-                    <Plus className="size-3.5" strokeWidth={2} />
-                  </button>
-                </div>
-                </div>
-                <div className="ml-4 mt-1 space-y-1 border-l border-line/70 pl-2">
-                  {(sessionsByWorkspace.get(workspace.id) ?? []).map((session) => (
-                    <SessionRow
-                      key={session.id}
-                      session={session}
-                      active={session.id === activeSessionId}
-                      running={Boolean(runningTasks[session.id])}
-                      onOpen={() => {
-                        setQuery("");
-                        onCloseAutomations();
-                        if (!active) void switchWorkspace(workspace.id);
-                        void openSession(session.id);
-                      }}
-                      onDelete={() => void removeSession(session.id)}
+                    <WorkspaceIcon
+                      icon={workspace.icon}
+                      color={workspace.color}
+                      className="size-4 shrink-0"
                     />
-                  ))}
+                    <span
+                      className={cn(
+                        "truncate text-[13px]",
+                        active ? "font-semibold text-ink" : "font-medium text-muted",
+                      )}
+                    >
+                      {workspace.name}
+                    </span>
+                    {workspace.pinned && (
+                      <Pin className="size-3 shrink-0 text-faint" strokeWidth={1.8} aria-label="已置顶" />
+                    )}
+                  </button>
+                  <div
+                    className={cn(
+                      "flex shrink-0 items-center gap-0.5 transition-opacity focus-within:opacity-100 group-hover:opacity-100",
+                      active ? "opacity-100" : "opacity-0",
+                    )}
+                  >
+                    <RowMenu
+                      label="工作区更多操作"
+                      items={[
+                        {
+                          label: workspace.pinned ? "取消置顶" : "置顶",
+                          icon: Pin,
+                          onSelect: () => void pinWorkspace(workspace.id, !workspace.pinned),
+                        },
+                        {
+                          label: "编辑",
+                          icon: Pencil,
+                          onSelect: () => openWorkspaceEdit(workspace.id),
+                        },
+                        {
+                          label: "删除",
+                          icon: Trash2,
+                          danger: true,
+                          onSelect: () => setDeletingWorkspace(workspace),
+                        },
+                      ]}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        expandWorkspace(workspace.id);
+                        void startDraftInWorkspace(workspace.id);
+                      }}
+                      aria-label="新建会话"
+                      title="新建会话"
+                      className="rounded-lg p-1.5 text-faint transition hover:bg-canvas hover:text-ink"
+                    >
+                      <Plus className="size-3.5" strokeWidth={2} />
+                    </button>
+                  </div>
                 </div>
+                {!collapsedGroup && wsSessions.length > 0 && (
+                  <div className="mb-1 mt-0.5 space-y-0.5 pl-[22px]">
+                    {wsSessions.map((session) => (
+                      <SessionRow
+                        key={session.id}
+                        session={session}
+                        active={session.id === activeSessionId}
+                        running={Boolean(runningTasks[session.id])}
+                        onOpen={() => {
+                          onCloseAutomations();
+                          if (!active) void switchWorkspace(workspace.id);
+                          void openSession(session.id);
+                        }}
+                        onDelete={() => void removeSession(session.id)}
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -605,74 +581,56 @@ export function Sidebar({
 
       <div className={cn("mt-5 flex items-center justify-between px-5 pb-2", collapsed && "hidden")}>
         <span className="text-[10.5px] font-semibold uppercase tracking-[0.14em] text-faint">
-          {hasQuery ? "搜索结果" : "最近任务"}
+          最近任务
         </span>
-        {!hasQuery && unassignedSessions.length > 0 && (
-          <span className="text-[10.5px] font-medium text-faint">{unassignedSessions.length}</span>
-        )}
+        <div className="flex items-center gap-1">
+          {unassignedSessions.length > 0 && (
+            <span className="text-[10.5px] font-medium text-faint">{unassignedSessions.length}</span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              startDraft();
+              onCloseAutomations();
+            }}
+            aria-label="新建临时任务"
+            title="新建临时任务"
+            className="flex size-6 shrink-0 items-center justify-center rounded-lg text-faint transition hover:bg-surface/60 hover:text-ink"
+          >
+            <Plus className="size-3.5" strokeWidth={2} />
+          </button>
+        </div>
       </div>
 
-      <div className={cn("scroll-thin min-h-0 flex-1 space-y-1 overflow-y-auto px-3 pb-3", collapsed && "hidden")}>
-        {filteredSessions.map((session) => (
-          <SessionRow
-            key={session.id}
-            session={session}
-            active={session.id === activeSessionId}
-            running={Boolean(runningTasks[session.id])}
-            onOpen={() => {
-              setQuery("");
-              onCloseAutomations();
-              void openSession(session.id);
-            }}
-            onDelete={() => void removeSession(session.id)}
-          />
-        ))}
+      <div ref={recentFadeRef} className={cn("relative min-h-0 flex-1", collapsed && "hidden")}>
+      <div
+        ref={recentScrollRef}
+        className="scroll-thin h-full space-y-1 overflow-y-auto px-3 pb-3"
+      >
+        <div className="space-y-0.5 pl-2">
+          {unassignedSessions.map((session) => (
+            <SessionRow
+              key={session.id}
+              session={session}
+              active={session.id === activeSessionId}
+              running={Boolean(runningTasks[session.id])}
+              onOpen={() => {
+                onCloseAutomations();
+                void openSession(session.id);
+              }}
+              onDelete={() => void removeSession(session.id)}
+            />
+          ))}
+        </div>
 
-        {!hasQuery && unassignedSessions.length === 0 && (
+        {unassignedSessions.length === 0 && (
           <div className="px-3 pt-6 text-center text-[12px] text-faint">
             没有最近任务
           </div>
         )}
-
-        {hasQuery && (
-          <div className="pt-1">
-            <div className="flex items-center gap-1.5 px-2 pb-1.5 pt-2 text-[10.5px] font-semibold uppercase tracking-[0.12em] text-faint">
-              <MessageSquareText className="size-3" />
-              消息匹配
-              {searching && <span className="font-normal normal-case tracking-normal">搜索中…</span>}
-            </div>
-            {visibleHits && visibleHits.length > 0 ? (
-              <div className="space-y-1">
-                {visibleHits.map((hit) => (
-                  <button
-                    key={hit.messageId}
-                    type="button"
-                    onClick={() => {
-                      setQuery("");
-                      onCloseAutomations();
-                      void openSession(hit.sessionId);
-                    }}
-                    className="block w-full rounded-xl px-3 py-2.5 text-left transition hover:bg-surface/60"
-                  >
-                    <div className="truncate text-[12px] font-medium text-ink-soft">
-                      {hit.sessionTitle}
-                    </div>
-                    <div className="mt-0.5 line-clamp-2 text-[11.5px] leading-[1.55] text-muted">
-                      {hit.snippet}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              !searching &&
-              filteredSessions.length === 0 && (
-                <div className="px-3 py-5 text-center text-[12px] text-faint">
-                  没有找到相关内容
-                </div>
-              )
-            )}
-          </div>
-        )}
+      </div>
+      <div aria-hidden="true" className="scroll-fade-top" />
+      <div aria-hidden="true" className="scroll-fade-bottom" />
       </div>
 
       <div className={cn("p-2", collapsed && "hidden")}>
@@ -695,12 +653,11 @@ export function Sidebar({
           />
           <nav
             aria-label="快捷入口"
-            className="pointer-events-auto absolute left-1.5 top-16 flex w-11 flex-col items-center gap-1 rounded-[22px] border border-line bg-surface p-1 shadow-[0_10px_26px_-20px_rgba(20,18,14,0.45),0_1px_2px_rgba(31,30,27,0.04)]"
+            className="pointer-events-auto absolute left-1.5 top-12 flex w-11 flex-col items-center gap-1 rounded-[22px] border border-line bg-surface p-1 shadow-[0_10px_26px_-20px_rgba(15,23,42,0.45),0_1px_2px_rgba(15,23,42,0.04)]"
           >
             <button
               type="button"
               onClick={() => {
-                setQuery("");
                 startDraft();
                 onCloseAutomations();
               }}
@@ -712,7 +669,7 @@ export function Sidebar({
             </button>
             <button
               type="button"
-              onClick={expandForSearch}
+              onClick={onOpenSearch}
               aria-label="搜索"
               title="搜索"
               className="flex size-9 items-center justify-center rounded-xl text-muted transition hover:bg-canvas hover:text-ink"
@@ -752,7 +709,7 @@ export function Sidebar({
               )}
             </button>
           </nav>
-          <div className="pointer-events-auto absolute bottom-3 left-1.5 flex w-11 flex-col items-center rounded-[22px] border border-line bg-surface p-1 shadow-[0_10px_26px_-20px_rgba(20,18,14,0.45),0_1px_2px_rgba(31,30,27,0.04)]">
+          <div className="pointer-events-auto absolute bottom-3 left-1.5 flex w-11 flex-col items-center rounded-[22px] border border-line bg-surface p-1 shadow-[0_10px_26px_-20px_rgba(15,23,42,0.45),0_1px_2px_rgba(15,23,42,0.04)]">
             <button
               type="button"
               onClick={openSettings}
@@ -768,7 +725,7 @@ export function Sidebar({
     </aside>
     {deletingWorkspace && (
       <Modal onClose={() => setDeletingWorkspace(null)} className="max-w-[380px]">
-        <div className="rounded-2xl border border-line bg-surface p-5 shadow-[0_32px_90px_-36px_rgba(20,18,14,0.6)]">
+        <div className="rounded-2xl border border-line bg-surface p-5 shadow-[0_32px_90px_-36px_rgba(15,23,42,0.6)]">
           <h2 className="text-[15px] font-semibold text-ink">删除工作区</h2>
           <p className="mt-1.5 text-[12.5px] leading-[1.7] text-muted">
             删除「{deletingWorkspace.name}」？其中的会话会保留在最近任务中。

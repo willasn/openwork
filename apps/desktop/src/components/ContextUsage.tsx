@@ -126,7 +126,7 @@ export function ContextUsage({
                 ? { left: position.left, top: position.top, transform: "translateY(-100%)" }
                 : { left: position.left, top: position.top }
             }
-            className="fixed z-50 w-[164px] rounded-xl border border-line bg-surface p-2.5 text-left shadow-[0_18px_44px_-22px_rgba(20,18,14,0.5)]"
+            className="fixed z-50 w-[164px] rounded-xl border border-line bg-surface p-2.5 text-left shadow-[0_18px_44px_-22px_rgba(15,23,42,0.5)]"
           >
             <div className="text-[11px] text-muted">上下文使用率</div>
             <div className="mt-1 flex items-baseline gap-1">

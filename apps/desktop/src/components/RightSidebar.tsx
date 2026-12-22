@@ -92,7 +92,7 @@ export function RightSidebar({
     >
       <header
         data-tauri-drag-region="deep"
-        className="relative z-20 flex h-[42px] shrink-0 items-center gap-0.5 border-b border-line/80 px-2"
+        className="relative z-20 flex h-10 shrink-0 items-center gap-0.5 border-b border-line/80 px-2"
       >
         <div className="flex min-w-0 flex-1 items-center gap-1">
           {tabs.map((id) => {
@@ -162,7 +162,7 @@ export function RightSidebar({
               <Plus className="size-5" strokeWidth={1.7} />
             </button>
             {menuOpen && (
-              <div role="menu" aria-label="工具" className="absolute right-0 top-full mt-1 w-40 rounded-xl border border-line bg-surface p-1 shadow-[0_6px_18px_rgba(20,18,14,0.09)]">
+              <div role="menu" aria-label="工具" className="absolute right-0 top-full mt-1 w-40 rounded-xl border border-line bg-surface p-1 shadow-[0_6px_18px_rgba(15,23,42,0.09)]">
                 {toolIds.map((id) => {
                   const { label, icon: Icon } = tools[id];
                   return (
@@ -202,8 +202,8 @@ export function RightSidebar({
       </header>
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {!tab && (
-          <div className="flex h-full flex-col overflow-y-auto bg-[radial-gradient(ellipse_closest-side,rgba(27,92,75,0.09),transparent)] p-3">
-            <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(#1b5c4b24_0.55px,transparent_0.8px)] [background-size:8px_8px] [mask-image:radial-gradient(ellipse_closest-side,black,transparent)]" />
+          <div className="flex h-full flex-col overflow-y-auto bg-[radial-gradient(ellipse_closest-side,rgba(63,109,246,0.09),transparent)] p-3">
+            <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(#3f6df624_0.55px,transparent_0.8px)] [background-size:8px_8px] [mask-image:radial-gradient(ellipse_closest-side,black,transparent)]" />
             <div className="relative m-auto flex w-full max-w-[276px] flex-col gap-[9px]">
               {toolIds.map((id) => {
                 const { label, icon: Icon, shortcut } = tools[id];

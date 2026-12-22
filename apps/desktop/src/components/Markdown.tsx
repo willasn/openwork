@@ -7,14 +7,69 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 import { api } from "../lib/api";
 import { getResolvedTheme, subscribeResolvedTheme } from "../lib/theme";
 import { cn } from "../lib/utils";
+import { HIGHLIGHT_CLASS } from "./Highlight";
 
 const REMARK_PLUGINS = [remarkGfm];
+
+interface HastNode {
+  type: string;
+  value?: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  children?: HastNode[];
+}
+
+const HIGHLIGHT_SKIP_TAGS = new Set(["code", "pre"]);
+
+function splitHighlightedText(value: string, needle: string): HastNode[] {
+  const lower = value.toLowerCase();
+  const parts: HastNode[] = [];
+  let start = 0;
+  let index = lower.indexOf(needle);
+  if (index === -1) return [{ type: "text", value }];
+  while (index !== -1) {
+    if (index > start) parts.push({ type: "text", value: value.slice(start, index) });
+    parts.push({
+      type: "element",
+      tagName: "mark",
+      properties: {},
+      children: [{ type: "text", value: value.slice(index, index + needle.length) }],
+    });
+    start = index + needle.length;
+    index = lower.indexOf(needle, start);
+  }
+  if (start < value.length) parts.push({ type: "text", value: value.slice(start) });
+  return parts;
+}
+
+function highlightTree(node: HastNode, needle: string, skip = false) {
+  if (!node.children) return;
+  const next: HastNode[] = [];
+  for (const child of node.children) {
+    if (child.type === "text" && child.value !== undefined && !skip) {
+      next.push(...splitHighlightedText(child.value, needle));
+      continue;
+    }
+    const childSkip =
+      skip || (child.type === "element" && HIGHLIGHT_SKIP_TAGS.has(child.tagName ?? ""));
+    highlightTree(child, needle, childSkip);
+    next.push(child);
+  }
+  node.children = next;
+}
+
+function rehypeHighlightQuery(options: { query: string }) {
+  const needle = options.query.trim().toLowerCase();
+  return (tree: HastNode) => {
+    if (needle) highlightTree(tree, needle);
+  };
+}
 
 function textFromChildren(children: ReactNode): string {
   if (typeof children === "string" || typeof children === "number") return String(children);
@@ -236,17 +291,32 @@ const markdownComponents: Components = {
   img({ alt }) {
     return <span className="text-[12px] text-muted">［图片{alt ? `：${alt}` : ""}］</span>;
   },
+  mark({ children }) {
+    return <mark className={HIGHLIGHT_CLASS}>{children}</mark>;
+  },
 };
 
 interface MarkdownProps {
   content: string;
   className?: string;
+  highlight?: string;
 }
 
-export const Markdown = memo(function Markdown({ content, className }: MarkdownProps) {
+export const Markdown = memo(function Markdown({ content, className, highlight }: MarkdownProps) {
+  const rehypePlugins = useMemo<Options["rehypePlugins"]>(
+    () =>
+      highlight?.trim()
+        ? ([[rehypeHighlightQuery, { query: highlight }]] as unknown as Options["rehypePlugins"])
+        : undefined,
+    [highlight],
+  );
   return (
     <div className={cn("markdown", className)}>
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={rehypePlugins}
+        components={markdownComponents}
+      >
         {content}
       </ReactMarkdown>
     </div>

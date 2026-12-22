@@ -5,6 +5,7 @@ mod computer;
 mod config;
 mod db;
 mod error;
+mod git_sync;
 mod llm;
 mod mcp;
 mod mcp_manager;
@@ -225,6 +226,9 @@ pub fn run() {
             commands::fetch_provider_models,
             commands::verify_model_provider,
             commands::set_approval_mode,
+            commands::get_git_sync_config,
+            commands::test_git_sync,
+            commands::sync_git_config,
             commands::create_workspace,
             commands::update_workspace,
             commands::set_workspace_pinned,

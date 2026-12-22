@@ -110,7 +110,7 @@ export function McpServerDialog({
       }}
       className="max-w-[560px]"
     >
-      <div className="flex max-h-[min(760px,calc(100vh_-_48px))] flex-col overflow-hidden rounded-[24px] border border-line bg-canvas shadow-[0_32px_90px_-36px_rgba(20,18,14,0.6)]">
+      <div className="flex max-h-[min(760px,calc(100vh_-_48px))] flex-col overflow-hidden rounded-[24px] border border-line bg-canvas shadow-[0_32px_90px_-36px_rgba(15,23,42,0.6)]">
         <header className="flex shrink-0 items-center justify-between px-5 pb-3 pt-4">
           <div className="flex items-center gap-2">
             <Plug className="size-4 text-brand" strokeWidth={1.9} />
@@ -272,7 +272,7 @@ export function McpServerDialog({
               type="button"
               onClick={() => void handleSave()}
               disabled={saving || testing}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-[12.5px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(27,92,75,0.8)] transition hover:bg-brand-strong disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-[12.5px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(63,109,246,0.8)] transition hover:bg-brand-strong disabled:opacity-60"
             >
               {saving && <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />}
               保存

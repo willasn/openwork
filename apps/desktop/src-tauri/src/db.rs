@@ -1289,6 +1289,36 @@ impl Db {
         Ok(out)
     }
 
+    fn snippet_around(content: &str, query: &str, max_chars: usize) -> String {
+        let chars: Vec<char> = content.chars().collect();
+        if chars.len() <= max_chars {
+            return content.to_string();
+        }
+        let lower: Vec<char> = content.to_lowercase().chars().collect();
+        let needle: Vec<char> = query.to_lowercase().chars().collect();
+        let hit = (!needle.is_empty() && lower.len() == chars.len())
+            .then(|| {
+                lower
+                    .windows(needle.len())
+                    .position(|window| window == needle.as_slice())
+            })
+            .flatten();
+        let start = match hit {
+            Some(index) => index.saturating_sub(16).min(chars.len() - max_chars),
+            None => 0,
+        };
+        let end = start + max_chars;
+        let mut out = String::new();
+        if start > 0 {
+            out.push('…');
+        }
+        out.extend(&chars[start..end]);
+        if end < chars.len() {
+            out.push('…');
+        }
+        out
+    }
+
     pub fn search_messages(&self, query: &str, limit: u32) -> AppResult<Vec<SearchHit>> {
         let q = query.trim();
         if q.is_empty() {
@@ -1339,7 +1369,7 @@ impl Db {
                     session_id: row.get(0)?,
                     session_title: row.get(1)?,
                     message_id: row.get(2)?,
-                    snippet: truncate_chars(&content, 80),
+                    snippet: Self::snippet_around(&content, q, 80),
                     created_at: row.get(4)?,
                 })
             })?;

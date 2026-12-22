@@ -617,6 +617,7 @@ fn parse_key(name: &str) -> Option<Key> {
         "end" => Key::End,
         "pageup" | "pgup" => Key::PageUp,
         "pagedown" | "pgdn" => Key::PageDown,
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
         "insert" | "ins" => Key::Insert,
         "capslock" => Key::CapsLock,
         "f1" => Key::F1,

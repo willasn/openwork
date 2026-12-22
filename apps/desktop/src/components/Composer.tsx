@@ -31,7 +31,6 @@ interface ComposerProps {
   workspaceSelectable: boolean;
   onSelectWorkspace: (workspaceId: string | null) => void;
   onCreateWorkspace: () => void;
-  onWorkspaceClick: () => void;
   approvalMode: ApprovalMode;
   onOpenSettings: () => void;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -62,7 +61,6 @@ export function Composer({
   workspaceSelectable,
   onSelectWorkspace,
   onCreateWorkspace,
-  onWorkspaceClick,
   approvalMode,
   onOpenSettings,
   textareaRef,
@@ -192,14 +190,14 @@ export function Composer({
         {fileChanges.length > 0 && (
           <div className="mb-2 flex justify-center">
             <div className="group relative">
-              <div className="inline-flex cursor-default items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-soft shadow-[0_6px_18px_-12px_rgba(31,30,27,0.5)]">
+              <div className="inline-flex cursor-default items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-soft shadow-[0_6px_18px_-12px_rgba(15,23,42,0.5)]">
                 <FileDiff className="size-3.5 text-muted" strokeWidth={1.8} />
                 <span>{fileChanges.length} 个文件已修改</span>
                 <span className="text-emerald-600">+{totalAdded}</span>
                 <span className="text-red-500">-{totalRemoved}</span>
               </div>
               <div className="invisible absolute bottom-full left-1/2 z-30 -translate-x-1/2 pb-2 opacity-0 transition group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100">
-                <div className="w-[340px] max-w-[70vw] rounded-xl border border-line bg-surface p-1.5 shadow-[0_18px_45px_-24px_rgba(20,18,14,0.55)]">
+                <div className="w-[340px] max-w-[70vw] rounded-xl border border-line bg-surface p-1.5 shadow-[0_18px_45px_-24px_rgba(15,23,42,0.55)]">
                   <div className="px-2 pb-1 pt-0.5 text-[11px] text-faint">
                     {fileChanges.length} 个文件已修改
                   </div>
@@ -291,8 +289,8 @@ export function Composer({
         <div
           className={
             hero
-              ? "relative rounded-3xl border border-line bg-surface shadow-[0_24px_70px_-42px_rgba(31,30,27,0.55)] transition duration-200 focus-within:border-brand/35 focus-within:ring-4 focus-within:ring-brand/8"
-              : "relative rounded-2xl border border-line bg-surface shadow-[0_12px_38px_-26px_rgba(31,30,27,0.5)] transition duration-200 focus-within:border-brand/35 focus-within:ring-4 focus-within:ring-brand/8"
+              ? "relative rounded-3xl border border-line bg-surface shadow-[0_24px_70px_-42px_rgba(15,23,42,0.55)] transition duration-200 focus-within:border-brand/35 focus-within:ring-4 focus-within:ring-brand/8"
+              : "relative rounded-2xl border border-line bg-surface shadow-[0_12px_38px_-26px_rgba(15,23,42,0.5)] transition duration-200 focus-within:border-brand/35 focus-within:ring-4 focus-within:ring-brand/8"
           }
         >
           <div
@@ -305,7 +303,7 @@ export function Composer({
             <span className="h-[6px] w-[92px] rounded-full border border-line bg-surface transition group-hover:border-line-strong group-active:border-line-strong" />
           </div>
           {skillSuggestions.length > 0 && (
-            <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_45px_-24px_rgba(20,18,14,0.55)]">
+            <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_45px_-24px_rgba(15,23,42,0.55)]">
               {skillSuggestions.map((skill) => (
                 <button
                   key={skill.id}
@@ -330,7 +328,7 @@ export function Composer({
             </div>
           )}
           {ruleSuggestions.length > 0 && (
-            <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_45px_-24px_rgba(20,18,14,0.55)]">
+            <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_45px_-24px_rgba(15,23,42,0.55)]">
               {ruleSuggestions.map((rule) => (
                 <button
                   key={rule.id}
@@ -390,7 +388,6 @@ export function Composer({
                 selectable={workspaceSelectable}
                 onSelect={onSelectWorkspace}
                 onCreate={onCreateWorkspace}
-                onBrowse={onWorkspaceClick}
               />
               {workspace && <BranchMenu workspace={workspace} />}
               <ApprovalModeMenu mode={approvalMode} disabled={running} />
@@ -410,7 +407,7 @@ export function Composer({
                       className={cn(
                         "flex size-8 shrink-0 items-center justify-center rounded-[10px] transition duration-150",
                         canSend
-                          ? "bg-brand text-white shadow-[0_6px_16px_-8px_rgba(27,92,75,0.85)] hover:bg-brand-strong active:scale-95"
+                          ? "bg-brand text-white shadow-[0_6px_16px_-8px_rgba(63,109,246,0.85)] hover:bg-brand-strong active:scale-95"
                           : "bg-canvas text-faint",
                       )}
                     >
@@ -437,7 +434,7 @@ export function Composer({
                   className={cn(
                     "flex size-8 shrink-0 items-center justify-center rounded-[10px] transition duration-150",
                     canSend
-                      ? "bg-brand text-white shadow-[0_6px_16px_-8px_rgba(27,92,75,0.85)] hover:bg-brand-strong active:scale-95"
+                      ? "bg-brand text-white shadow-[0_6px_16px_-8px_rgba(63,109,246,0.85)] hover:bg-brand-strong active:scale-95"
                       : "bg-canvas text-faint",
                   )}
                 >

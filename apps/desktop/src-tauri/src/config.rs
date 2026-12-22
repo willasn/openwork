@@ -15,6 +15,8 @@ const MODELS_FILE: &str = "models.json";
 const MCP_FILE: &str = "mcp.json";
 const SKILLS_FILE: &str = "skills.json";
 const RULES_FILE: &str = "rules.json";
+const GIT_SYNC_FILE: &str = "git_sync.json";
+const LEGACY_GITHUB_FILE: &str = "github_sync.json";
 
 fn default_version() -> u32 {
     CONFIG_VERSION
@@ -106,6 +108,46 @@ impl Default for RulesFile {
             memory_project_enabled: true,
         }
     }
+}
+
+fn default_sync_branch() -> String {
+    "main".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSyncFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default = "default_sync_branch")]
+    pub branch: String,
+}
+
+impl Default for GitSyncFile {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            username: String::new(),
+            password: String::new(),
+            email: String::new(),
+            repo: String::new(),
+            branch: default_sync_branch(),
+        }
+    }
+}
+
+fn pretty_json_bytes<T: Serialize>(value: &T) -> AppResult<Vec<u8>> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    Ok(text.into_bytes())
 }
 
 #[derive(Clone)]
@@ -431,6 +473,59 @@ impl ConfigStore {
             self.write_file(RULES_FILE, &file)
         })
     }
+
+    // ---------- git sync config ----------
+
+    pub fn git_sync_config(&self) -> AppResult<GitSyncConfig> {
+        // 兼容旧版 GitHub 同步配置。
+        let file_name = if self.path(GIT_SYNC_FILE).exists() {
+            GIT_SYNC_FILE
+        } else {
+            LEGACY_GITHUB_FILE
+        };
+        let file = self.read_file::<GitSyncFile>(file_name)?;
+        Ok(GitSyncConfig {
+            username: file.username,
+            password: file.password,
+            email: file.email,
+            repo: file.repo,
+            branch: if file.branch.trim().is_empty() {
+                default_sync_branch()
+            } else {
+                file.branch
+            },
+        })
+    }
+
+    pub fn save_git_sync_config(&self, config: &GitSyncConfig) -> AppResult<()> {
+        self.with_lock(|| {
+            let file = GitSyncFile {
+                version: CONFIG_VERSION,
+                username: config.username.clone(),
+                password: config.password.clone(),
+                email: config.email.clone(),
+                repo: config.repo.clone(),
+                branch: if config.branch.trim().is_empty() {
+                    default_sync_branch()
+                } else {
+                    config.branch.clone()
+                },
+            };
+            self.write_file(GIT_SYNC_FILE, &file)
+        })
+    }
+
+    /// Serializes the model, MCP and skill preference files for Git sync.
+    pub fn export_sync_files(&self) -> AppResult<Vec<(String, Vec<u8>)>> {
+        let models = self.read_file::<ModelsFile>(MODELS_FILE)?;
+        let mcp = self.read_file::<McpFile>(MCP_FILE)?;
+        let skills = self.read_file::<SkillsFile>(SKILLS_FILE)?;
+        Ok(vec![
+            ("models.json".to_string(), pretty_json_bytes(&models)?),
+            ("mcp.json".to_string(), pretty_json_bytes(&mcp)?),
+            ("skills.json".to_string(), pretty_json_bytes(&skills)?),
+        ])
+    }
 }
 
 #[cfg(test)]
@@ -500,6 +595,29 @@ mod tests {
         assert!(store.disabled_skill_ids().unwrap().is_empty());
         store.delete_mcp_server("server-1").unwrap();
         assert!(store.list_mcp_servers().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_sync_config_roundtrip_and_export() {
+        let (store, dir) = temp_store("git");
+        let config = GitSyncConfig {
+            username: "acme".to_string(),
+            password: "ghp_secret".to_string(),
+            email: "acme@example.com".to_string(),
+            repo: "https://git.example.com/acme/config.git".to_string(),
+            branch: "sync".to_string(),
+        };
+        store.save_git_sync_config(&config).unwrap();
+        let loaded = store.git_sync_config().unwrap();
+        assert_eq!(loaded.password, "ghp_secret");
+        assert_eq!(loaded.repo, "https://git.example.com/acme/config.git");
+        let view = loaded.view();
+        assert!(view.has_password);
+        assert_eq!(view.password_hint.as_deref(), Some("••••cret"));
+        let files = store.export_sync_files().unwrap();
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["models.json", "mcp.json", "skills.json"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

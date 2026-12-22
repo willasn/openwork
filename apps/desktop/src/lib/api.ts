@@ -14,6 +14,10 @@ import type {
   FetchModelsInput,
   FileChange,
   GitBranchInfo,
+  GitSyncConfigView,
+  GitSyncInput,
+  GitSyncResult,
+  GitSyncTestResult,
   HistoryStats,
   McpServerInput,
   McpServerView,
@@ -145,6 +149,12 @@ export const api = {
     invoke<void>("verify_model_provider", { input }),
   setApprovalMode: (mode: ApprovalMode) =>
     invoke<ApprovalMode>("set_approval_mode", { mode }),
+  getGitSyncConfig: () =>
+    invoke<GitSyncConfigView>("get_git_sync_config"),
+  testGitSync: (input: GitSyncInput) =>
+    invoke<GitSyncTestResult>("test_git_sync", { input }),
+  syncGitConfig: () =>
+    invoke<GitSyncResult>("sync_git_config"),
   createWorkspace: (input: CreateWorkspaceInput) =>
     invoke<Workspace>("create_workspace", { input }),
   updateWorkspace: (input: UpdateWorkspaceInput) =>
@@ -187,8 +197,12 @@ export const api = {
     invoke<void>("delete_workspace_file", { path }),
   workspaceFileAbsPath: (path: string) =>
     invoke<string>("workspace_file_abs_path", { path }),
-  searchWorkspaceFiles: (query: string) =>
-    invoke<WorkspaceEntry[]>("search_workspace_files", { query }),
+  searchWorkspaceFiles: (query: string, workspaceId?: string | null, limit?: number) =>
+    invoke<WorkspaceEntry[]>("search_workspace_files", {
+      query,
+      workspaceId: workspaceId ?? null,
+      limit: limit ?? null,
+    }),
   openWorkspaceFile: (path: string, reveal = false) =>
     invoke<void>("open_workspace_file", { path, reveal }),
   openWorkspaceIn: (workspaceId: string, target: "finder" | "terminal") =>

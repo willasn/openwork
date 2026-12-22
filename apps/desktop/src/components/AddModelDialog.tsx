@@ -454,7 +454,7 @@ export function AddModelDialog({
       }}
       className="max-w-[600px]"
     >
-      <div className="flex max-h-[min(760px,calc(100vh_-_48px))] flex-col overflow-hidden rounded-[24px] border border-line bg-canvas shadow-[0_32px_90px_-36px_rgba(20,18,14,0.6)]">
+      <div className="flex max-h-[min(760px,calc(100vh_-_48px))] flex-col overflow-hidden rounded-[24px] border border-line bg-canvas shadow-[0_32px_90px_-36px_rgba(15,23,42,0.6)]">
         <header className="flex shrink-0 items-center justify-between px-5 pb-3 pt-4">
           <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-ink">
             {isEdit ? "编辑模型" : "添加模型"}
@@ -483,7 +483,7 @@ export function AddModelDialog({
         </header>
 
         <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-          <div className="rounded-[18px] bg-surface p-5 shadow-[0_1px_2px_rgba(20,18,14,0.04)] ring-1 ring-black/[0.04]">
+          <div className="rounded-[18px] bg-surface p-5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] ring-1 ring-black/[0.04]">
             <div className="space-y-4">
               <div>
                 <label
@@ -926,7 +926,7 @@ export function AddModelDialog({
             type="button"
             onClick={() => void save()}
             disabled={saving}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-5 py-2.5 text-[13px] font-semibold text-white shadow-[0_10px_24px_-14px_rgba(27,92,75,0.85)] transition hover:bg-brand-strong active:scale-[0.99] disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-5 py-2.5 text-[13px] font-semibold text-white shadow-[0_10px_24px_-14px_rgba(63,109,246,0.85)] transition hover:bg-brand-strong active:scale-[0.99] disabled:opacity-60"
           >
             {saving && <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />}
             保存

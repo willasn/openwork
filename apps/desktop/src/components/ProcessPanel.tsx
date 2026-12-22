@@ -86,7 +86,7 @@ export function ProcessPanel() {
               )}
             </div>
             {open && (
-              <pre className="scroll-thin max-h-[260px] overflow-auto whitespace-pre-wrap break-all border-t border-line/70 bg-[#18231f] px-3 py-2 font-mono text-[11px] leading-[1.6] text-[#e8f0ec]">
+              <pre className="scroll-thin max-h-[260px] overflow-auto whitespace-pre-wrap break-all border-t border-line/70 bg-[#10141a] px-3 py-2 font-mono text-[11px] leading-[1.6] text-[#e9ecf2]">
                 {proc.output.trim() ? proc.output : "（暂无输出）"}
               </pre>
             )}

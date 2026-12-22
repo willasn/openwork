@@ -104,11 +104,10 @@ export function ChatView() {
   const setRightPanelOpen = useAppStore((state) => state.setRightPanelOpen);
   const bottomTerminalOpen = useAppStore((state) => state.bottomTerminalOpen);
   const toggleBottomTerminal = useAppStore((state) => state.toggleBottomTerminal);
-  const openRightPanel = useAppStore((state) => state.openRightPanel);
   const sendMessage = useAppStore((state) => state.sendMessage);
   const stopRun = useAppStore((state) => state.stopRun);
   const compressContext = useAppStore((state) => state.compressContext);
-  const openSettings = useAppStore((state) => state.openSettings);
+  const openModelSettings = useAppStore((state) => state.openModelSettings);
   const openWorkspaceDialog = useAppStore((state) => state.openWorkspaceDialog);
   const showToast = useAppStore((state) => state.showToast);
   const composerInsert = useAppStore((state) => state.composerInsert);
@@ -119,11 +118,24 @@ export function ChatView() {
   const steerQueuedMessage = useAppStore((state) => state.steerQueuedMessage);
   const requestOpenWorkspaceFile = useAppStore((state) => state.requestOpenWorkspaceFile);
   const revertTaskFiles = useAppStore((state) => state.revertTaskFiles);
+  const messageHighlight = useAppStore((state) => state.messageHighlight);
+  const setMessageHighlight = useAppStore((state) => state.setMessageHighlight);
 
   const [input, setInput] = useState("");
   const [composerHeight, setComposerHeight] = useState(140);
   const [greeting, setGreeting] = useState(() => greetingForHour(new Date().getHours()));
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!messageHighlight) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      setMessageHighlight("");
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [messageHighlight, setMessageHighlight]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -143,10 +155,6 @@ export function ChatView() {
   const contextWorkspaceId = isDraft ? draftWorkspaceId : (activeSession?.workspaceId ?? null);
   const contextWorkspace =
     workspaces.find((workspace) => workspace.id === contextWorkspaceId) ?? null;
-  const handleWorkspaceClick = () => {
-    if (contextWorkspace) openRightPanel("files");
-    else openWorkspaceDialog();
-  };
 
   const activeModelId = bootstrap?.settings.model ?? "";
   const activeProviderId = bootstrap?.settings.activeProviderId ?? null;
@@ -221,7 +229,7 @@ export function ChatView() {
     const content = input.trim();
     if (!content || sending) return;
     if (!configured) {
-      openSettings();
+      openModelSettings();
       showToast("请先在设置中添加并启用一个模型", "info");
       return;
     }
@@ -265,13 +273,13 @@ export function ChatView() {
     <section className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[16px] bg-surface ring-1 ring-line/70">
       {showEmpty && (
         <>
-          <div data-tauri-drag-region="deep" className="absolute inset-x-0 top-0 z-[2] h-[34px]" />
-          <div className="absolute right-5 top-[13px] z-[3] flex items-center gap-1.5">
+          <div data-tauri-drag-region="deep" className="absolute inset-x-0 top-0 z-[2] h-10" />
+          <div className="absolute right-5 top-0 z-[3] flex h-10 items-center gap-1.5">
             <WorkspaceOpenMenu workspace={contextWorkspace} />
           </div>
           <div className="empty-grid pointer-events-none absolute inset-0" />
-          <div className="pointer-events-none absolute left-1/2 top-[38%] h-[380px] w-[620px] max-w-full -translate-x-1/2 -translate-y-1/2 bg-[radial-gradient(closest-side,rgba(27,92,75,0.12),transparent_72%)]" />
-          <div className="pointer-events-none absolute left-[64%] top-[26%] h-[280px] w-[360px] -translate-x-1/2 -translate-y-1/2 bg-[radial-gradient(closest-side,rgba(231,181,105,0.2),transparent_100%)]" />
+          <div className="pointer-events-none absolute left-1/2 top-[38%] h-[380px] w-[620px] max-w-full -translate-x-1/2 -translate-y-1/2 bg-[radial-gradient(closest-side,rgba(63,109,246,0.12),transparent_72%)]" />
+          <div className="pointer-events-none absolute left-[64%] top-[26%] h-[280px] w-[360px] -translate-x-1/2 -translate-y-1/2 bg-[radial-gradient(closest-side,rgba(56,189,248,0.10),transparent_100%)]" />
           <div className="relative z-[1] flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-8 py-10">
             <div className="mx-auto w-full max-w-[860px] animate-fade-up">
               <div className="mb-5 flex items-center justify-center gap-3 px-1">
@@ -281,13 +289,13 @@ export function ChatView() {
                     className="relative flex size-2.5 shrink-0 items-center justify-center"
                   >
                     <span className="absolute inset-0 rounded-full bg-brand/30 motion-safe:animate-signal-pulse" />
-                    <span className="relative size-2 rounded-full bg-brand shadow-[0_0_10px_rgba(27,92,75,0.45)]" />
+                    <span className="relative size-2 rounded-full bg-brand shadow-[0_0_10px_rgba(63,109,246,0.45)]" />
                   </span>
                   <h1 className="greeting-sheen truncate text-[30px] font-semibold leading-[1.2] tracking-[-0.03em]">
                     {greeting}
                   </h1>
                 </div>
-                <span className="inline-flex shrink-0 items-center rounded-full border border-brand/15 bg-brand-soft/45 py-1.5 pl-3.5 pr-2 text-[13px] tracking-[0.01em] text-ink-soft shadow-[inset_0_1px_0_var(--pill-highlight),0_6px_18px_-12px_rgba(27,92,75,0.5)]">
+                <span className="inline-flex shrink-0 items-center rounded-full border border-brand/15 bg-brand-soft/45 py-1.5 pl-3.5 pr-2 text-[13px] tracking-[0.01em] text-ink-soft shadow-[inset_0_1px_0_var(--pill-highlight),0_6px_18px_-12px_rgba(63,109,246,0.5)]">
                   想做点什么？
                 </span>
               </div>
@@ -308,9 +316,8 @@ export function ChatView() {
                 workspaceSelectable={isDraft}
                 onSelectWorkspace={setDraftWorkspace}
                 onCreateWorkspace={openWorkspaceDialog}
-                onWorkspaceClick={handleWorkspaceClick}
                 approvalMode={bootstrap?.settings.approvalMode ?? "ask"}
-                onOpenSettings={openSettings}
+                onOpenSettings={openModelSettings}
                 textareaRef={textareaRef}
                 height={composerHeight}
                 onHeightChange={setComposerHeight}
@@ -330,7 +337,7 @@ export function ChatView() {
       {!showEmpty && (
       <header
         data-tauri-drag-region="deep"
-        className="relative z-20 flex h-[58px] shrink-0 items-center justify-between gap-4 px-5"
+        className="relative z-20 flex h-10 shrink-0 items-center justify-between gap-4 px-5"
       >
         <div className="flex min-w-0 flex-1 items-center gap-3">
           <TitleEditor session={activeSession} />
@@ -346,7 +353,7 @@ export function ChatView() {
             className={cn(
               "flex size-8 items-center justify-center rounded-lg transition",
               bottomTerminalOpen
-                ? "bg-surface text-ink shadow-[0_1px_2px_rgba(31,30,27,0.06)] ring-1 ring-line"
+                ? "bg-surface text-ink shadow-[0_1px_2px_rgba(15,23,42,0.06)] ring-1 ring-line"
                 : "text-muted hover:bg-surface hover:text-ink",
             )}
           >
@@ -360,7 +367,7 @@ export function ChatView() {
             className={cn(
               "relative flex size-8 items-center justify-center rounded-lg transition",
               rightPanelOpen
-                ? "bg-surface text-ink shadow-[0_1px_2px_rgba(31,30,27,0.06)] ring-1 ring-line"
+                ? "bg-surface text-ink shadow-[0_1px_2px_rgba(15,23,42,0.06)] ring-1 ring-line"
                 : "text-muted hover:bg-surface hover:text-ink",
             )}
           >
@@ -414,9 +421,8 @@ export function ChatView() {
           workspaceSelectable={isDraft}
           onSelectWorkspace={setDraftWorkspace}
           onCreateWorkspace={openWorkspaceDialog}
-          onWorkspaceClick={handleWorkspaceClick}
           approvalMode={bootstrap?.settings.approvalMode ?? "ask"}
-          onOpenSettings={openSettings}
+          onOpenSettings={openModelSettings}
           textareaRef={textareaRef}
           height={composerHeight}
           onHeightChange={setComposerHeight}

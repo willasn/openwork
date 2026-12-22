@@ -103,17 +103,17 @@ export function WorkspaceOpenMenu({ workspace }: { workspace: Workspace | null }
 
   return (
     <div ref={rootRef} className="relative shrink-0">
-      <div className="flex h-8 items-stretch overflow-hidden rounded-[10px] border border-line bg-surface shadow-[0_1px_2px_rgba(31,30,27,0.04)]">
+      <div className="flex h-7 items-stretch overflow-hidden rounded-lg border border-line bg-surface shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
         <button
           type="button"
           aria-label={`在${current.label}中打开工作区`}
           title={`在${current.label}中打开工作区`}
           onClick={() => void openIn(target)}
-          className="flex w-8 items-center justify-center transition hover:bg-canvas active:bg-rail"
+          className="flex w-7 items-center justify-center transition hover:bg-canvas active:bg-rail"
         >
           <CurrentIcon className="size-[18px] shrink-0" />
         </button>
-        <span aria-hidden="true" className="my-2 w-px shrink-0 bg-line" />
+        <span aria-hidden="true" className="my-1.5 w-px shrink-0 bg-line" />
         <button
           type="button"
           aria-haspopup="listbox"
@@ -122,7 +122,7 @@ export function WorkspaceOpenMenu({ workspace }: { workspace: Workspace | null }
           title="选择打开方式"
           onClick={() => setOpen((value) => !value)}
           className={cn(
-            "flex w-7 items-center justify-center text-muted transition hover:bg-canvas hover:text-ink",
+            "flex w-6 items-center justify-center text-muted transition hover:bg-canvas hover:text-ink",
             open && "bg-canvas text-ink",
           )}
         >
@@ -134,7 +134,7 @@ export function WorkspaceOpenMenu({ workspace }: { workspace: Workspace | null }
         <div
           role="listbox"
           aria-label="选择打开方式"
-          className="absolute right-0 top-full z-40 mt-1.5 w-[184px] rounded-2xl border border-line bg-surface p-1.5 shadow-[0_22px_60px_-24px_rgba(20,18,14,0.55)]"
+          className="absolute right-0 top-full z-40 mt-1.5 w-[184px] rounded-2xl border border-line bg-surface p-1.5 shadow-[0_22px_60px_-24px_rgba(15,23,42,0.55)]"
         >
           {TARGET_OPTIONS.map((option) => {
             const active = option.value === target;

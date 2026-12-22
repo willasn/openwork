@@ -10,10 +10,12 @@ import { createPortal } from "react-dom";
 import {
   AlertCircle,
   Ban,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Coins,
+  Copy,
   Loader2,
   RotateCcw,
   ShieldAlert,
@@ -21,6 +23,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { Message, Task, TaskStep } from "../lib/types";
+import { useScrollFade } from "../lib/useScrollFade";
 import {
   cn,
   formatDuration,
@@ -33,6 +36,7 @@ import {
 } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { LogoMark } from "./Brand";
+import { HighlightMatches } from "./Highlight";
 import { Markdown } from "./Markdown";
 
 interface StreamingInfo {
@@ -59,14 +63,64 @@ type TimelineSegment =
   | { kind: "reasoning"; key: string; content: string; streaming?: boolean }
   | { kind: "step"; key: string; step: TaskStep };
 
-function UserMessage({ message }: { message: Message }) {
+function CopyMessageButton({
+  text,
+  label,
+  className,
+}: {
+  text: string;
+  label: string;
+  className?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Clipboard permission can be unavailable; keep the button silent.
+    }
+  };
+  return (
+    <button
+      type="button"
+      onClick={() => void copy()}
+      aria-label={copied ? "已复制" : label}
+      title={copied ? "已复制" : label}
+      className={cn(
+        "flex size-6 items-center justify-center rounded-md text-faint transition hover:bg-surface hover:text-ink",
+        className,
+      )}
+    >
+      {copied ? (
+        <Check className="size-3.5 text-brand" strokeWidth={2.1} />
+      ) : (
+        <Copy className="size-3.5" strokeWidth={1.8} />
+      )}
+    </button>
+  );
+}
+
+function UserMessage({ message, highlight }: { message: Message; highlight?: string }) {
   const createdAt = formatFullDateTime(message.createdAt);
   return (
     <div className="flex animate-fade-up flex-col items-end gap-1">
-      <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md border border-brand/10 bg-brand-soft px-4 py-3 text-[14px] leading-[1.7] text-ink shadow-[0_1px_1px_rgba(27,92,75,0.04)]">
-        {message.content}
+      <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md border border-brand/10 bg-brand-soft px-4 py-3 text-[14px] leading-[1.7] text-ink shadow-[0_1px_1px_rgba(63,109,246,0.04)]">
+        <HighlightMatches text={message.content} query={highlight} />
       </div>
-      {createdAt && <span className="text-[12px] text-faint tabular-nums">{createdAt}</span>}
+      <div className="flex items-center gap-1.5">
+        {createdAt && <span className="text-[12px] text-faint tabular-nums">{createdAt}</span>}
+        <CopyMessageButton text={message.content} label="复制问题" className="-my-1" />
+      </div>
     </div>
   );
 }
@@ -102,7 +156,7 @@ function TurnRail({ marks, onJump }: { marks: TurnMark[]; onJump: (key: string) 
           />
         ))}
         {active && (
-          <div className="pointer-events-none absolute right-full top-1/2 mr-3 w-[280px] -translate-y-1/2 rounded-xl border border-line bg-surface p-3.5 shadow-[0_20px_50px_-24px_rgba(20,18,14,0.45)]">
+          <div className="pointer-events-none absolute right-full top-1/2 mr-3 w-[280px] -translate-y-1/2 rounded-xl border border-line bg-surface p-3.5 shadow-[0_20px_50px_-24px_rgba(15,23,42,0.45)]">
             <div className="scroll-thin max-h-[min(300px,45vh)] overflow-y-auto whitespace-pre-wrap break-words text-[12.5px] leading-[1.7] text-ink-soft">
               {active.content}
             </div>
@@ -258,10 +312,10 @@ function ProcessStep({ step }: { step: TaskStep }) {
   );
 }
 
-function ProcessNote({ content }: { content: string }) {
+function ProcessNote({ content, highlight }: { content: string; highlight?: string }) {
   return (
     <div className="px-2 py-1.5">
-      <Markdown content={content} className="markdown-compact" />
+      <Markdown content={content} className="markdown-compact" highlight={highlight} />
     </div>
   );
 }
@@ -348,11 +402,18 @@ interface ProcessBoxProps {
   items: TimelineSegment[];
   task: Task | null;
   active: boolean;
+  highlight?: string;
 }
 
-function ProcessBox({ items, task, active }: ProcessBoxProps) {
+function ProcessBox({ items, task, active, highlight }: ProcessBoxProps) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const open = userOpen ?? active;
+  const needle = highlight?.trim().toLowerCase() ?? "";
+  const hasMatch =
+    needle.length > 0 &&
+    items.some(
+      (item) => item.kind === "text" && item.content.toLowerCase().includes(needle),
+    );
+  const open = userOpen ?? (active || hasMatch);
   const now = useNow(active);
   const bodyRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -417,7 +478,7 @@ function ProcessBox({ items, task, active }: ProcessBoxProps) {
         >
           {items.map((item, index) =>
             item.kind === "text" ? (
-              <ProcessNote key={item.key} content={item.content} />
+              <ProcessNote key={item.key} content={item.content} highlight={highlight} />
             ) : item.kind === "reasoning" ? (
               <ReasoningNote
                 key={item.key}
@@ -697,7 +758,7 @@ function TokenStats({ task }: { task: Task }) {
                 ? { left: position.left, top: position.top, transform: "translateY(-100%)" }
                 : { left: position.left, top: position.top }
             }
-            className="fixed z-50 w-[220px] rounded-2xl border border-line bg-surface p-3.5 text-left shadow-[0_22px_60px_-24px_rgba(20,18,14,0.55)]"
+            className="fixed z-50 w-[220px] rounded-2xl border border-line bg-surface p-3.5 text-left shadow-[0_22px_60px_-24px_rgba(15,23,42,0.55)]"
           >
             <div className="text-[12px] font-semibold text-ink">Token 用量</div>
             <div className="mt-3 space-y-1.5">
@@ -714,7 +775,15 @@ function TokenStats({ task }: { task: Task }) {
   );
 }
 
-function TaskOutcome({ task, className }: { task: Task; className?: string }) {
+function TaskOutcome({
+  task,
+  leading,
+  className,
+}: {
+  task: Task;
+  leading?: ReactNode;
+  className?: string;
+}) {
   if (task.status !== "completed" && task.status !== "cancelled") return null;
   const durationMs = task.finishedAt
     ? Date.parse(task.finishedAt) - Date.parse(task.createdAt)
@@ -731,6 +800,45 @@ function TaskOutcome({ task, className }: { task: Task; className?: string }) {
     firstTokenLatency > 0
       ? `输出速度\n首字延迟 ${formatDuration(firstTokenLatency)}`
       : "输出速度";
+  const items: ReactNode[] = [];
+  if (task.status === "completed") {
+    items.push(
+      <span
+        key="completed"
+        role="img"
+        aria-label="已完成"
+        title="已完成"
+        className="inline-flex items-center text-brand"
+      >
+        <CheckCircle2 className="size-3" strokeWidth={2.1} />
+      </span>,
+    );
+  } else {
+    items.push(
+      <span key="cancelled" className="inline-flex items-center gap-1">
+        <Ban className="size-3" strokeWidth={2} />
+        已中断
+      </span>,
+    );
+  }
+  if (duration) items.push(<span key="duration">用时 {duration}</span>);
+  if (model) {
+    items.push(
+      <span key="model" className="max-w-[240px] truncate" title={model}>
+        {model}
+      </span>,
+    );
+  }
+  if (hasTokens) items.push(<TokenStats key="tokens" task={task} />);
+  if (speed) {
+    items.push(
+      <span key="speed" className="inline-flex items-center gap-1 tabular-nums" title={speedTitle}>
+        <Zap className="size-3" strokeWidth={1.8} />
+        {speed}
+      </span>,
+    );
+  }
+  if (!leading && items.length === 0) return null;
   return (
     <div
       className={cn(
@@ -738,48 +846,11 @@ function TaskOutcome({ task, className }: { task: Task; className?: string }) {
         className,
       )}
     >
-      {task.status === "completed" ? (
-        <span className="inline-flex items-center gap-1 text-muted">
-          <CheckCircle2 className="size-3 text-brand" strokeWidth={2.1} />
-          已完成
-        </span>
-      ) : (
-        <span className="inline-flex items-center gap-1">
-          <Ban className="size-3" strokeWidth={2} />
-          已中断
-        </span>
-      )}
-      {duration && (
-        <>
-          <span aria-hidden="true">·</span>
-          <span>用时 {duration}</span>
-        </>
-      )}
-      {model && (
-        <>
-          <span aria-hidden="true">·</span>
-          <span className="max-w-[240px] truncate" title={model}>
-            {model}
-          </span>
-        </>
-      )}
-      {hasTokens && (
-        <>
-          <span aria-hidden="true">·</span>
-          <TokenStats task={task} />
-        </>
-      )}
-      {speed && (
-        <>
-          <span aria-hidden="true">·</span>
-          <span
-            className="inline-flex items-center gap-1 tabular-nums"
-            title={speedTitle}
-          >
-            <Zap className="size-3" strokeWidth={1.8} />
-            {speed}
-          </span>
-        </>
+      {leading}
+      {items.flatMap((item, index) =>
+        index === 0
+          ? [item]
+          : [<span key={`sep-${index}`} aria-hidden="true">·</span>, item],
       )}
     </div>
   );
@@ -791,6 +862,7 @@ interface AssistantMessageProps {
   live: boolean;
   streamingContent: string;
   streamingReasoning: string;
+  highlight?: string;
 }
 
 const AssistantMessage = memo(function AssistantMessage({
@@ -799,6 +871,7 @@ const AssistantMessage = memo(function AssistantMessage({
   live,
   streamingContent,
   streamingReasoning,
+  highlight,
 }: AssistantMessageProps) {
   const steps = task?.steps ?? EMPTY_STEPS;
   const segments = useMemo(
@@ -811,6 +884,7 @@ const AssistantMessage = memo(function AssistantMessage({
   const processItems = conclusion ? segments.slice(0, -1) : segments;
   const showProcess = processItems.length > 0;
   const showThinking = active && !conclusion && !showProcess;
+  const showCopy = Boolean(conclusion) && !conclusion?.streaming;
   const createdAt = turn.createdAt || task?.createdAt || "";
   const hasBody = showProcess || Boolean(conclusion) || showThinking;
 
@@ -831,16 +905,43 @@ const AssistantMessage = memo(function AssistantMessage({
         )}
         {hasBody && (
           <div className="space-y-3">
-            {showProcess && <ProcessBox items={processItems} task={task} active={active} />}
+            {showProcess && (
+              <ProcessBox items={processItems} task={task} active={active} highlight={highlight} />
+            )}
             {conclusion && (
               <div className={cn(conclusion.streaming && "streaming-caret")}>
-                <Markdown content={conclusion.content} />
+                <Markdown content={conclusion.content} highlight={highlight} />
               </div>
             )}
             {showThinking && <ThinkingIndicator />}
           </div>
         )}
-        {task && <TaskOutcome task={task} className={hasBody ? "mt-3" : undefined} />}
+        {task ? (
+          <TaskOutcome
+            task={task}
+            className={hasBody ? "mt-2" : undefined}
+            leading={
+              showCopy && conclusion ? (
+                <CopyMessageButton
+                  text={conclusion.content}
+                  label="复制回答"
+                  className="-ml-1 size-5"
+                />
+              ) : undefined
+            }
+          />
+        ) : (
+          showCopy &&
+          conclusion && (
+            <div className={cn(hasBody && "mt-2")}>
+              <CopyMessageButton
+                text={conclusion.content}
+                label="复制回答"
+                className="-ml-1 size-5"
+              />
+            </div>
+          )
+        )}
         {task &&
           !active &&
           task.fileChanges?.some((file) => file.reversible !== false) && (
@@ -934,29 +1035,32 @@ export function MessageList({
   latestTask,
   loading,
 }: MessageListProps) {
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const { scrollRef, fadeRef } = useScrollFade<HTMLDivElement>();
   const stickToBottom = useRef(true);
+  const messageHighlight = useAppStore((state) => state.messageHighlight);
 
   const baseTurns = useMemo(() => buildTurns(messages, tasks), [messages, tasks]);
+  const activeTask = latestTask && isTaskActive(latestTask) ? latestTask : null;
   const turns = useMemo(() => {
     const streamingVisible =
       !!streaming && !messages.some((message) => message.id === streaming.messageId);
-    if (!streamingVisible || !streaming) {
+    const liveTaskId = streamingVisible && streaming ? streaming.taskId : (activeTask?.id ?? null);
+    if (!liveTaskId) {
       return { list: baseTurns, liveKey: null as string | null };
     }
     const last = baseTurns[baseTurns.length - 1];
-    if (last?.kind === "assistant" && last.taskId === streaming.taskId) {
+    if (last?.kind === "assistant" && last.taskId === liveTaskId) {
       return { list: baseTurns, liveKey: last.key };
     }
     const liveTurn: AssistantTurn = {
       kind: "assistant",
-      key: `turn-${streaming.taskId}`,
-      taskId: streaming.taskId,
-      createdAt: "",
+      key: `turn-${liveTaskId}`,
+      taskId: liveTaskId,
+      createdAt: activeTask?.id === liveTaskId ? activeTask.createdAt : "",
       messages: [],
     };
     return { list: [...baseTurns, liveTurn], liveKey: liveTurn.key };
-  }, [baseTurns, messages, streaming]);
+  }, [baseTurns, messages, streaming, activeTask]);
   const failedTask =
     latestTask &&
     (latestTask.status === "failed" || latestTask.status === "interrupted")
@@ -1014,8 +1118,21 @@ export function MessageList({
     activeSessionId,
   ]);
 
+  useEffect(() => {
+    if (!messageHighlight || loading) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    const frame = window.requestAnimationFrame(() => {
+      const mark = container.querySelector("mark");
+      if (!mark) return;
+      stickToBottom.current = false;
+      mark.scrollIntoView({ block: "center" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [messageHighlight, loading, messages, scrollRef]);
+
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div ref={fadeRef} className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={scrollRef}
         onScroll={() => {
@@ -1037,7 +1154,7 @@ export function MessageList({
               if (turn.kind === "user") {
                 return (
                   <div key={turn.key} data-turn-key={turn.key}>
-                    <UserMessage message={turn.message} />
+                    <UserMessage message={turn.message} highlight={messageHighlight} />
                   </div>
                 );
               }
@@ -1050,6 +1167,7 @@ export function MessageList({
                   live={live}
                   streamingContent={live ? (streaming?.content ?? "") : ""}
                   streamingReasoning={live ? (streaming?.reasoning ?? "") : ""}
+                  highlight={messageHighlight}
                 />
               );
             })}
@@ -1057,6 +1175,8 @@ export function MessageList({
           </div>
         )}
       </div>
+      <div aria-hidden="true" className="scroll-fade-top scroll-fade-surface" />
+      <div aria-hidden="true" className="scroll-fade-bottom scroll-fade-surface" />
       {showTurnRail && <TurnRail marks={turnMarks} onJump={jumpToTurn} />}
     </div>
   );

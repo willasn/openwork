@@ -114,7 +114,7 @@ export function CreateWorkspaceDialog() {
       }}
       className="max-w-[780px]"
     >
-      <div className="flex max-h-[min(760px,calc(100vh_-_48px))] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_32px_90px_-36px_rgba(20,18,14,0.6)]">
+      <div className="flex max-h-[min(760px,calc(100vh_-_48px))] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_32px_90px_-36px_rgba(15,23,42,0.6)]">
         <div className="flex shrink-0 items-center justify-between px-6 pb-2 pt-5">
           <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-ink">
             {isEditing ? "编辑工作区" : "新建工作区"}
@@ -294,7 +294,7 @@ export function CreateWorkspaceDialog() {
             className={cn(
               "inline-flex items-center gap-1.5 rounded-xl px-5 py-2 text-[13px] font-semibold text-white transition",
               canSubmit
-                ? "bg-brand shadow-[0_8px_20px_-10px_rgba(27,92,75,0.8)] hover:bg-brand-strong"
+                ? "bg-brand shadow-[0_8px_20px_-10px_rgba(63,109,246,0.8)] hover:bg-brand-strong"
                 : "bg-line-strong",
             )}
           >

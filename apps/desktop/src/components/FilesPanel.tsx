@@ -912,7 +912,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
       {createMenuOpen && (
         <div
           role="menu"
-          className="absolute right-0 top-full z-40 mt-1 w-[132px] rounded-xl border border-line bg-surface p-1.5 text-[12.5px] text-ink-soft shadow-[0_18px_45px_-24px_rgba(20,18,14,0.55)]"
+          className="absolute right-0 top-full z-40 mt-1 w-[132px] rounded-xl border border-line bg-surface p-1.5 text-[12.5px] text-ink-soft shadow-[0_18px_45px_-24px_rgba(15,23,42,0.55)]"
         >
           {(["file", "dir"] as const).map((kind) => (
             <button
@@ -1375,7 +1375,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
           role="menu"
           style={{ left: menu.x, top: menu.y }}
           onMouseDown={(event) => event.stopPropagation()}
-          className="fixed z-50 w-[168px] rounded-xl border border-line bg-surface p-1.5 shadow-[0_22px_60px_-24px_rgba(20,18,14,0.55)]"
+          className="fixed z-50 w-[168px] rounded-xl border border-line bg-surface p-1.5 shadow-[0_22px_60px_-24px_rgba(15,23,42,0.55)]"
         >
           <button
             type="button"
@@ -1458,7 +1458,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
           }}
           className="max-w-[380px]"
         >
-          <div className="rounded-2xl border border-line bg-surface p-4 shadow-[0_24px_70px_-28px_rgba(20,18,14,0.6)]">
+          <div className="rounded-2xl border border-line bg-surface p-4 shadow-[0_24px_70px_-28px_rgba(15,23,42,0.6)]">
             <div className="text-[13px] font-semibold text-ink">
               {deleteTarget.kind === "dir" ? "删除文件夹？" : "删除文件？"}
             </div>

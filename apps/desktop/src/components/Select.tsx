@@ -114,7 +114,7 @@ export function Select<T extends string>({
           id={listboxId}
           role="listbox"
           aria-label={ariaLabel}
-          className="scroll-thin absolute left-0 right-0 top-full z-50 mt-1.5 max-h-[240px] animate-fade-in overflow-y-auto rounded-2xl border border-line bg-surface p-1.5 shadow-[0_22px_60px_-24px_rgba(20,18,14,0.55)]"
+          className="scroll-thin absolute left-0 right-0 top-full z-50 mt-1.5 max-h-[240px] animate-fade-in overflow-y-auto rounded-2xl border border-line bg-surface p-1.5 shadow-[0_22px_60px_-24px_rgba(15,23,42,0.55)]"
         >
           {options.map((option, index) => {
             const active = option.value === value;

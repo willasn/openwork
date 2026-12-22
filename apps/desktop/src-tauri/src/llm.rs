@@ -425,6 +425,50 @@ fn handle_sse_line(state: &mut StreamState, raw_line: &[u8]) -> AppResult<(Vec<S
 }
 
 const STREAM_MAX_RETRIES: u32 = 3;
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+async fn next_stream_chunk<S, T, E>(
+    stream: &mut S,
+    idle: Duration,
+) -> AppResult<Option<T>>
+where
+    S: futures_util::Stream<Item = Result<T, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(idle, stream.next()).await {
+        Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
+        Ok(Some(Err(error))) => Err(AppError::msg(format!("读取模型流失败：{error}"))),
+        Ok(None) => Ok(None),
+        Err(_) => Err(AppError::msg(format!(
+            "读取模型流失败：{} 秒内未收到模型数据",
+            idle.as_secs()
+        ))),
+    }
+}
+
+fn connect_error_message(url: &str, error: &reqwest::Error) -> AppError {
+    let mut detail = error.to_string();
+    let mut cause = std::error::Error::source(error);
+    while let Some(source) = cause {
+        let text = source.to_string();
+        if !text.is_empty() && !detail.contains(&text) {
+            detail.push_str("：");
+            detail.push_str(&text);
+        }
+        cause = source.source();
+    }
+    AppError::msg(format!("无法连接模型服务（{url}）：{detail}"))
+}
+
+fn is_permanent_connect_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("no such host")
+        || lower.contains("builder error")
+        || lower.contains("invalid url")
+        || lower.contains("relative url without a base")
+}
 
 fn http_status_from_message(message: &str) -> Option<u16> {
     let index = message.find("HTTP ")?;
@@ -448,7 +492,7 @@ fn retry_after_from_message(message: &str) -> Option<Duration> {
 }
 
 fn retry_delay(message: &str, attempt: u32) -> Option<Duration> {
-    if attempt >= STREAM_MAX_RETRIES {
+    if attempt >= STREAM_MAX_RETRIES || is_permanent_connect_error(message) {
         return None;
     }
     let retryable = if let Some(status) = http_status_from_message(message) {
@@ -642,7 +686,7 @@ where
     let response = request
         .send()
         .await
-        .map_err(|error| AppError::msg(format!("无法连接模型服务（{url}）：{error}")))?;
+        .map_err(|error| connect_error_message(&url, &error))?;
     let status = response.status();
     if !status.is_success() {
         let retry_after = response
@@ -696,8 +740,9 @@ where
     let mut stream = response.bytes_stream();
     let mut saw_done = false;
 
-    'outer: while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|error| AppError::msg(format!("读取模型流失败：{error}")))?;
+    'outer: while let Some(bytes) =
+        next_stream_chunk(&mut stream, STREAM_IDLE_TIMEOUT).await?
+    {
         if !bytes.is_empty() {
             mark_first_token(&mut first_token_ms, started);
         }
@@ -774,8 +819,9 @@ where
 {
     let mut buffer: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();
-    'outer: while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|error| AppError::msg(format!("读取模型流失败：{error}")))?;
+    'outer: while let Some(bytes) =
+        next_stream_chunk(&mut stream, STREAM_IDLE_TIMEOUT).await?
+    {
         buffer.extend_from_slice(&bytes);
         loop {
             let Some(position) = buffer.iter().position(|&b| b == b'\n') else {
@@ -1310,7 +1356,7 @@ where
     let response = request
         .send()
         .await
-        .map_err(|error| AppError::msg(format!("无法连接模型服务（{url}）：{error}")))?;
+        .map_err(|error| connect_error_message(&url, &error))?;
     let response = ensure_success(response, &url).await?;
     if content_type_is_json(&response) {
         let text = response.text().await?;
@@ -1815,7 +1861,7 @@ where
     let response = request
         .send()
         .await
-        .map_err(|error| AppError::msg(format!("无法连接模型服务（{url}）：{error}")))?;
+        .map_err(|error| connect_error_message(&url, &error))?;
     let response = ensure_success(response, &url).await?;
     if content_type_is_json(&response) {
         let text = response.text().await?;
@@ -2327,5 +2373,61 @@ mod tests {
         assert_eq!(parts[0]["text"], "图片文件 a.png");
         assert_eq!(parts[1]["type"], "input_image");
         assert_eq!(parts[1]["image_url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn retry_delay_handles_transient_and_permanent_errors() {
+        let server = "模型服务返回 HTTP 503：overloaded";
+        assert_eq!(retry_delay(server, 0), Some(Duration::from_secs(1)));
+        assert_eq!(retry_delay(server, 2), Some(Duration::from_secs(4)));
+        assert_eq!(retry_delay(server, 3), None);
+
+        let limited = "模型服务返回 HTTP 429：slow down（Retry-After: 12）";
+        assert_eq!(retry_delay(limited, 0), Some(Duration::from_secs(12)));
+        let capped = "模型服务返回 HTTP 429：slow down（Retry-After: 600）";
+        assert_eq!(retry_delay(capped, 0), Some(Duration::from_secs(60)));
+
+        let bad_request = "模型服务返回 HTTP 400：bad request";
+        assert_eq!(retry_delay(bad_request, 0), None);
+
+        let dns = "无法连接模型服务（https://x）：error sending request for url (https://x)：client error (Connect)：dns error：failed to lookup address information";
+        assert_eq!(retry_delay(dns, 0), None);
+
+        let invalid_url = "无法连接模型服务（x）：builder error for url (x)";
+        assert_eq!(retry_delay(invalid_url, 0), None);
+
+        let idle = "读取模型流失败：90 秒内未收到模型数据";
+        assert_eq!(retry_delay(idle, 0), Some(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn stream_chunk_times_out_when_idle() {
+        let mut stalled = futures_util::stream::pending::<Result<Vec<u8>, String>>();
+        let error = next_stream_chunk(&mut stalled, Duration::from_millis(10))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("读取模型流失败"));
+
+        let mut broken = futures_util::stream::iter(vec![Err::<Vec<u8>, String>("reset".into())]);
+        let error = next_stream_chunk(&mut broken, Duration::from_secs(1))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("reset"));
+
+        let mut chunks = futures_util::stream::iter(vec![Ok::<Vec<u8>, String>(vec![1u8])]);
+        assert_eq!(
+            next_stream_chunk(&mut chunks, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            Some(vec![1u8])
+        );
+        assert_eq!(
+            next_stream_chunk(&mut chunks, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

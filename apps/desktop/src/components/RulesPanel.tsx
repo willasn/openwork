@@ -90,7 +90,7 @@ function Toggle({
     >
       <span
         className={cn(
-          "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(20,18,14,0.25)] transition",
+          "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(15,23,42,0.25)] transition",
           checked ? "left-[18px]" : "left-0.5",
         )}
       />
@@ -279,7 +279,7 @@ export function RulesPanel() {
     <section className="mt-7">
       <div className="mb-2.5 flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
-          <h3 className="text-[13px] font-semibold text-ink">规则与记忆</h3>
+          <h3 className="text-[13px] font-semibold text-ink">规则</h3>
           {workspace && (
             <span className="truncate text-[11.5px] text-muted">{workspace.name}</span>
           )}
@@ -510,7 +510,7 @@ export function RulesPanel() {
 
       {editor && (
         <Modal onClose={() => !saving && setEditor(null)}>
-          <div className="mx-auto w-full max-w-[620px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_28px_80px_-30px_rgba(20,18,14,0.55)]">
+          <div className="mx-auto w-full max-w-[620px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_28px_80px_-30px_rgba(15,23,42,0.55)]">
             <div className="flex items-center justify-between border-b border-line px-4 py-3">
               <div className="text-[13px] font-semibold text-ink">
                 {editor.mode === "create" ? "新建规则" : `编辑规则 ${editor.name}`}
@@ -592,7 +592,7 @@ export function RulesPanel() {
 
       {memoryEditor && (
         <Modal onClose={() => !saving && setMemoryEditor(null)}>
-          <div className="mx-auto w-full max-w-[560px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_28px_80px_-30px_rgba(20,18,14,0.55)]">
+          <div className="mx-auto w-full max-w-[560px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_28px_80px_-30px_rgba(15,23,42,0.55)]">
             <div className="flex items-center justify-between border-b border-line px-4 py-3">
               <div className="text-[13px] font-semibold text-ink">
                 {memoryEditor.memory.scope === "user"

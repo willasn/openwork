@@ -46,7 +46,7 @@ function AutomationDialog({
   };
   return (
     <Modal onClose={onClose} className="max-w-[920px]">
-      <div className="overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_28px_80px_-35px_rgba(20,18,14,0.5)]">
+      <div className="overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_28px_80px_-35px_rgba(15,23,42,0.5)]">
         <header className="flex items-start justify-between px-6 pb-4 pt-5">
           <div><h2 className="text-[17px] font-semibold">{automation ? "编辑自动化" : "新建自动化"}</h2><p className="mt-1 text-[12px] text-muted">设置执行时间、工作内容和任务组织方式。</p></div>
           <button type="button" onClick={onClose} aria-label="关闭" className="rounded-lg p-1.5 text-muted hover:bg-canvas"><X className="size-4" /></button>

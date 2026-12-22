@@ -64,7 +64,7 @@ export const WORKSPACE_COLORS = [
 ];
 
 export const DEFAULT_WORKSPACE_ICON = "folder";
-export const DEFAULT_WORKSPACE_COLOR = "#1b5c4b";
+export const DEFAULT_WORKSPACE_COLOR = "#3b82f6";
 
 export function resolveWorkspaceIcon(id: string | undefined | null): IconComponent {
   return WORKSPACE_ICONS.find((option) => option.id === id)?.icon ?? Folder;

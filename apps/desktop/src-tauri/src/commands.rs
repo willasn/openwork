@@ -13,6 +13,7 @@ use crate::computer;
 use crate::config::ConfigStore;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+use crate::git_sync;
 use crate::llm;
 use crate::mcp::{self, WorkspaceDirs};
 use crate::mcp_manager::{self, McpManager};
@@ -1596,6 +1597,37 @@ pub fn set_approval_mode(state: State<'_, AppState>, mode: String) -> AppResult<
 }
 
 #[tauri::command]
+pub fn get_git_sync_config(state: State<'_, AppState>) -> AppResult<GitSyncConfigView> {
+    Ok(state.config.git_sync_config()?.view())
+}
+
+#[tauri::command]
+pub async fn test_git_sync(
+    state: State<'_, AppState>,
+    input: GitSyncInput,
+) -> AppResult<GitSyncTestResult> {
+    let existing = state.config.git_sync_config()?;
+    let config = git_sync::resolve_input(&input, &existing)?;
+    let repo = git_sync::verify_repo(&config).await?;
+    state.config.save_git_sync_config(&config)?;
+    Ok(GitSyncTestResult {
+        config: config.view(),
+        full_name: repo.full_name,
+        branch: config.branch.clone(),
+        default_branch: repo.default_branch,
+    })
+}
+
+#[tauri::command]
+pub async fn sync_git_config(state: State<'_, AppState>) -> AppResult<GitSyncResult> {
+    let saved = state.config.git_sync_config()?;
+    let config = git_sync::validate_saved_config(&saved)?;
+    let mut files = state.config.export_sync_files()?;
+    files.extend(git_sync::collect_skill_files(&state.skills_root)?);
+    git_sync::sync_to_repo(&config, &files).await
+}
+
+#[tauri::command]
 pub fn create_workspace(
     state: State<'_, AppState>,
     input: CreateWorkspaceInput,
@@ -1619,7 +1651,7 @@ pub fn create_workspace(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or("#1b5c4b");
+        .unwrap_or("#3b82f6");
     let workspace = state
         .db
         .create_workspace(&truncate_chars(name, 60), &folders, icon, color)?;
@@ -2270,13 +2302,26 @@ fn collect_search_entries(
 pub fn search_workspace_files(
     state: State<'_, AppState>,
     query: String,
+    workspace_id: Option<String>,
     limit: Option<usize>,
 ) -> AppResult<Vec<WorkspaceEntry>> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Ok(Vec::new());
     }
-    let roots = mcp::load_roots(&state.workspace).map_err(AppError::msg)?;
+    let roots = match workspace_id.filter(|id| !id.trim().is_empty()) {
+        Some(id) => {
+            let workspace = state
+                .db
+                .get_workspace(&id)?
+                .ok_or_else(|| AppError::msg("工作区不存在"))?;
+            build_workspace_roots(&workspace.folders)
+        }
+        None => mcp::load_roots(&state.workspace).map_err(AppError::msg)?,
+    };
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
     let limit = limit.unwrap_or(80).clamp(1, 200);
     let multi = roots.len() > 1;
     let mut results = Vec::new();

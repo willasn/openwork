@@ -113,7 +113,7 @@ export function BranchMenu({ workspace }: { workspace: Workspace }) {
         <div
           role="listbox"
           aria-label="切换分支"
-          className="absolute bottom-full left-0 z-30 mb-2 flex w-[248px] flex-col overflow-hidden rounded-2xl border border-line bg-surface p-1.5 shadow-[0_22px_60px_-24px_rgba(20,18,14,0.55)]"
+          className="absolute bottom-full left-0 z-30 mb-2 flex w-[248px] flex-col overflow-hidden rounded-2xl border border-line bg-surface p-1.5 shadow-[0_22px_60px_-24px_rgba(15,23,42,0.55)]"
         >
           <div className="relative">
             <Search

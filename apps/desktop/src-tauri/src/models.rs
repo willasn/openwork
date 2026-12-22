@@ -465,6 +465,83 @@ pub struct SkillInfo {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSyncConfig {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub branch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSyncConfigView {
+    pub username: String,
+    pub email: String,
+    pub repo: String,
+    pub branch: String,
+    pub has_password: bool,
+    pub password_hint: Option<String>,
+}
+
+impl GitSyncConfig {
+    pub fn view(&self) -> GitSyncConfigView {
+        let has_password = !self.password.trim().is_empty();
+        GitSyncConfigView {
+            username: self.username.clone(),
+            email: self.email.clone(),
+            repo: self.repo.clone(),
+            branch: if self.branch.trim().is_empty() {
+                "main".to_string()
+            } else {
+                self.branch.clone()
+            },
+            has_password,
+            password_hint: api_key_hint(&self.password),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSyncInput {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub branch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSyncTestResult {
+    pub config: GitSyncConfigView,
+    pub full_name: String,
+    pub branch: String,
+    pub default_branch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSyncResult {
+    pub full_name: String,
+    pub branch: String,
+    pub files: usize,
+    pub commit: String,
+}
+
 pub fn api_key_hint(api_key: &str) -> Option<String> {
     let trimmed = api_key.trim();
     if trimmed.is_empty() {

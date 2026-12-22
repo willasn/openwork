@@ -16,7 +16,6 @@ import type {
   ModelProviderInput,
   QueuedMessage,
   RuleBrief,
-  SearchHit,
   Session,
   SettingsInput,
   SkillInfo,
@@ -68,6 +67,7 @@ interface AppStore {
   sending: boolean;
   compressingContext: boolean;
   settingsOpen: boolean;
+  initialSettingsSection: "general" | "model";
   workspaceDialogOpen: boolean;
   editingWorkspaceId: string | null;
   rightPanelOpen: boolean;
@@ -75,12 +75,13 @@ interface AppStore {
   rightPanelTabs: RightPanelTab[];
   bottomTerminalOpen: boolean;
   terminalTheme: "light" | "dark";
-  searchHits: SearchHit[] | null;
+  messageHighlight: string;
   composerInsert: { id: number; text: string } | null;
+  pendingUserMessage: { id: string } | null;
   toast: ToastState | null;
 
   init: () => Promise<void>;
-  openSession: (sessionId: string) => Promise<void>;
+  openSession: (sessionId: string, highlight?: string) => Promise<void>;
   reloadActive: (sessionId: string) => Promise<void>;
   startDraft: () => void;
   startDraftInWorkspace: (workspaceId: string) => Promise<void>;
@@ -125,10 +126,11 @@ interface AppStore {
   pinWorkspace: (workspaceId: string, pinned: boolean) => Promise<void>;
   deleteWorkspace: (workspaceId: string) => Promise<void>;
   switchWorkspace: (workspaceId: string) => Promise<void>;
-  setSearchHits: (hits: SearchHit[] | null) => void;
+  setMessageHighlight: (query: string) => void;
   insertComposer: (text: string) => void;
   handleEvent: (event: AgentEvent) => void;
   openSettings: () => void;
+  openModelSettings: () => void;
   closeSettings: () => void;
   openWorkspaceDialog: () => void;
   openWorkspaceEdit: (workspaceId: string) => void;
@@ -233,9 +235,11 @@ const EMPTY_VIEW = {
   audit: [] as AuditEntry[],
   fileChanges: [] as FileChange[],
   processes: [] as AgentProcess[],
+  messageHighlight: "",
 };
 
 let toastCounter = 0;
+let optimisticCounter = 0;
 
 export const useAppStore = create<AppStore>((set, get) => ({
   ready: false,
@@ -256,13 +260,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
   sending: false,
   compressingContext: false,
   settingsOpen: false,
+  initialSettingsSection: "general",
   workspaceDialogOpen: false,
   editingWorkspaceId: null,
   ...CLOSED_RIGHT_PANEL,
   bottomTerminalOpen: false,
   terminalTheme: "light",
-  searchHits: null,
   composerInsert: null,
+  pendingUserMessage: null,
   toast: null,
 
   init: async () => {
@@ -292,13 +297,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  openSession: async (sessionId) => {
+  openSession: async (sessionId, highlight) => {
     set({
       activeSessionId: sessionId,
       draftWorkspaceId: null,
       ...EMPTY_VIEW,
+      messageHighlight: highlight?.trim() ?? "",
       loadingSession: true,
-      searchHits: null,
     });
     try {
       const detail = await api.openSession(sessionId);
@@ -366,7 +371,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ...EMPTY_VIEW,
       loadingSession: false,
       ...CLOSED_RIGHT_PANEL,
-      searchHits: null,
     });
   },
 
@@ -387,7 +391,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ...EMPTY_VIEW,
         loadingSession: false,
         ...CLOSED_RIGHT_PANEL,
-        searchHits: null,
       });
     } catch (error) {
       get().showToast(errorMessage(error), "error");
@@ -421,11 +424,28 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const before = get();
     if (!trimmed || before.sending) return;
     if (!before.bootstrap?.settings.configured) {
-      set({ settingsOpen: true });
+      before.openModelSettings();
       before.showToast("请先在设置中添加并启用一个模型", "info");
       return;
     }
-    set({ sending: true });
+    const optimistic: Message = {
+      seq: Number.MAX_SAFE_INTEGER,
+      id: `local-${++optimisticCounter}`,
+      sessionId: targetSessionId ?? before.activeSessionId ?? "",
+      role: "user",
+      content: trimmed,
+      createdAt: new Date().toISOString(),
+    };
+    const showOptimistic = !targetSessionId || targetSessionId === before.activeSessionId;
+    set(
+      showOptimistic
+        ? {
+            sending: true,
+            messages: [...before.messages, optimistic],
+            pendingUserMessage: { id: optimistic.id },
+          }
+        : { sending: true },
+    );
     let createdSessionId: string | null = null;
     try {
       let sessionId = targetSessionId ?? before.activeSessionId;
@@ -437,6 +457,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
           draftWorkspaceId: null,
           sessions: sortSessions([...get().sessions.filter((item) => item.id !== session.id), session]),
           ...EMPTY_VIEW,
+          messages: showOptimistic ? [{ ...optimistic, sessionId: session.id }] : [],
+          pendingUserMessage: showOptimistic ? { id: optimistic.id } : null,
         });
         sessionId = session.id;
       }
@@ -445,17 +467,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       const result = await api.sendMessage(sessionId, trimmed);
       const current = get();
+      const pendingId = current.pendingUserMessage?.id;
+      const messages = pendingId
+        ? current.messages.filter((item) => item.id !== pendingId)
+        : current.messages;
       const sessions = upsertSession(current.sessions, result.session);
       if (current.activeSessionId === sessionId) {
         set({
           sessions,
-          messages: upsertMessage(current.messages, result.message),
+          messages: upsertMessage(messages, result.message),
           tasks: upsertTask(current.tasks, result.task),
+          pendingUserMessage: null,
         });
       } else {
-        set({ sessions });
+        set({ sessions, pendingUserMessage: null });
       }
     } catch (error) {
+      const pendingId = get().pendingUserMessage?.id;
       if (createdSessionId) {
         await api.deleteSession(createdSessionId).catch(() => {});
         const current = get();
@@ -466,16 +494,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
             activeSessionId: null,
             draftWorkspaceId: before.draftWorkspaceId,
             ...EMPTY_VIEW,
+            pendingUserMessage: null,
           });
         } else {
-          set({ sessions });
+          set({ sessions, pendingUserMessage: null });
         }
+      } else if (pendingId) {
+        set({
+          messages: get().messages.filter((item) => item.id !== pendingId),
+          pendingUserMessage: null,
+        });
       }
       const message = errorMessage(error);
       get().showToast(message, "error");
-      if (message.includes("尚未配置模型")) set({ settingsOpen: true });
+      if (message.includes("尚未配置模型")) get().openModelSettings();
     } finally {
-      set({ sending: false });
+      set({ sending: false, pendingUserMessage: null });
     }
   },
 
@@ -728,7 +762,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ...EMPTY_VIEW,
         ...CLOSED_RIGHT_PANEL,
         loadingSession: false,
-        searchHits: null,
       });
     }
     void get().refreshSkills();
@@ -802,7 +835,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
           ...EMPTY_VIEW,
           loadingSession: false,
           ...CLOSED_RIGHT_PANEL,
-          searchHits: null,
         });
       } else {
         set({
@@ -830,7 +862,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ...EMPTY_VIEW,
         loadingSession: false,
         ...CLOSED_RIGHT_PANEL,
-        searchHits: null,
       });
       void get().refreshSkills();
       const activeSessions = sortSessions(
@@ -844,7 +875,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  setSearchHits: (hits) => set({ searchHits: hits }),
+  setMessageHighlight: (query) => set({ messageHighlight: query }),
 
   insertComposer: (text) =>
     set((state) => ({
@@ -936,9 +967,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
         if (current && current.messageId === event.message.id) {
           delete streaming[event.message.sessionId];
         }
+        const pending = state.pendingUserMessage;
+        const pendingId = event.message.role === "user" ? pending?.id : undefined;
         set({
-          messages: upsertMessage(state.messages, event.message),
+          messages: upsertMessage(
+            pendingId ? state.messages.filter((item) => item.id !== pendingId) : state.messages,
+            event.message,
+          ),
           streaming,
+          ...(pendingId ? { pendingUserMessage: null } : {}),
         });
         break;
       }
@@ -1090,7 +1127,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  openSettings: () => set({ settingsOpen: true }),
+  openSettings: () => set({ settingsOpen: true, initialSettingsSection: "general" }),
+  openModelSettings: () => set({ settingsOpen: true, initialSettingsSection: "model" }),
   closeSettings: () => set({ settingsOpen: false }),
   openWorkspaceDialog: () => set({ workspaceDialogOpen: true, editingWorkspaceId: null }),
   openWorkspaceEdit: (workspaceId) =>

@@ -10,7 +10,6 @@ interface WorkspaceMenuProps {
   selectable: boolean;
   onSelect: (workspaceId: string | null) => void;
   onCreate: () => void;
-  onBrowse: () => void;
 }
 
 export function WorkspaceMenu({
@@ -19,7 +18,6 @@ export function WorkspaceMenu({
   selectable,
   onSelect,
   onCreate,
-  onBrowse,
 }: WorkspaceMenuProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -51,47 +49,51 @@ export function WorkspaceMenu({
 
   return (
     <div ref={rootRef} className="relative min-w-0">
-      <button
-        type="button"
-        aria-haspopup={selectable ? "listbox" : undefined}
-        aria-expanded={selectable ? open : undefined}
-        onClick={() => {
-          if (selectable) setOpen((value) => !value);
-          else onBrowse();
-        }}
-        title={
-          selectable
-            ? "选择工作区"
-            : workspace
-              ? `当前工作区：${workspace.name}\n${workspace.folders.join("\n")}\n点击浏览工作区文件`
-              : "新建工作区并添加文件夹"
-        }
-        className={cn(
-          "inline-flex h-[26px] max-w-[200px] min-w-0 items-center gap-1.5 rounded-lg px-2 text-[12px] transition",
-          workspace
-            ? "bg-canvas text-muted hover:bg-rail hover:text-ink"
-            : "border border-dashed border-line-strong text-muted hover:border-brand/45 hover:text-ink",
-        )}
-      >
-        {workspace ? (
+      {workspace && !selectable ? (
+        <span
+          title={workspace.folders.join("\n")}
+          className="inline-flex h-[26px] max-w-[200px] min-w-0 items-center gap-1.5 rounded-lg bg-canvas px-2 text-[12px] text-muted"
+        >
           <WorkspaceIcon icon={workspace.icon} color={workspace.color} className="size-3.5 shrink-0" />
-        ) : (
-          <FolderPlus className="size-3.5 shrink-0" strokeWidth={1.8} />
-        )}
-        <span className="truncate">{workspace ? workspace.name : "选择工作区"}</span>
-        {selectable && (
-          <ChevronDown
-            className={cn("size-3 shrink-0 transition-transform", open && "rotate-180")}
-            strokeWidth={1.9}
-          />
-        )}
-      </button>
+          <span className="truncate">{workspace.name}</span>
+        </span>
+      ) : (
+        <button
+          type="button"
+          aria-haspopup={selectable ? "listbox" : undefined}
+          aria-expanded={selectable ? open : undefined}
+          onClick={() => {
+            if (selectable) setOpen((value) => !value);
+            else onCreate();
+          }}
+          title={selectable ? "选择工作区" : "新建工作区并添加文件夹"}
+          className={cn(
+            "inline-flex h-[26px] max-w-[200px] min-w-0 items-center gap-1.5 rounded-lg px-2 text-[12px] transition",
+            workspace
+              ? "bg-canvas text-muted hover:bg-rail hover:text-ink"
+              : "border border-dashed border-line-strong text-muted hover:border-brand/45 hover:text-ink",
+          )}
+        >
+          {workspace ? (
+            <WorkspaceIcon icon={workspace.icon} color={workspace.color} className="size-3.5 shrink-0" />
+          ) : (
+            <FolderPlus className="size-3.5 shrink-0" strokeWidth={1.8} />
+          )}
+          <span className="truncate">{workspace ? workspace.name : "选择工作区"}</span>
+          {selectable && (
+            <ChevronDown
+              className={cn("size-3 shrink-0 transition-transform", open && "rotate-180")}
+              strokeWidth={1.9}
+            />
+          )}
+        </button>
+      )}
 
       {selectable && open && (
         <div
           role="listbox"
           aria-label="选择工作区"
-          className="scroll-thin absolute bottom-full left-0 z-30 mb-2 max-h-[280px] w-[260px] overflow-y-auto rounded-2xl border border-line bg-surface p-1.5 shadow-[0_22px_60px_-24px_rgba(20,18,14,0.55)]"
+          className="scroll-thin absolute bottom-full left-0 z-30 mb-2 max-h-[280px] w-[260px] overflow-y-auto rounded-2xl border border-line bg-surface p-1.5 shadow-[0_22px_60px_-24px_rgba(15,23,42,0.55)]"
         >
           <button
             type="button"

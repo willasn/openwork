@@ -3,17 +3,19 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeft,
   BookOpen,
+  CloudUpload,
   Copy,
   Cpu,
   FileJson,
   FolderOpen,
+  GitBranch,
   Globe,
   History,
   Loader2,
   Monitor,
   Moon,
   MousePointer2,
-  Palette,
+  Settings,
   Pencil,
   Plug,
   Plus,
@@ -33,6 +35,7 @@ import { RulesPanel } from "./RulesPanel";
 import { api } from "../lib/api";
 import { THINKING_EFFORT_OPTIONS, resolveModelConfig } from "../lib/modelConfig";
 import type {
+  GitSyncConfigView,
   HistoryStats,
   McpServerInput,
   McpServerView,
@@ -53,7 +56,6 @@ import {
   webSearchProviderMeta,
 } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
-import { WorkspaceIcon } from "./WorkspaceIcon";
 
 const API_TYPE_LABELS: Record<string, string> = {
   chat_completions: "Chat Completions API",
@@ -61,71 +63,75 @@ const API_TYPE_LABELS: Record<string, string> = {
   anthropic_messages: "Anthropic Messages API",
 };
 
-type SectionId =
-  | "model"
-  | "workspace"
-  | "mcp"
-  | "skills"
-  | "rules"
-  | "permissions"
-  | "runtime"
-  | "theme"
-  | "history";
+const SECTION_GROUPS = [
+  {
+    title: "基础设置",
+    items: [
+      {
+        id: "general",
+        label: "常规",
+        keywords: "general 主题 外观 浅色 深色 暗色 亮色 夜间 跟随系统 theme dark light appearance 本地历史缓存 清理历史 history cache 会话 消息 删除",
+        icon: Settings,
+      },
+    ],
+  },
+  {
+    title: "智能体",
+    items: [
+      { id: "model", label: "模型", keywords: "模型服务 模型参数 接口 base url api key 上下文窗口 思考强度", icon: Cpu },
+      {
+        id: "rules",
+        label: "规则与记忆",
+        keywords: "规则 记忆 rule rules memory agents trae qoder opencode codebuddy claude 约束",
+        icon: BookOpen,
+      },
+    ],
+  },
+  {
+    title: "工具与扩展",
+    items: [
+      {
+        id: "tools",
+        label: "内置工具",
+        keywords: "联网搜索 web exa tavily parallel firecrawl perplexity tinyfish 电脑控制 截屏 屏幕 鼠标 键盘 桌面 computer",
+        icon: SlidersHorizontal,
+      },
+      { id: "mcp", label: "MCP 服务", keywords: "外部服务 工具 server stdio http", icon: Plug },
+      { id: "skills", label: "技能", keywords: "skill skills 技能库 模板", icon: Sparkles },
+    ],
+  },
+  {
+    title: "同步与备份",
+    items: [
+      {
+        id: "git",
+        label: "Git 同步",
+        keywords: "git 同步 sync 备份 仓库 分支 私有 token 令牌 gitlab gitea gitee github",
+        icon: GitBranch,
+      },
+    ],
+  },
+  {
+    title: "安全与系统",
+    items: [
+      {
+        id: "permissions",
+        label: "权限",
+        keywords: "工具权限 审批 allow ask deny 命令规则 permissions 文件操作 终端与进程 网络访问 电脑控制 外部工具",
+        icon: ShieldCheck,
+      },
+      {
+        id: "runtime",
+        label: "运行环境",
+        keywords: "本地运行环境 系统信息 运行时 依赖检测 诊断 python node git shell office",
+        icon: Monitor,
+      },
+    ],
+  },
+] as const;
 
-interface SectionItem {
-  id: SectionId;
-  label: string;
-  keywords: string;
-  icon: ComponentType<{ className?: string; strokeWidth?: number }>;
-}
-
-const SECTIONS: SectionItem[] = [
-  { id: "model", label: "模型", keywords: "模型 接口 base url api key key", icon: Cpu },
-  { id: "workspace", label: "工作区", keywords: "工作区 文件夹 目录 workspace", icon: FolderOpen },
-  {
-    id: "mcp",
-    label: "MCP 服务",
-    keywords: "mcp 服务 外部 工具 server stdio http 扩展",
-    icon: Plug,
-  },
-  {
-    id: "skills",
-    label: "技能",
-    keywords: "技能 skill skills 技能库 模板",
-    icon: Sparkles,
-  },
-  {
-    id: "rules",
-    label: "规则与记忆",
-    keywords: "规则 记忆 rule rules memory agents trae qoder opencode codebuddy claude 约束",
-    icon: BookOpen,
-  },
-  {
-    id: "permissions",
-    label: "权限",
-    keywords: "权限 审批 规则 allow ask deny 命令 规则 permissions 安全",
-    icon: ShieldCheck,
-  },
-  {
-    id: "runtime",
-    label: "运行与工具",
-    keywords:
-      "运行 工具 内置工具 mcp 联网 搜索 web exa tavily parallel firecrawl perplexity tinyfish 本地 环境 python node git shell 电脑控制 截屏 屏幕 鼠标 键盘 桌面 computer",
-    icon: SlidersHorizontal,
-  },
-  {
-    id: "theme",
-    label: "主题",
-    keywords: "主题 外观 浅色 深色 暗色 亮色 夜间 跟随系统 theme dark light appearance",
-    icon: Palette,
-  },
-  {
-    id: "history",
-    label: "本地历史",
-    keywords: "本地 历史 缓存 清理 history cache 会话 消息 删除",
-    icon: History,
-  },
-];
+type SectionItem = (typeof SECTION_GROUPS)[number]["items"][number];
+const SECTIONS: SectionItem[] = SECTION_GROUPS.flatMap<SectionItem>((group) => group.items);
 
 const THEME_OPTIONS: {
   id: ThemeMode;
@@ -137,23 +143,43 @@ const THEME_OPTIONS: {
   { id: "system", label: "跟随系统", icon: Monitor },
 ];
 
-const PERMISSION_TOOL_ROWS: { key: string; label: string }[] = [
-  { key: "file_write", label: "写入文件" },
-  { key: "edit", label: "编辑文件" },
-  { key: "file_move", label: "移动 / 重命名" },
-  { key: "file_copy", label: "复制文件" },
-  { key: "file_mkdir", label: "创建目录" },
-  { key: "file_delete", label: "删除文件" },
-  { key: "terminal_run", label: "终端命令" },
-  { key: "process_start", label: "后台进程" },
-  { key: "web_search", label: "联网搜索" },
-  { key: "web_fetch", label: "网页读取" },
-  { key: "screen_capture", label: "截屏" },
-  { key: "mouse_*", label: "鼠标操作（通配）" },
-  { key: "window_focus", label: "激活窗口" },
-  { key: "key_press", label: "键盘按键" },
-  { key: "type_text", label: "输入文本" },
-  { key: "mcp:*", label: "外部 MCP 工具（通配）" },
+const PERMISSION_GROUPS = [
+  {
+    title: "文件操作",
+    rows: [
+      { key: "file_write", label: "写入文件" },
+      { key: "edit", label: "编辑文件" },
+      { key: "file_move", label: "移动 / 重命名" },
+      { key: "file_copy", label: "复制文件" },
+      { key: "file_mkdir", label: "创建目录" },
+      { key: "file_delete", label: "删除文件" },
+    ],
+  },
+  {
+    title: "终端与进程",
+    rows: [
+      { key: "terminal_run", label: "终端命令" },
+      { key: "process_start", label: "后台进程" },
+    ],
+  },
+  {
+    title: "网络访问",
+    rows: [
+      { key: "web_search", label: "联网搜索" },
+      { key: "web_fetch", label: "网页读取" },
+    ],
+  },
+  {
+    title: "电脑控制",
+    rows: [
+      { key: "screen_capture", label: "截屏" },
+      { key: "mouse_*", label: "鼠标操作（通配）" },
+      { key: "window_focus", label: "激活窗口" },
+      { key: "key_press", label: "键盘按键" },
+      { key: "type_text", label: "输入文本" },
+    ],
+  },
+  { title: "外部工具", rows: [{ key: "mcp:*", label: "外部 MCP 工具（通配）" }] },
 ];
 
 const PERMISSION_OPTIONS = [
@@ -294,11 +320,8 @@ export function SettingsDialog() {
   const setTheme = useAppStore((state) => state.setTheme);
   const setSkills = useAppStore((state) => state.setSkills);
   const showToast = useAppStore((state) => state.showToast);
-  const openWorkspaceDialog = useAppStore((state) => state.openWorkspaceDialog);
   const settings = bootstrap?.settings;
   const theme = settings?.theme ?? "light";
-  const workspaces = bootstrap?.workspaces ?? [];
-  const activeWorkspaceId = bootstrap?.activeWorkspaceId ?? null;
 
   const [webSearchEnabled, setWebSearchEnabled] = useState(settings?.webSearchEnabled ?? false);
   const [computerControlEnabled, setComputerControlEnabled] = useState(
@@ -311,8 +334,21 @@ export function SettingsDialog() {
   const [clearWebSearchKey, setClearWebSearchKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [section, setSection] = useState<SectionId>("model");
+  const initialSection = useAppStore((state) => state.initialSettingsSection);
+  const [section, setSection] = useState<SectionItem["id"]>(initialSection);
   const [query, setQuery] = useState("");
+  const visibleGroups = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return SECTION_GROUPS.map(({ title, items }) => ({
+      title,
+      items: items.filter((item) =>
+        `${title} ${item.label} ${item.keywords}`.toLowerCase().includes(q),
+      ),
+    })).filter((group) => group.items.length > 0);
+  }, [query]);
+  const activeSection = visibleGroups.some(({ items }) => items.some((item) => item.id === section))
+    ? section
+    : (visibleGroups[0]?.items[0]?.id ?? section);
   const [addOpen, setAddOpen] = useState(false);
   const [editingProvider, setEditingProvider] = useState<ModelProvider | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -340,13 +376,27 @@ export function SettingsDialog() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyClearing, setHistoryClearing] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  const [gitConfig, setGitConfig] = useState<GitSyncConfigView | null>(null);
+  const [gitLoading, setGitLoading] = useState(false);
+  const [gitUsername, setGitUsername] = useState("");
+  const [gitPassword, setGitPassword] = useState("");
+  const [gitEmail, setGitEmail] = useState("");
+  const [gitRepo, setGitRepo] = useState("");
+  const [gitBranch, setGitBranch] = useState("main");
+  const [gitTested, setGitTested] = useState(false);
+  const [gitTesting, setGitTesting] = useState(false);
+  const [gitSyncing, setGitSyncing] = useState(false);
+  const [gitMessage, setGitMessage] = useState<{
+    tone: "ok" | "error";
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     void loadModelProviders();
   }, [loadModelProviders]);
 
   useEffect(() => {
-    if (section !== "permissions" || permissions) return;
+    if (activeSection !== "permissions" || permissions) return;
     let cancelled = false;
     setPermissionsLoading(true);
     api
@@ -366,7 +416,7 @@ export function SettingsDialog() {
     return () => {
       cancelled = true;
     };
-  }, [section, permissions]);
+  }, [activeSection, permissions]);
 
   const refreshRuntimeEnv = async () => {
     setRuntimeEnvRefreshing(true);
@@ -436,6 +486,92 @@ export function SettingsDialog() {
       cancelled = true;
     };
   }, [setSkills]);
+
+  useEffect(() => {
+    if (activeSection !== "git" || gitConfig) return;
+    let cancelled = false;
+    setGitLoading(true);
+    api
+      .getGitSyncConfig()
+      .then((view) => {
+        if (cancelled) return;
+        setGitConfig(view);
+        setGitUsername(view.username);
+        setGitEmail(view.email);
+        setGitRepo(view.repo);
+        setGitBranch(view.branch || "main");
+        setGitMessage(null);
+      })
+      .catch((caught) => {
+        if (!cancelled) setGitMessage({ tone: "error", text: errorMessage(caught) });
+      })
+      .finally(() => {
+        if (!cancelled) setGitLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSection, gitConfig]);
+
+  const resetGitTest = () => {
+    setGitTested(false);
+    setGitMessage(null);
+  };
+
+  const gitCanTest =
+    gitUsername.trim() !== "" &&
+    gitEmail.trim() !== "" &&
+    gitRepo.trim() !== "" &&
+    (gitPassword.trim() !== "" || Boolean(gitConfig?.hasPassword));
+
+  const runGitTest = async () => {
+    if (!gitCanTest || gitTesting || gitSyncing) return;
+    setGitTesting(true);
+    setGitMessage(null);
+    try {
+      const result = await api.testGitSync({
+        username: gitUsername.trim(),
+        password: gitPassword.trim() || undefined,
+        email: gitEmail.trim(),
+        repo: gitRepo.trim(),
+        branch: gitBranch.trim(),
+      });
+      setGitConfig(result.config);
+      setGitUsername(result.config.username);
+      setGitEmail(result.config.email);
+      setGitRepo(result.config.repo);
+      setGitBranch(result.config.branch);
+      setGitPassword("");
+      setGitTested(true);
+      setGitMessage({
+        tone: "ok",
+        text: `测试通过：${result.fullName}，目标分支 ${result.branch}`,
+      });
+    } catch (caught) {
+      setGitTested(false);
+      setGitMessage({ tone: "error", text: errorMessage(caught) });
+    } finally {
+      setGitTesting(false);
+    }
+  };
+
+  const runGitSync = async () => {
+    if (!gitTested || gitTesting || gitSyncing) return;
+    setGitSyncing(true);
+    setGitMessage(null);
+    try {
+      const result = await api.syncGitConfig();
+      setGitMessage({
+        tone: "ok",
+        text: `已同步 ${result.files} 个文件到 ${result.fullName}@${result.branch}（${result.commit.slice(0, 7)}）`,
+      });
+      showToast("Git 同步完成", "info");
+    } catch (caught) {
+      setGitMessage({ tone: "error", text: errorMessage(caught) });
+    } finally {
+      setGitSyncing(false);
+    }
+  };
 
   const replaceMcpServer = (view: McpServerView) => {
     setMcpServers((prev) => {
@@ -545,20 +681,8 @@ export function SettingsDialog() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [closeSettings, saving, addOpen, editingProvider, mcpDialogOpen, mcpImportOpen, editingMcp]);
 
-  const visibleSections = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return SECTIONS;
-    return SECTIONS.filter(
-      (item) => item.label.toLowerCase().includes(q) || item.keywords.toLowerCase().includes(q),
-    );
-  }, [query]);
-
-  const activeSection = visibleSections.some((item) => item.id === section)
-    ? section
-    : (visibleSections[0]?.id ?? section);
-
   useEffect(() => {
-    if (activeSection !== "history") return;
+    if (activeSection !== "general") return;
     let cancelled = false;
     setConfirmClearHistory(false);
     setHistoryLoading(true);
@@ -707,7 +831,7 @@ export function SettingsDialog() {
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (activeSection !== "runtime") return;
+    if (activeSection !== "tools") return;
     setError(null);
     setSaving(true);
     try {
@@ -731,6 +855,7 @@ export function SettingsDialog() {
     <>
       <div
         role="dialog"
+        aria-label="设置"
         aria-modal="true"
         className="fixed inset-0 z-40 flex animate-fade-in overflow-hidden bg-canvas text-ink"
       >
@@ -761,34 +886,38 @@ export function SettingsDialog() {
             </div>
           </div>
 
-          <nav className="scroll-thin min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-4">
-            <div className="px-2 pb-1.5 pt-1 text-[10.5px] font-semibold uppercase tracking-[0.12em] text-faint">
-              管理
-            </div>
-            {visibleSections.map((item) => {
-              const Icon = item.icon;
-              const active = item.id === activeSection;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setSection(item.id)}
-                  className={cn(
-                    "flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition",
-                    active
-                      ? "bg-rail-strong font-semibold text-ink"
-                      : "font-medium text-ink-soft hover:bg-surface/55",
-                  )}
-                >
-                  <Icon
-                    className={cn("size-3.5 shrink-0", active ? "text-ink" : "text-muted")}
-                    strokeWidth={1.8}
-                  />
-                  {item.label}
-                </button>
-              );
-            })}
-            {visibleSections.length === 0 && (
+          <nav aria-label="设置导航" className="scroll-thin min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-4">
+            {visibleGroups.map(({ title, items }) => (
+              <div key={title} role="group" aria-label={title} className="space-y-0.5">
+                <div className="px-2 pb-1.5 pt-1 text-[10.5px] font-semibold uppercase tracking-[0.12em] text-faint">
+                  {title}
+                </div>
+                {items.map(({ id, icon: Icon, label }) => {
+                  const active = id === activeSection;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => setSection(id)}
+                      className={cn(
+                        "flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition",
+                        active
+                          ? "bg-rail-strong font-semibold text-ink"
+                          : "font-medium text-ink-soft hover:bg-surface/55",
+                      )}
+                    >
+                      <Icon
+                        className={cn("size-3.5 shrink-0", active ? "text-ink" : "text-muted")}
+                        strokeWidth={1.8}
+                      />
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+            {visibleGroups.length === 0 && (
               <div className="px-2 py-4 text-[12px] text-faint">没有匹配的设置项</div>
             )}
           </nav>
@@ -798,12 +927,11 @@ export function SettingsDialog() {
           onSubmit={(event) => void handleSubmit(event)}
           className="flex h-full min-w-0 flex-1 flex-col bg-panel"
         >
-          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
+          <div key={activeSection} className="scroll-thin min-h-0 flex-1 overflow-y-auto">
             <div className="mx-auto w-full max-w-[860px] px-10 pb-8 pt-9">
-              <h2 className="text-[22px] font-semibold tracking-[-0.02em] text-ink">设置</h2>
-              <p className="mt-1.5 text-[12.5px] leading-[1.6] text-muted">
-                配置模型接口、工作区与运行参数。所有内容仅保存在这台电脑上。
-              </p>
+              <h2 className="text-[22px] font-semibold tracking-[-0.02em] text-ink">
+                {SECTIONS.find((item) => item.id === activeSection)?.label}
+              </h2>
 
               {activeSection === "model" && (
                 <section className="mt-7">
@@ -989,77 +1117,10 @@ export function SettingsDialog() {
                 </section>
               )}
 
-              {activeSection === "workspace" && (
-                <section className="mt-7">
-                  <div className="mb-2.5 flex items-center justify-between gap-3">
-                    <h3 className="text-[13px] font-semibold text-ink">工作区</h3>
-                    <button
-                      type="button"
-                      onClick={openWorkspaceDialog}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
-                    >
-                      <Plus className="size-3.5" strokeWidth={2} />
-                      新建工作区
-                    </button>
-                  </div>
-                  <div className="overflow-hidden rounded-2xl border border-line bg-surface">
-                    {workspaces.length === 0 ? (
-                      <SettingRow
-                        icon={FolderOpen}
-                        title="还没有工作区"
-                        description="点击右上角「新建工作区」，添加一个或多个文件夹作为项目的工作目录。"
-                      />
-                    ) : (
-                      <div className="divide-y divide-line/70">
-                        {workspaces.map((workspace) => {
-                          const active = workspace.id === activeWorkspaceId;
-                          return (
-                            <div key={workspace.id} className="flex items-start gap-3 px-4 py-3.5">
-                              <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas">
-                                <WorkspaceIcon
-                                  icon={workspace.icon}
-                                  color={workspace.color}
-                                  className="size-3.5"
-                                />
-                              </span>
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-2">
-                                  <span className="truncate text-[13px] font-medium text-ink">
-                                    {workspace.name}
-                                  </span>
-                                  {active && (
-                                    <span className="shrink-0 rounded-full bg-brand-soft px-2 py-0.5 text-[10.5px] font-medium text-brand">
-                                      当前
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="mt-1.5 space-y-1">
-                                  {workspace.folders.map((folder) => (
-                                    <div
-                                      key={folder}
-                                      className="break-all rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-[11.5px] leading-[1.6] text-ink-soft"
-                                    >
-                                      {folder}
-                                    </div>
-                                  ))}
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                  <p className="mt-2 px-1 text-[11.5px] leading-[1.65] text-muted">
-                    在左侧「本机工作区」切换当前工作区。Agent 的文件读写被限制在所选文件夹内；终端命令默认在第一个文件夹执行。
-                  </p>
-                </section>
-              )}
-
               {activeSection === "mcp" && (
                 <section className="mt-7">
                   <div className="mb-2.5 flex items-center justify-between gap-3">
-                    <h3 className="text-[13px] font-semibold text-ink">MCP 服务</h3>
+                    <h3 className="text-[13px] font-semibold text-ink">外部服务</h3>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -1229,7 +1290,7 @@ export function SettingsDialog() {
                                     >
                                       <span
                                         className={cn(
-                                          "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(20,18,14,0.25)] transition",
+                                          "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(15,23,42,0.25)] transition",
                                           server.enabled ? "left-[18px]" : "left-0.5",
                                         )}
                                       />
@@ -1311,7 +1372,7 @@ export function SettingsDialog() {
                                         >
                                           <span
                                             className={cn(
-                                              "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(20,18,14,0.25)] transition",
+                                              "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(15,23,42,0.25)] transition",
                                               !disabled ? "left-[18px]" : "left-0.5",
                                             )}
                                           />
@@ -1333,7 +1394,7 @@ export function SettingsDialog() {
               {activeSection === "skills" && (
                 <section className="mt-7">
                   <div className="mb-2.5 flex items-center justify-between gap-3">
-                    <h3 className="text-[13px] font-semibold text-ink">技能</h3>
+                    <h3 className="text-[13px] font-semibold text-ink">技能管理</h3>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -1420,7 +1481,7 @@ export function SettingsDialog() {
                             >
                               <span
                                 className={cn(
-                                  "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(20,18,14,0.25)] transition",
+                                  "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(15,23,42,0.25)] transition",
                                   skill.enabled ? "left-[18px]" : "left-0.5",
                                 )}
                               />
@@ -1436,11 +1497,152 @@ export function SettingsDialog() {
                 </section>
               )}
 
+              {activeSection === "git" && (
+                <section className="mt-7">
+                  <div className="mb-2.5 flex items-center justify-between gap-3">
+                    <h3 className="text-[13px] font-semibold text-ink">仓库与凭据</h3>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void runGitTest()}
+                        disabled={!gitCanTest || gitTesting || gitSyncing}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas disabled:cursor-default disabled:opacity-50"
+                      >
+                        {gitTesting ? (
+                          <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+                        ) : (
+                          <ShieldCheck className="size-3.5" strokeWidth={1.9} />
+                        )}
+                        测试
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void runGitSync()}
+                        disabled={!gitTested || gitTesting || gitSyncing}
+                        title={gitTested ? undefined : "请先完成测试"}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-2.5 py-1.5 text-[12px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(63,109,246,0.8)] transition hover:bg-brand-strong disabled:cursor-default disabled:opacity-45 disabled:shadow-none"
+                      >
+                        {gitSyncing ? (
+                          <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+                        ) : (
+                          <CloudUpload className="size-3.5" strokeWidth={1.9} />
+                        )}
+                        一键同步
+                      </button>
+                    </div>
+                  </div>
+
+                  {gitLoading && !gitConfig ? (
+                    <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface px-4 py-5 text-[12.5px] text-muted">
+                      <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+                      正在载入…
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-3 rounded-2xl border border-line bg-surface p-4">
+                      <label className="flex min-w-0 flex-col gap-1.5">
+                        <span className="text-[11.5px] font-medium text-muted">用户名</span>
+                        <input
+                          value={gitUsername}
+                          autoComplete="username"
+                          placeholder="用户名或账号"
+                          aria-label="Git 用户名"
+                          onChange={(event) => {
+                            setGitUsername(event.target.value);
+                            resetGitTest();
+                          }}
+                          className="w-full rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                        />
+                      </label>
+                      <label className="flex min-w-0 flex-col gap-1.5">
+                        <span className="text-[11.5px] font-medium text-muted">邮箱</span>
+                        <input
+                          value={gitEmail}
+                          type="email"
+                          autoComplete="email"
+                          placeholder="you@example.com"
+                          aria-label="Git 邮箱"
+                          onChange={(event) => {
+                            setGitEmail(event.target.value);
+                            resetGitTest();
+                          }}
+                          className="w-full rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                        />
+                      </label>
+                      <label className="flex min-w-0 flex-col gap-1.5">
+                        <span className="text-[11.5px] font-medium text-muted">仓库</span>
+                        <input
+                          value={gitRepo}
+                          placeholder="https://github.com/owner/repo.git"
+                          aria-label="Git 仓库"
+                          onChange={(event) => {
+                            setGitRepo(event.target.value);
+                            resetGitTest();
+                          }}
+                          className="w-full rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                        />
+                      </label>
+                      <label className="flex min-w-0 flex-col gap-1.5">
+                        <span className="text-[11.5px] font-medium text-muted">分支</span>
+                        <input
+                          value={gitBranch}
+                          placeholder="main"
+                          aria-label="Git 分支"
+                          onChange={(event) => {
+                            setGitBranch(event.target.value);
+                            resetGitTest();
+                          }}
+                          className="w-full rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                        />
+                      </label>
+                      <label className="col-span-2 flex min-w-0 flex-col gap-1.5">
+                        <span className="text-[11.5px] font-medium text-muted">密码</span>
+                        <input
+                          value={gitPassword}
+                          type="password"
+                          autoComplete="off"
+                          placeholder={
+                            gitConfig?.hasPassword
+                              ? `已保存 ${gitConfig.passwordHint ?? ""}，留空保持不变`
+                              : "访问令牌或密码"
+                          }
+                          aria-label="Git 密码"
+                          onChange={(event) => {
+                            setGitPassword(event.target.value);
+                            resetGitTest();
+                          }}
+                          className="w-full rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                        />
+                        <span className="text-[10.5px] leading-[1.5] text-faint">
+                          使用访问令牌（Token）或密码访问仓库，仅保存于本机。
+                        </span>
+                      </label>
+                    </div>
+                  )}
+
+                  {gitMessage && (
+                    <div
+                      className={cn(
+                        "mt-3 rounded-xl px-3 py-2 text-[12px] leading-[1.6]",
+                        gitMessage.tone === "ok"
+                          ? "bg-brand-soft text-brand"
+                          : "bg-danger-soft text-danger",
+                      )}
+                    >
+                      {gitMessage.text}
+                    </div>
+                  )}
+
+                  <p className="mt-2 px-1 text-[11.5px] leading-[1.65] text-muted">
+                    同步内容：models.json、mcp.json、skills.json 与 skills/ 目录，建议使用私有仓库。
+                  </p>
+                </section>
+              )}
+
               {activeSection === "rules" && <RulesPanel />}
 
-              {activeSection === "runtime" && (
+              {activeSection === "tools" && (
                 <section className="mt-7">
-                  <h3 className="mb-2.5 text-[13px] font-semibold text-ink">运行与内置工具</h3>
+                  <h3 className="mb-2.5 text-[13px] font-semibold text-ink">工具开关</h3>
                   <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
                     <div className="flex items-start justify-between gap-4 px-4 py-3.5">
                       <div className="flex min-w-0 items-start gap-3">
@@ -1522,7 +1724,7 @@ export function SettingsDialog() {
                       >
                         <span
                           className={cn(
-                            "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(20,18,14,0.25)] transition",
+                            "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(15,23,42,0.25)] transition",
                             webSearchEnabled ? "left-[18px]" : "left-0.5",
                           )}
                         />
@@ -1554,20 +1756,22 @@ export function SettingsDialog() {
                       >
                         <span
                           className={cn(
-                            "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(20,18,14,0.25)] transition",
+                            "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(15,23,42,0.25)] transition",
                             computerControlEnabled ? "left-[18px]" : "left-0.5",
                           )}
                         />
                       </button>
                     </div>
+                  </div>
 
+                  <div className="mb-2.5 mt-7 flex items-center justify-between gap-3">
+                    <h3 className="text-[13px] font-semibold text-ink">工具列表</h3>
+                    <span className="text-[10.5px] text-faint">
+                      {bootstrap?.tools.length ?? 0} 个工具 · 进程内 MCP
+                    </span>
+                  </div>
+                  <div className="overflow-hidden rounded-2xl border border-line bg-surface">
                     <div className="px-4 py-3.5">
-                      <div className="mb-2 flex items-center justify-between gap-3">
-                        <span className="text-[13px] font-medium text-ink">内置工具</span>
-                        <span className="text-[10.5px] text-faint">
-                          {bootstrap?.tools.length ?? 0} 个工具 · 进程内 MCP
-                        </span>
-                      </div>
                       <div className="scroll-thin max-h-[240px] space-y-2 overflow-y-auto pr-1">
                         {(bootstrap?.tools ?? []).map((tool) => (
                           <div
@@ -1588,9 +1792,13 @@ export function SettingsDialog() {
                       </div>
                     </div>
                   </div>
+                </section>
+              )}
 
-                  <div className="mb-2.5 mt-7 flex items-center justify-between gap-3">
-                    <h3 className="text-[13px] font-semibold text-ink">本地运行环境</h3>
+              {activeSection === "runtime" && (
+                <section className="mt-7">
+                  <div className="mb-2.5 flex items-center justify-between gap-3">
+                    <h3 className="text-[13px] font-semibold text-ink">系统信息</h3>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -1618,15 +1826,15 @@ export function SettingsDialog() {
                       </button>
                     </div>
                   </div>
-                  <div className="overflow-hidden rounded-2xl border border-line bg-surface">
-                    {runtimeEnvLoading && !runtimeEnv ? (
-                      <div className="flex items-center gap-2 px-4 py-5 text-[12.5px] text-muted">
-                        <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
-                        正在检测…
-                      </div>
-                    ) : runtimeEnv ? (
-                      <>
-                        <div className="divide-y divide-line/70">
+                  {runtimeEnvLoading && !runtimeEnv && (
+                    <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface px-4 py-5 text-[12.5px] text-muted">
+                      <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+                      正在检测…
+                    </div>
+                  )}
+                  {runtimeEnv && (
+                    <>
+                      <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
                           <EnvRow label="系统">
                             <span className="font-mono text-[11.5px] text-ink-soft">
                               {osLabel(runtimeEnv.os)} · {runtimeEnv.arch}
@@ -1637,6 +1845,9 @@ export function SettingsDialog() {
                               {runtimeEnv.shell}
                             </span>
                           </EnvRow>
+                      </div>
+                      <h3 className="mb-2.5 mt-7 text-[13px] font-semibold text-ink">运行时</h3>
+                      <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
                           <EnvRow label="Node">
                             {runtimeEnv.node ? (
                               <span className="font-mono text-[11.5px] text-ink-soft">
@@ -1648,18 +1859,25 @@ export function SettingsDialog() {
                           </EnvRow>
                           <EnvRow label="Python">
                             {runtimeEnv.python ? (
-                              <div>
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="font-mono text-[11.5px] text-ink-soft">
-                                    {runtimeEnv.python.version}
-                                  </span>
-                                  <span className="font-mono text-[10.5px] text-faint">
-                                    {runtimeEnv.python.program}
-                                  </span>
-                                </div>
-                                {(runtimeEnv.python.libraries.length > 0 ||
-                                  runtimeEnv.python.missingLibraries.length > 0) && (
-                                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-[11.5px] text-ink-soft">
+                                  {runtimeEnv.python.version}
+                                </span>
+                                <span className="font-mono text-[10.5px] text-faint">
+                                  {runtimeEnv.python.program}
+                                </span>
+                              </div>
+                            ) : (
+                              <MissingTag />
+                            )}
+                          </EnvRow>
+                      </div>
+                      <h3 className="mb-2.5 mt-7 text-[13px] font-semibold text-ink">依赖检测</h3>
+                      <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
+                          {runtimeEnv.python && (runtimeEnv.python.libraries.length > 0 ||
+                            runtimeEnv.python.missingLibraries.length > 0) && (
+                            <EnvRow label="Office 库">
+                              <div className="flex flex-wrap gap-1.5">
                                     {runtimeEnv.python.libraries.map((lib) => (
                                       <span
                                         key={lib}
@@ -1676,13 +1894,9 @@ export function SettingsDialog() {
                                         {lib} 未安装
                                       </span>
                                     ))}
-                                  </div>
-                                )}
                               </div>
-                            ) : (
-                              <MissingTag />
-                            )}
-                          </EnvRow>
+                            </EnvRow>
+                          )}
                           <EnvRow label="Git">
                             {runtimeEnv.git ? (
                               <span className="font-mono text-[11.5px] text-ink-soft">
@@ -1692,21 +1906,16 @@ export function SettingsDialog() {
                               <MissingTag />
                             )}
                           </EnvRow>
-                        </div>
-                        {runtimeEnvError && (
-                          <div className="border-t border-line/70 px-4 py-2.5 text-[11.5px] text-danger">
-                            {runtimeEnvError}
-                          </div>
-                        )}
-                      </>
-                    ) : runtimeEnvError ? (
-                      <div className="px-4 py-5 text-[12px] text-danger">{runtimeEnvError}</div>
-                    ) : null}
-                  </div>
+                      </div>
+                    </>
+                  )}
+                  {runtimeEnvError && (
+                    <div className="px-4 py-5 text-[12px] text-danger">{runtimeEnvError}</div>
+                  )}
                 </section>
               )}
 
-              {activeSection === "theme" && (
+              {activeSection === "general" && (
                 <section className="mt-7">
                   <h3 className="mb-2.5 text-[13px] font-semibold text-ink">主题</h3>
                   <div className="grid max-w-[460px] grid-cols-3 gap-2.5">
@@ -1732,42 +1941,22 @@ export function SettingsDialog() {
                       );
                     })}
                   </div>
-                </section>
-              )}
 
-              {activeSection === "history" && (
-                <section className="mt-7">
-                  <h3 className="mb-2.5 text-[13px] font-semibold text-ink">本地历史</h3>
-                  <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
-                    <div className="flex items-start justify-between gap-4 px-4 py-3.5">
-                      <div className="flex min-w-0 items-start gap-3">
-                        <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas text-muted">
-                          <History className="size-3.5" strokeWidth={1.8} />
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium text-ink">本地历史缓存</div>
-                          <div className="mt-1 text-[11.5px] leading-[1.65] text-muted">
-                            {historyStats
-                              ? `${historyStats.count} 条，约 ${formatBytes(historyStats.bytes)}`
-                              : historyLoading
-                                ? "正在统计…"
-                                : "—"}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex items-start justify-between gap-4 px-4 py-3.5">
-                      <div className="flex min-w-0 items-start gap-3">
-                        <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas text-muted">
-                          <Trash2 className="size-3.5" strokeWidth={1.8} />
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium text-ink">清理历史</div>
-                          <div className="mt-1 text-[11.5px] leading-[1.65] text-muted">
-                            删除本机保存的全部会话与消息。
-                          </div>
-                        </div>
-                      </div>
+                  <div className="mt-7 flex items-center gap-3 rounded-2xl border border-line bg-surface px-4 py-3.5">
+                    <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas text-muted">
+                      <History className="size-3.5" strokeWidth={1.8} />
+                    </span>
+                    <h3 className="shrink-0 text-[13px] font-semibold text-ink">本地历史</h3>
+                    <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
+                      <span className="text-[11.5px] text-muted" aria-live="polite">
+                        {confirmClearHistory
+                          ? "将删除本机全部会话与消息"
+                          : historyStats
+                            ? `${historyStats.count} 条，约 ${formatBytes(historyStats.bytes)}`
+                            : historyLoading
+                              ? "正在统计…"
+                              : "—"}
+                      </span>
                       {confirmClearHistory ? (
                         <div className="flex shrink-0 items-center gap-1">
                           <button
@@ -1807,18 +1996,17 @@ export function SettingsDialog() {
 
               {activeSection === "permissions" && (
                 <section className="mt-7 space-y-5">
-                  <div>
-                    <h3 className="mb-2.5 text-[13px] font-semibold text-ink">工具权限</h3>
-                    {permissionsLoading || !permissions ? (
-                      <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface px-4 py-5 text-[12.5px] text-muted">
-                        {permissionsLoading && (
-                          <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
-                        )}
-                        正在载入权限规则…
-                      </div>
-                    ) : (
+                  {permissionsLoading && (
+                    <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface px-4 py-5 text-[12.5px] text-muted">
+                      <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+                      正在载入权限规则…
+                    </div>
+                  )}
+                  {permissions && PERMISSION_GROUPS.map(({ title, rows }) => (
+                    <div key={title}>
+                      <h3 className="mb-2.5 text-[13px] font-semibold text-ink">{title}</h3>
                       <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
-                        {PERMISSION_TOOL_ROWS.map((row) => (
+                        {rows.map((row) => (
                           <div
                             key={row.key}
                             className="flex items-center justify-between gap-4 px-4 py-3"
@@ -1853,8 +2041,8 @@ export function SettingsDialog() {
                           </div>
                         ))}
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  ))}
 
                   {permissions && (
                     <div>
@@ -1969,7 +2157,7 @@ export function SettingsDialog() {
                       type="button"
                       onClick={() => void savePermissions()}
                       disabled={!permissions || permissionsSaving}
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-[12.5px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(27,92,75,0.8)] transition hover:bg-brand-strong disabled:opacity-60"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-[12.5px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(63,109,246,0.8)] transition hover:bg-brand-strong disabled:opacity-60"
                     >
                       {permissionsSaving && (
                         <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />
@@ -1982,7 +2170,7 @@ export function SettingsDialog() {
             </div>
           </div>
 
-          {activeSection === "runtime" && (
+          {activeSection === "tools" && (
             <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line bg-panel/80 px-10 py-3.5">
               <div className="min-w-0 flex-1 text-[12px] leading-[1.5] text-danger">
                 {error ?? ""}
@@ -1999,7 +2187,7 @@ export function SettingsDialog() {
                 <button
                   type="submit"
                   disabled={saving}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-[12.5px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(27,92,75,0.8)] transition hover:bg-brand-strong disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-[12.5px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(63,109,246,0.8)] transition hover:bg-brand-strong disabled:opacity-60"
                 >
                   {saving && <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />}
                   保存设置

@@ -291,6 +291,37 @@ export interface SkillImportResult {
   errors: string[];
 }
 
+export interface GitSyncConfigView {
+  username: string;
+  email: string;
+  repo: string;
+  branch: string;
+  hasPassword: boolean;
+  passwordHint?: string | null;
+}
+
+export interface GitSyncInput {
+  username: string;
+  password?: string;
+  email: string;
+  repo: string;
+  branch: string;
+}
+
+export interface GitSyncTestResult {
+  config: GitSyncConfigView;
+  fullName: string;
+  branch: string;
+  defaultBranch: string;
+}
+
+export interface GitSyncResult {
+  fullName: string;
+  branch: string;
+  files: number;
+  commit: string;
+}
+
 export type ApprovalMode = "ask" | "auto" | "full";
 
 export type PermissionAction = "allow" | "ask" | "deny";

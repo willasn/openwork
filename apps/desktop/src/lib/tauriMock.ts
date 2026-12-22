@@ -10,6 +10,8 @@ import type {
   FetchModelsInput,
   FileChange,
   GitBranchInfo,
+  GitSyncConfigView,
+  GitSyncInput,
   HistoryStats,
   Message,
   ModelConfig,
@@ -155,7 +157,7 @@ function createInitialState(): MockState {
     name: "演示工作区",
     folders: [WORKSPACE],
     icon: "folder",
-    color: "#1b5c4b",
+    color: "#3b82f6",
     pinned: false,
     createdAt: offsetIso(-90000),
     updatedAt: offsetIso(-90000),
@@ -455,6 +457,14 @@ export function installTauriMock(): void {
   let sequence = 100;
   const nextId = (prefix: string) => `${prefix}-${++sequence}`;
   const mockTerminals = new Map<string, { cwd: string; buffer: string }>();
+  let gitConfig: GitSyncConfigView = {
+    username: "",
+    email: "",
+    repo: "",
+    branch: "main",
+    hasPassword: false,
+    passwordHint: null,
+  };
   const emitTerminalOutput = (id: string, data: string) =>
     window.setTimeout(() => {
       if (mockTerminals.has(id)) void emit("terminal-output", { id, data });
@@ -1171,6 +1181,53 @@ export function installTauriMock(): void {
         state.settings = { ...state.settings, activeProviderId: providerId, model: modelId };
         return syncActiveModelSettings();
       }
+      case "get_git_sync_config":
+        return { ...gitConfig };
+      case "test_git_sync": {
+        const input = (args.input ?? {}) as GitSyncInput;
+        const username = str(input.username).trim();
+        const email = str(input.email).trim();
+        const repo = str(input.repo).trim();
+        const password = str(input.password).trim();
+        if (!username) throw new Error("请填写用户名");
+        if (!email.includes("@")) throw new Error("请填写有效的邮箱");
+        if (!repo) throw new Error("请填写仓库地址");
+        if (!password && !gitConfig.hasPassword) {
+          throw new Error("请填写密码或访问令牌");
+        }
+        const remoteUrl = /^[^/\s]+\/[^/\s]+$/.test(repo)
+          ? `https://github.com/${repo}`
+          : repo.replace(/\/+$/, "");
+        if (!remoteUrl.startsWith("https://") || remoteUrl.includes("@")) {
+          throw new Error("请填写 HTTPS 仓库地址");
+        }
+        const branch = str(input.branch).trim() || "main";
+        const tail = (password || gitConfig.passwordHint || "••••xxxx").slice(-4);
+        gitConfig = {
+          username,
+          email,
+          repo: remoteUrl,
+          branch,
+          hasPassword: true,
+          passwordHint: `••••${tail}`,
+        };
+        return {
+          config: { ...gitConfig },
+          fullName: remoteUrl.replace(/^https:\/\//, "").replace(/\.git$/, ""),
+          branch,
+          defaultBranch: branch,
+        };
+      }
+      case "sync_git_config": {
+        if (!gitConfig.hasPassword) throw new Error("请先完成测试");
+        const fullName = gitConfig.repo.replace(/^https:\/\//, "").replace(/\.git$/, "");
+        return {
+          fullName,
+          branch: gitConfig.branch,
+          files: 4,
+          commit: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        };
+      }
       case "set_approval_mode": {
         const mode = str(args.mode);
         if (mode !== "ask" && mode !== "auto" && mode !== "full") {
@@ -1191,7 +1248,7 @@ export function installTauriMock(): void {
           name,
           folders,
           icon: str(input.icon) || "folder",
-          color: str(input.color) || "#1b5c4b",
+          color: str(input.color) || "#3b82f6",
           pinned: false,
           ruleProvider: "openwork",
           createdAt: now,
@@ -1349,6 +1406,8 @@ export function installTauriMock(): void {
       case "search_workspace_files": {
         const query = str(args.query).trim().toLowerCase();
         if (!query) return [];
+        const workspaceId = str(args.workspaceId) || null;
+        if (workspaceId && workspaceId !== WORKSPACE_ID) return [];
         return Object.keys(state.files)
           .filter((path) => path.toLowerCase().includes(query))
           .slice(0, 80)
