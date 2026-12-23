@@ -282,7 +282,7 @@ pub fn render_context_transcript(summary: Option<&str>, messages: &[Message]) ->
     for message in messages {
         match message.role.as_str() {
             "user" => {
-                let content = truncate_chars(message.content.trim(), 4000);
+                let content = truncate_chars(strip_mode_marker(&message.content).trim(), 4000);
                 if !content.is_empty() {
                     parts.push(format!("用户：\n{content}"));
                 }
@@ -427,7 +427,7 @@ fn approval_prompt(mode: ApprovalMode) -> &'static str {
     }
 }
 
-pub fn session_workspace_roots(
+pub fn session_source_roots(
     db: &crate::db::Db,
     session: &Session,
 ) -> AppResult<Vec<WorkspaceRoot>> {
@@ -437,9 +437,37 @@ pub fn session_workspace_roots(
     let workspace = db
         .get_workspace(workspace_id)?
         .ok_or_else(|| AppError::msg("会话关联的工作区不存在"))?;
-    let roots = build_workspace_roots(&workspace.folders);
-    if roots.is_empty() {
+    Ok(build_workspace_roots(&workspace.folders))
+}
+
+pub fn session_workspace_roots(
+    db: &crate::db::Db,
+    session: &Session,
+) -> AppResult<Vec<WorkspaceRoot>> {
+    let mut roots = session_source_roots(db, session)?;
+    if session.workspace_id.is_some() && roots.is_empty() {
         return Err(AppError::msg("工作区文件夹不可用，请检查文件夹是否仍存在"));
+    }
+    if let Some(worktree_path) = session.worktree_path.as_deref() {
+        if roots.is_empty() {
+            return Err(AppError::msg("工作区文件夹不可用，请检查文件夹是否仍存在"));
+        }
+        let source = session
+            .worktree_source
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| AppError::msg("工作树缺少来源信息，请移除工作树后重试"))?;
+        let root = roots
+            .iter_mut()
+            .find(|root| root.path == source)
+            .ok_or_else(|| AppError::msg("工作树绑定的原工作区文件夹已变化，请移除工作树后重试"))?;
+        let canonical = PathBuf::from(worktree_path)
+            .canonicalize()
+            .map_err(|_| AppError::msg("工作树目录不存在，请移除工作树后重试"))?;
+        if !canonical.is_dir() {
+            return Err(AppError::msg("工作树目录不可用，请移除工作树后重试"));
+        }
+        root.path = canonical;
     }
     Ok(roots)
 }
@@ -459,6 +487,32 @@ fn system_prompt(
 }
 
 const COMPUTER_PROMPT: &str = "操作图形界面时：先用 screen_capture 看清当前屏幕，用 window_list / window_focus 找到并切换到目标窗口；鼠标工具坐标直接使用最近一次截屏的截图坐标（非主屏要传对应的 monitor 编号），工具会自动换算；每次点击、输入或拖拽后重新截屏确认结果；找不到元素时不要盲目点击，操作未生效先查明原因再重试。";
+
+const MODE_MARKER_GOAL: &str = "[mode:goal]";
+const MODE_MARKER_PLAN: &str = "[mode:plan]";
+const GOAL_MODE_PROMPT: &str = "\n\n## 目标模式\n用户已锁定本次任务目标：围绕目标持续推进，直到目标真正达成并验证结果。不要在中途停下向用户确认；只有缺少关键输入或需要用户审批时才暂停。每轮结束前检查目标是否已完全满足，未满足就继续执行。";
+const PLAN_MODE_PROMPT: &str = "\n\n## 计划模式\n本次任务先拆解后执行：开始前先梳理步骤并用 todo_write 建立清晰的待办计划，再按计划逐步推进，每完成一步更新状态；遇到阻塞时说明原因并调整计划，结束后对照计划逐项核对结果。";
+
+fn mode_marker_prompt(content: &str) -> Option<&'static str> {
+    let trimmed = content.trim_end();
+    if trimmed.ends_with(MODE_MARKER_GOAL) {
+        Some(GOAL_MODE_PROMPT)
+    } else if trimmed.ends_with(MODE_MARKER_PLAN) {
+        Some(PLAN_MODE_PROMPT)
+    } else {
+        None
+    }
+}
+
+fn strip_mode_marker(content: &str) -> &str {
+    let trimmed = content.trim_end();
+    for marker in [MODE_MARKER_GOAL, MODE_MARKER_PLAN] {
+        if let Some(rest) = trimmed.strip_suffix(marker) {
+            return rest.trim_end();
+        }
+    }
+    content
+}
 
 fn system_prompt_base(
     roots: &[WorkspaceRoot],
@@ -779,9 +833,10 @@ fn image_part(attachment: &MessageAttachment) -> Option<Value> {
 }
 
 fn user_message_content(message: &Message) -> Value {
+    let content = strip_mode_marker(&message.content);
     let attachments = message.attachments.as_deref().unwrap_or(&[]);
     if attachments.is_empty() {
-        return Value::String(message.content.clone());
+        return Value::String(content.to_string());
     }
     let mut notes = Vec::new();
     let mut images = Vec::new();
@@ -795,8 +850,8 @@ fn user_message_content(message: &Message) -> Value {
         }
     }
     let mut sections = Vec::new();
-    if !message.content.trim().is_empty() {
-        sections.push(message.content.clone());
+    if !content.trim().is_empty() {
+        sections.push(content.to_string());
     }
     if !notes.is_empty() {
         sections.push(format!("[用户附件]\n{}", notes.join("\n")));
@@ -1433,6 +1488,7 @@ struct BackgroundTaskState {
 #[derive(Clone)]
 struct TaskTools {
     workspace: mcp::WorkspaceDirs,
+    context_roots: Arc<Vec<WorkspaceRoot>>,
     peer: rmcp::service::Peer<rmcp::RoleClient>,
     client: reqwest::Client,
     provider: ProviderConfig,
@@ -3537,10 +3593,7 @@ async fn run_memory_tool(
         .unwrap_or("user")
         .trim();
     let root_label = args.get("root").and_then(Value::as_str);
-    let roots = match mcp::load_roots(&tools.workspace) {
-        Ok(roots) => roots,
-        Err(_) => Vec::new(),
-    };
+    let roots = tools.context_roots.as_slice();
     match action {
         "read" => {
             if scope == "project" && roots.is_empty() {
@@ -3600,7 +3653,7 @@ async fn run_memory_tool(
             if content.is_empty() {
                 return ToolOutcome::failed("缺少 content 参数".to_string(), "failed");
             }
-            let (path, label) = match resolve_memory_path(state, &roots, scope, root_label) {
+            let (path, label) = match resolve_memory_path(state, roots, scope, root_label) {
                 Ok(found) => found,
                 Err(error) => return ToolOutcome::failed(error, "failed"),
             };
@@ -4550,8 +4603,9 @@ async fn run_task_inner(
         .get_session(session_id)?
         .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
     let roots = session_workspace_roots(&state.db, &session)?;
+    let context_roots = session_source_roots(&state.db, &session)?;
     let task_workspace: mcp::WorkspaceDirs = Arc::new(RwLock::new(roots.clone()));
-    let skill_catalogs = skills::load_catalogs(&state.skills_root, &roots);
+    let skill_catalogs = skills::load_catalogs(&state.skills_root, &context_roots);
     let task_mcp = mcp::start_builtin_mcp(task_workspace.clone(), skill_catalogs.clone()).await?;
 
     let connected = state.mcp_servers.snapshot_for_task().await;
@@ -4607,7 +4661,7 @@ async fn run_task_inner(
         .map(|workspace| workspace.rule_provider)
         .unwrap_or_else(|| "openwork".to_string());
     let rule_registry = Arc::new(RuleRegistry::load(
-        &roots,
+        &context_roots,
         &state.rules_root,
         &rule_provider,
         &state.config,
@@ -4615,12 +4669,14 @@ async fn run_task_inner(
     let rule_tools_enabled = rule_registry
         .enabled_rules()
         .any(|rule| rule.trigger == RuleTrigger::ModelDecision);
-    let memory_snapshot = rules::MemorySnapshot::load(&state.memory_root, &roots, &state.config);
+    let memory_snapshot =
+        rules::MemorySnapshot::load(&state.memory_root, &context_roots, &state.config);
 
     let web_search_enabled = websearch::enabled(&state.db);
     let computer_enabled = computer::enabled(&state.db);
     let tools = TaskTools {
         workspace: task_workspace,
+        context_roots: Arc::new(context_roots),
         peer: task_mcp,
         client: client.clone(),
         provider: provider.clone(),
@@ -4695,6 +4751,11 @@ async fn run_task_inner(
     }
     if let Some(memory) = memory_snapshot.prompt_section() {
         base_prompt.push_str(&memory);
+    }
+    if let Some(branch) = session.worktree_branch.as_deref() {
+        base_prompt.push_str(&format!(
+            "\n\n## 独立工作树\n当前会话在独立 Git 工作树中运行（分支：{branch}），文件与命令默认以该工作树为根；提交后的改动需要合并回主工作区。"
+        ));
     }
     base_prompt.push_str(
         "\n\n## 历史会话\n需要回顾过往讨论（例如“上次/上周那版方案怎么定的”）时，先用 session_search 按关键词搜索历史消息，再用 session_read 读取命中会话的上下文；引用历史结论时说明来源会话标题与时间，不要凭空编造。",
@@ -4774,6 +4835,14 @@ async fn run_task_inner(
             (touched, manual)
         };
         let mut prompt = prompt_with_summary(&base_prompt, current.context_summary.as_deref());
+        if let Some(mode_prompt) = history
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .and_then(|message| mode_marker_prompt(&message.content))
+        {
+            prompt.push_str(mode_prompt);
+        }
         if let Some(section) = tools
             .rules
             .activate_prompt(&touched_snapshot, &manual_snapshot)
@@ -5146,8 +5215,22 @@ pub async fn run_task(sink: EventSink, state: AppState, session_id: String, task
     for info in state.processes.list(Some(&task_id), None) {
         emit_process_update(&sink, &info, None, 0);
     }
+    let session_title = state
+        .db
+        .get_session(&session_id)
+        .ok()
+        .flatten()
+        .map(|session| session.title)
+        .unwrap_or_default();
     match result {
-        Ok(RunOutcome::Completed) => {}
+        Ok(RunOutcome::Completed) => {
+            crate::notify::notify_task_finished(
+                &session_id,
+                TASK_COMPLETED,
+                &session_title,
+                None,
+            );
+        }
         Ok(RunOutcome::Cancelled) => {
             let approval_ids = state.take_approvals_for_task(&task_id);
             for approval_id in approval_ids {
@@ -5199,11 +5282,17 @@ pub async fn run_task(sink: EventSink, state: AppState, session_id: String, task
             emit(
                 &sink,
                 AgentEvent::RunFinished {
-                    session_id,
+                    session_id: session_id.clone(),
                     task_id,
                     status: TASK_FAILED.to_string(),
-                    error: Some(message),
+                    error: Some(message.clone()),
                 },
+            );
+            crate::notify::notify_task_finished(
+                &session_id,
+                TASK_FAILED,
+                &session_title,
+                Some(&message),
             );
         }
     }
@@ -5271,6 +5360,22 @@ mod tests {
         assert_eq!(built.len(), 3);
         assert_eq!(built[2]["role"], "assistant");
         assert_eq!(built[2]["content"], "   ");
+    }
+
+    #[test]
+    fn mode_marker_selects_prompt_and_strips_from_history() {
+        let goal = message("user", "把项目做完\n\n[mode:goal]");
+        assert_eq!(mode_marker_prompt(&goal.content), Some(GOAL_MODE_PROMPT));
+        let built = build_llm_history(&[goal], "sys", false);
+        assert_eq!(built[1]["content"], "把项目做完");
+
+        let plan = message("user", "拆解任务\n\n[mode:plan]");
+        assert_eq!(mode_marker_prompt(&plan.content), Some(PLAN_MODE_PROMPT));
+        assert_eq!(
+            user_message_content(&plan),
+            Value::String("拆解任务".to_string())
+        );
+        assert_eq!(mode_marker_prompt("普通消息"), None);
     }
 
     #[test]
@@ -5465,6 +5570,7 @@ mod tests {
             snapshots_root,
             screenshots_root,
             attachments_root: std::env::temp_dir().join(format!("openwork-attachments-{}", new_id())),
+            worktrees_root: std::env::temp_dir().join(format!("openwork-worktrees-{}", new_id())),
             approvals: Arc::new(Mutex::new(HashMap::new())),
             cancels: Arc::new(Mutex::new(HashMap::new())),
             steers: Arc::new(Mutex::new(HashMap::new())),
@@ -5473,6 +5579,7 @@ mod tests {
             automation_runs: Arc::new(Mutex::new(HashSet::new())),
             terminals: crate::terminal::TerminalManager::default(),
             processes: crate::process::ProcessManager::default(),
+            quitting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             permissions: permissions::PermissionStore::open(&config_dir).unwrap(),
         };
         TestEnv {

@@ -2,6 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pencil } from "lucide-react";
 import { api } from "../lib/api";
 import type { MessageAttachment, PendingAttachment, Session } from "../lib/types";
+import {
+  appendMessageMode,
+  splitMessageMode,
+  type MessageMode,
+} from "../lib/messageMode";
 import { contextWindowTokens, resolveModelConfig } from "../lib/modelConfig";
 import { cn, errorMessage, estimateTextTokens, isTaskActive } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
@@ -128,12 +133,13 @@ export function ChatView() {
   const enqueueMessage = useAppStore((state) => state.enqueueMessage);
   const removeQueuedMessage = useAppStore((state) => state.removeQueuedMessage);
   const steerQueuedMessage = useAppStore((state) => state.steerQueuedMessage);
-  const requestOpenWorkspaceFile = useAppStore((state) => state.requestOpenWorkspaceFile);
+  const openDiffReview = useAppStore((state) => state.openDiffReview);
   const revertTaskFiles = useAppStore((state) => state.revertTaskFiles);
   const messageHighlight = useAppStore((state) => state.messageHighlight);
   const setMessageHighlight = useAppStore((state) => state.setMessageHighlight);
 
   const [input, setInput] = useState("");
+  const [composerMode, setComposerMode] = useState<MessageMode | null>(null);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [attaching, setAttaching] = useState(false);
   const [fileDragActive, setFileDragActive] = useState(false);
@@ -219,6 +225,7 @@ export function ChatView() {
 
   useEffect(() => {
     setInput("");
+    setComposerMode(null);
     setAttachments([]);
     setAttaching(false);
     const timer = window.setTimeout(() => textareaRef.current?.focus(), 60);
@@ -269,7 +276,15 @@ export function ChatView() {
       const saved: MessageAttachment[] = [];
       for (const file of accepted) {
         const data = await readFileBase64(file);
-        saved.push(await api.saveChatAttachment(contextWorkspaceId, file.name, data, file.type || null));
+        saved.push(
+          await api.saveChatAttachment(
+            contextWorkspaceId,
+            file.name,
+            data,
+            file.type || null,
+            activeSessionId,
+          ),
+        );
       }
       await attachPrepared(saved);
     } catch (error) {
@@ -289,7 +304,7 @@ export function ChatView() {
     if (paths.length > room) showToast(`单条消息最多 ${MAX_ATTACHMENTS} 个附件`, "info");
     setAttaching(true);
     try {
-      const saved = await api.importChatAttachments(contextWorkspaceId, accepted);
+      const saved = await api.importChatAttachments(contextWorkspaceId, accepted, activeSessionId);
       await attachPrepared(saved);
     } catch (error) {
       showToast(errorMessage(error), "error");
@@ -342,15 +357,18 @@ export function ChatView() {
       showToast("请先在设置中添加并启用一个模型", "info");
       return;
     }
+    const payload = appendMessageMode(content, composerMode);
     if (running) {
-      enqueueMessage(content, ready);
+      enqueueMessage(payload, ready);
       setInput("");
+      setComposerMode(null);
       setAttachments([]);
       return;
     }
     setInput("");
+    setComposerMode(null);
     setAttachments([]);
-    void sendMessage(content, undefined, ready);
+    void sendMessage(payload, undefined, ready);
   };
 
   const queued = activeSessionId ? (queuedBySession[activeSessionId] ?? []) : [];
@@ -363,7 +381,9 @@ export function ChatView() {
     const item = queued.find((entry) => entry.id === id);
     if (!item) return;
     removeQueuedMessage(activeSessionId, id);
-    setInput(item.content);
+    const parsed = splitMessageMode(item.content);
+    setInput(parsed.content);
+    setComposerMode(parsed.mode);
     setAttachments([]);
     if (item.attachments?.length) {
       void withPreviews(item.attachments).then((prepared) => setAttachments(prepared));
@@ -374,8 +394,8 @@ export function ChatView() {
     if (!activeSessionId) return;
     removeQueuedMessage(activeSessionId, id);
   };
-  const handleOpenChangedFile = (path: string) => {
-    requestOpenWorkspaceFile(path);
+  const handleReviewChangedFile = (path: string | null) => {
+    if (latestTask) openDiffReview(latestTask.id, path);
   };
   const handleRevertChangedFile = (path: string) => {
     if (latestTask) void revertTaskFiles(latestTask.id, path);
@@ -421,12 +441,15 @@ export function ChatView() {
                 modelName={
                   bootstrap?.settings.modelDisplayName || bootstrap?.settings.model || ""
                 }
+                session={activeSession}
                 workspace={contextWorkspace}
                 workspaces={workspaces}
                 workspaceSelectable={isDraft}
                 onSelectWorkspace={setDraftWorkspace}
                 onCreateWorkspace={openWorkspaceDialog}
                 approvalMode={bootstrap?.settings.approvalMode ?? "ask"}
+                mode={composerMode}
+                onModeChange={setComposerMode}
                 onOpenSettings={openModelSettings}
                 textareaRef={textareaRef}
                 height={composerHeight}
@@ -437,7 +460,7 @@ export function ChatView() {
                 onEditQueued={handleEditQueued}
                 onRemoveQueued={handleRemoveQueued}
                 fileChanges={visibleFileChanges}
-                onOpenChangedFile={handleOpenChangedFile}
+                onReviewChangedFile={handleReviewChangedFile}
                 onRevertChangedFile={handleRevertChangedFile}
                 attachments={attachments}
                 attaching={attaching}
@@ -532,12 +555,15 @@ export function ChatView() {
           running={running}
           waitingApproval={waitingApproval}
           modelName={bootstrap?.settings.modelDisplayName || bootstrap?.settings.model || ""}
+          session={activeSession}
           workspace={contextWorkspace}
           workspaces={workspaces}
           workspaceSelectable={isDraft}
           onSelectWorkspace={setDraftWorkspace}
           onCreateWorkspace={openWorkspaceDialog}
           approvalMode={bootstrap?.settings.approvalMode ?? "ask"}
+          mode={composerMode}
+          onModeChange={setComposerMode}
           onOpenSettings={openModelSettings}
           textareaRef={textareaRef}
           height={composerHeight}
@@ -548,7 +574,7 @@ export function ChatView() {
           onEditQueued={handleEditQueued}
           onRemoveQueued={handleRemoveQueued}
           fileChanges={visibleFileChanges}
-          onOpenChangedFile={handleOpenChangedFile}
+          onReviewChangedFile={handleReviewChangedFile}
           onRevertChangedFile={handleRevertChangedFile}
           attachments={attachments}
           attaching={attaching}

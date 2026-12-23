@@ -44,6 +44,11 @@ interface ToastState {
   tone: "info" | "error";
 }
 
+export interface DiffReviewTarget {
+  taskId: string;
+  path: string | null;
+}
+
 interface AppStore {
   ready: boolean;
   initError: string | null;
@@ -52,6 +57,7 @@ interface AppStore {
   sessions: Session[];
   activeSessionId: string | null;
   draftWorkspaceId: string | null;
+  draftWorktree: boolean;
   messages: Message[];
   tasks: Task[];
   artifacts: Artifact[];
@@ -61,6 +67,7 @@ interface AppStore {
   workspaceRevision: number;
   queuedMessages: Record<string, QueuedMessage[]>;
   fileFocusRequest: { id: number; path: string } | null;
+  diffReview: DiffReviewTarget | null;
   streaming: Record<string, StreamingState>;
   runningTasks: Record<string, string>;
   approvals: ApprovalRequest[];
@@ -88,6 +95,10 @@ interface AppStore {
   startDraft: () => void;
   startDraftInWorkspace: (workspaceId: string) => Promise<void>;
   setDraftWorkspace: (workspaceId: string | null) => void;
+  setDraftWorktree: (enabled: boolean) => void;
+  enableWorktree: (sessionId: string) => Promise<void>;
+  removeWorktree: (sessionId: string) => Promise<void>;
+  openWorktree: (sessionId: string, target: "finder" | "terminal") => Promise<void>;
   sendMessage: (
     content: string,
     targetSessionId?: string,
@@ -107,6 +118,9 @@ interface AppStore {
   requestOpenWorkspaceFile: (path: string) => void;
   clearFileFocusRequest: () => void;
   revertTaskFiles: (taskId: string, path?: string) => Promise<void>;
+  revertChangeHunk: (taskId: string, path: string, hunkId: string) => Promise<boolean>;
+  openDiffReview: (taskId: string, path?: string | null) => void;
+  closeDiffReview: () => void;
   stopRun: () => Promise<void>;
   stopProcess: (processId: string) => Promise<void>;
   removeSession: (sessionId: string) => Promise<void>;
@@ -253,6 +267,7 @@ const EMPTY_VIEW = {
   fileChanges: [] as FileChange[],
   processes: [] as AgentProcess[],
   messageHighlight: "",
+  diffReview: null as DiffReviewTarget | null,
 };
 
 let toastCounter = 0;
@@ -267,6 +282,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   sessions: [],
   activeSessionId: null,
   draftWorkspaceId: null,
+  draftWorktree: false,
   ...EMPTY_VIEW,
   workspaceRevision: 0,
   queuedMessages: {},
@@ -320,6 +336,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({
       activeSessionId: sessionId,
       draftWorkspaceId: null,
+      draftWorktree: false,
       ...EMPTY_VIEW,
       messageHighlight: highlight?.trim() ?? "",
       loadingSession: true,
@@ -387,6 +404,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({
       activeSessionId: null,
       draftWorkspaceId: null,
+      draftWorktree: false,
       ...EMPTY_VIEW,
       loadingSession: false,
       ...CLOSED_RIGHT_PANEL,
@@ -407,6 +425,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({
         activeSessionId: null,
         draftWorkspaceId: workspaceId,
+        draftWorktree: false,
         ...EMPTY_VIEW,
         loadingSession: false,
         ...CLOSED_RIGHT_PANEL,
@@ -419,12 +438,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setDraftWorkspace: (workspaceId) => {
     const before = get();
     if (workspaceId === null) {
-      set({ draftWorkspaceId: null });
+      set({ draftWorkspaceId: null, draftWorktree: false });
       return;
     }
     const workspace = before.bootstrap?.workspaces.find((item) => item.id === workspaceId);
     if (!workspace) return;
-    set({ draftWorkspaceId: workspace.id });
+    set({ draftWorkspaceId: workspace.id, draftWorktree: false });
     if (before.bootstrap?.activeWorkspaceId === workspace.id) return;
     void (async () => {
       try {
@@ -471,11 +490,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
     try {
       let sessionId = targetSessionId ?? before.activeSessionId;
       if (!sessionId) {
-        const session = await api.createSession(undefined, before.draftWorkspaceId);
+        const session = await api.createSession(
+          undefined,
+          before.draftWorkspaceId,
+          before.draftWorktree,
+        );
         createdSessionId = session.id;
         set({
           activeSessionId: session.id,
           draftWorkspaceId: null,
+          draftWorktree: false,
           sessions: sortSessions([...get().sessions.filter((item) => item.id !== session.id), session]),
           ...EMPTY_VIEW,
           messages: showOptimistic ? [{ ...optimistic, sessionId: session.id }] : [],
@@ -514,6 +538,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
             sessions,
             activeSessionId: null,
             draftWorkspaceId: before.draftWorkspaceId,
+            draftWorktree: before.draftWorktree,
             ...EMPTY_VIEW,
             pendingUserMessage: null,
           });
@@ -598,6 +623,45 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  setDraftWorktree: (enabled) => set({ draftWorktree: enabled }),
+
+  enableWorktree: async (sessionId) => {
+    try {
+      const session = await api.enableSessionWorktree(sessionId);
+      set({ sessions: upsertSession(get().sessions, session) });
+      if (session.worktreeBranch) {
+        get().showToast(`已启用独立工作树：${session.worktreeBranch}`, "info");
+      }
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  removeWorktree: async (sessionId) => {
+    try {
+      const result = await api.removeSessionWorktree(sessionId);
+      set({ sessions: upsertSession(get().sessions, result.session) });
+      if (get().activeSessionId === sessionId) await get().reloadActive(sessionId);
+      else set({ workspaceRevision: get().workspaceRevision + 1 });
+      get().showToast(
+        result.keptBranch
+          ? `已移除工作树，分支 ${result.keptBranch} 保留`
+          : "已移除工作树",
+        "info",
+      );
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  openWorktree: async (sessionId, target) => {
+    try {
+      await api.openSessionWorktree(sessionId, target);
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
   stopRun: async () => {
     const state = get();
     const sessionId = state.activeSessionId;
@@ -634,7 +698,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
       delete runningTasks[sessionId];
       set({ sessions: remaining, runningTasks });
       if (get().activeSessionId === sessionId) {
-        set({ activeSessionId: null, draftWorkspaceId: null, ...EMPTY_VIEW, ...CLOSED_RIGHT_PANEL });
+        set({
+          activeSessionId: null,
+          draftWorkspaceId: null,
+          draftWorktree: false,
+          ...EMPTY_VIEW,
+          ...CLOSED_RIGHT_PANEL,
+        });
         if (remaining.length > 0) {
           await get().openSession(remaining[0].id);
         }
@@ -844,6 +914,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         editingWorkspaceId: null,
         activeSessionId: null,
         draftWorkspaceId: workspace.id,
+        draftWorktree: false,
         ...EMPTY_VIEW,
         ...CLOSED_RIGHT_PANEL,
         loadingSession: false,
@@ -917,6 +988,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
           sessions,
           activeSessionId: null,
           draftWorkspaceId: nextActive?.id ?? null,
+          draftWorktree: false,
           ...EMPTY_VIEW,
           loadingSession: false,
           ...CLOSED_RIGHT_PANEL,
@@ -944,6 +1016,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         bootstrap: { ...bootstrap, activeWorkspaceId: workspace.id },
         activeSessionId: null,
         draftWorkspaceId: workspace.id,
+        draftWorktree: false,
         ...EMPTY_VIEW,
         loadingSession: false,
         ...CLOSED_RIGHT_PANEL,
@@ -1044,6 +1117,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().showToast(errorMessage(error), "error");
     }
   },
+
+  revertChangeHunk: async (taskId, path, hunkId) => {
+    const sessionId = get().activeSessionId;
+    try {
+      await api.revertFileChangeHunk(taskId, path, hunkId);
+      if (sessionId) await get().reloadActive(sessionId);
+      set((state) => ({ workspaceRevision: state.workspaceRevision + 1 }));
+      get().showToast("已回退这处修改", "info");
+      return true;
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+      return false;
+    }
+  },
+
+  openDiffReview: (taskId, path) => set({ diffReview: { taskId, path: path ?? null } }),
+  closeDiffReview: () => set({ diffReview: null }),
 
   handleEvent: (event) => {
     const state = get();

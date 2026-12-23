@@ -17,6 +17,7 @@ import type {
   CreateWorkspaceInput,
   FetchModelsInput,
   FileChange,
+  FileChangeDiff,
   GitAutoSyncEvent,
   GitBranchInfo,
   GitSyncConfigView,
@@ -56,6 +57,7 @@ import type {
   WorkspaceFile,
   WorkspaceListing,
   WorkspaceWriteResult,
+  WorktreeRemoval,
 } from "./types";
 
 export const api = {
@@ -69,10 +71,11 @@ export const api = {
     listen("automation-updated", () => handler()),
   getBootstrap: () => invoke<Bootstrap>("get_bootstrap"),
   listSessions: () => invoke<Session[]>("list_sessions"),
-  createSession: (title?: string, workspaceId?: string | null) =>
+  createSession: (title?: string, workspaceId?: string | null, worktree?: boolean) =>
     invoke<Session>("create_session", {
       title: title ?? null,
       workspaceId: workspaceId ?? null,
+      worktree: worktree ?? null,
     }),
   openSession: (sessionId: string) =>
     invoke<SessionDetail>("open_session", { sessionId }),
@@ -90,6 +93,10 @@ export const api = {
     invoke<FileChange[]>("revert_task_files", { taskId, paths: paths ?? null }),
   revertFileChange: (taskId: string, path: string) =>
     invoke<FileChange[]>("revert_file_change", { taskId, path }),
+  getFileChangeDiff: (taskId: string, path: string) =>
+    invoke<FileChangeDiff>("get_file_change_diff", { taskId, path }),
+  revertFileChangeHunk: (taskId: string, path: string, hunkId: string) =>
+    invoke<FileChange[]>("revert_file_change_hunk", { taskId, path, hunkId }),
   sendMessage: (sessionId: string, content: string, attachments?: MessageAttachment[]) =>
     invoke<SendMessageResult>("send_message", {
       sessionId,
@@ -112,16 +119,26 @@ export const api = {
     }),
   branchSession: (sessionId: string, messageId: string) =>
     invoke<Session>("branch_session", { sessionId, messageId }),
-  importChatAttachments: (workspaceId: string | null, paths: string[]) =>
-    invoke<MessageAttachment[]>("import_chat_attachments", { workspaceId, paths }),
+  importChatAttachments: (
+    workspaceId: string | null,
+    paths: string[],
+    sessionId?: string | null,
+  ) =>
+    invoke<MessageAttachment[]>("import_chat_attachments", {
+      workspaceId,
+      sessionId: sessionId ?? null,
+      paths,
+    }),
   saveChatAttachment: (
     workspaceId: string | null,
     filename: string,
     dataBase64: string,
     mime: string | null,
+    sessionId?: string | null,
   ) =>
     invoke<MessageAttachment>("save_chat_attachment", {
       workspaceId,
+      sessionId: sessionId ?? null,
       filename,
       dataBase64,
       mime,
@@ -212,6 +229,8 @@ export const api = {
     listen<GitAutoSyncEvent>("git-auto-sync", (event) => handler(event.payload)),
   listenGitConfigUpdated: (handler: () => void): Promise<UnlistenFn> =>
     listen("git-config-updated", () => handler()),
+  listenNotificationOpen: (handler: (sessionId: string) => void): Promise<UnlistenFn> =>
+    listen<string>("notification-open-session", (event) => handler(event.payload)),
   getConfigFiles: () => invoke<ConfigFilesView>("get_config_files"),
   saveConfigFile: (name: ConfigFileName, content: string) =>
     invoke<PublicSettings>("save_config_file", { name, content }),
@@ -230,6 +249,12 @@ export const api = {
     invoke<GitBranchInfo>("git_repo_info", { workspaceId }),
   gitCheckoutBranch: (workspaceId: string, branch: string) =>
     invoke<GitBranchInfo>("git_checkout_branch", { workspaceId, branch }),
+  enableSessionWorktree: (sessionId: string) =>
+    invoke<Session>("enable_session_worktree", { sessionId }),
+  removeSessionWorktree: (sessionId: string) =>
+    invoke<WorktreeRemoval>("remove_session_worktree", { sessionId }),
+  openSessionWorktree: (sessionId: string, target: "finder" | "terminal") =>
+    invoke<void>("open_session_worktree", { sessionId, target }),
   searchMessages: (query: string, limit?: number) =>
     invoke<SearchHit[]>("search_messages", { query, limit: limit ?? 20 }),
   openArtifact: (artifactId: string) =>
@@ -246,36 +271,79 @@ export const api = {
   listTasks: (sessionId: string) => invoke<Task[]>("list_tasks", { sessionId }),
   listAudit: (sessionId: string) =>
     invoke<AuditEntry[]>("list_audit", { sessionId }),
-  listWorkspaceDir: (path?: string) =>
-    invoke<WorkspaceListing>("list_workspace_dir", { path: path ?? null }),
-  readWorkspaceFile: (path: string) =>
-    invoke<WorkspaceFile>("read_workspace_file", { path }),
-  writeWorkspaceFile: (path: string, content: string) =>
-    invoke<WorkspaceWriteResult>("write_workspace_file", { path, content }),
-  createWorkspaceFile: (path: string) =>
-    invoke<WorkspaceWriteResult>("create_workspace_file", { path }),
-  createWorkspaceDir: (path: string) =>
-    invoke<WorkspaceWriteResult>("create_workspace_dir", { path }),
-  renameWorkspaceFile: (path: string, newName: string) =>
-    invoke<WorkspaceWriteResult>("rename_workspace_file", { path, newName }),
-  deleteWorkspaceFile: (path: string) =>
-    invoke<void>("delete_workspace_file", { path }),
-  workspaceFileAbsPath: (path: string) =>
-    invoke<string>("workspace_file_abs_path", { path }),
-  searchWorkspaceFiles: (query: string, workspaceId?: string | null, limit?: number) =>
+  listWorkspaceDir: (path?: string, sessionId?: string | null) =>
+    invoke<WorkspaceListing>("list_workspace_dir", {
+      path: path ?? null,
+      sessionId: sessionId ?? null,
+    }),
+  readWorkspaceFile: (path: string, sessionId?: string | null) =>
+    invoke<WorkspaceFile>("read_workspace_file", {
+      path,
+      sessionId: sessionId ?? null,
+    }),
+  writeWorkspaceFile: (path: string, content: string, sessionId?: string | null) =>
+    invoke<WorkspaceWriteResult>("write_workspace_file", {
+      path,
+      content,
+      sessionId: sessionId ?? null,
+    }),
+  createWorkspaceFile: (path: string, sessionId?: string | null) =>
+    invoke<WorkspaceWriteResult>("create_workspace_file", {
+      path,
+      sessionId: sessionId ?? null,
+    }),
+  createWorkspaceDir: (path: string, sessionId?: string | null) =>
+    invoke<WorkspaceWriteResult>("create_workspace_dir", {
+      path,
+      sessionId: sessionId ?? null,
+    }),
+  renameWorkspaceFile: (path: string, newName: string, sessionId?: string | null) =>
+    invoke<WorkspaceWriteResult>("rename_workspace_file", {
+      path,
+      newName,
+      sessionId: sessionId ?? null,
+    }),
+  deleteWorkspaceFile: (path: string, sessionId?: string | null) =>
+    invoke<void>("delete_workspace_file", { path, sessionId: sessionId ?? null }),
+  workspaceFileAbsPath: (path: string, sessionId?: string | null) =>
+    invoke<string>("workspace_file_abs_path", {
+      path,
+      sessionId: sessionId ?? null,
+    }),
+  searchWorkspaceFiles: (
+    query: string,
+    workspaceId?: string | null,
+    limit?: number,
+    sessionId?: string | null,
+  ) =>
     invoke<WorkspaceEntry[]>("search_workspace_files", {
       query,
       workspaceId: workspaceId ?? null,
       limit: limit ?? null,
+      sessionId: sessionId ?? null,
     }),
-  openWorkspaceFile: (path: string, reveal = false) =>
-    invoke<void>("open_workspace_file", { path, reveal }),
+  openWorkspaceFile: (path: string, reveal = false, sessionId?: string | null) =>
+    invoke<void>("open_workspace_file", {
+      path,
+      reveal,
+      sessionId: sessionId ?? null,
+    }),
   openWorkspaceIn: (workspaceId: string, target: "finder" | "terminal") =>
     invoke<void>("open_workspace_in", { workspaceId, target }),
   listenAgentEvents: (handler: (event: AgentEvent) => void): Promise<UnlistenFn> =>
     listen<AgentEvent>("agent-event", (event) => handler(event.payload)),
-  createTerminal: (workspaceId: string | null, cols: number, rows: number) =>
-    invoke<TerminalInfo>("terminal_create", { workspaceId, cols, rows }),
+  createTerminal: (
+    workspaceId: string | null,
+    cols: number,
+    rows: number,
+    sessionId?: string | null,
+  ) =>
+    invoke<TerminalInfo>("terminal_create", {
+      workspaceId,
+      sessionId: sessionId ?? null,
+      cols,
+      rows,
+    }),
   writeTerminal: (id: string, data: string) =>
     invoke<void>("terminal_write", { id, data }),
   resizeTerminal: (id: string, cols: number, rows: number) =>

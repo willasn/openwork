@@ -54,6 +54,14 @@ pub struct Session {
     pub context_summary: Option<String>,
     #[serde(default)]
     pub context_cutoff_seq: i64,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub worktree_base: Option<String>,
+    #[serde(default)]
+    pub worktree_source: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -84,6 +92,14 @@ pub struct GitBranchInfo {
     pub is_repo: bool,
     pub current: Option<String>,
     pub branches: Vec<String>,
+    pub worktree_supported: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeRemoval {
+    pub session: Session,
+    pub kept_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -816,6 +832,37 @@ pub struct FileChange {
     pub deleted: bool,
     #[serde(default)]
     pub reversible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLine {
+    pub kind: String,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffHunk {
+    pub id: String,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChangeDiff {
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+    pub deleted: bool,
+    pub reversible: bool,
+    pub hunks: Vec<DiffHunk>,
 }
 
 #[derive(Debug, Clone)]

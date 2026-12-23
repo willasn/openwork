@@ -26,11 +26,17 @@ mod sync_merge;
 mod terminal;
 mod webfetch;
 mod websearch;
+mod worktree;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+#[cfg(not(target_os = "macos"))]
+use tauri::menu::{Menu, MenuItem};
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 use crate::config::ConfigStore;
 use crate::db::Db;
@@ -138,6 +144,49 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn create_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "tray-show", "显示主窗口", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", "退出 OpenWork", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("openwork-tray")
+        .tooltip("OpenWork")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray-show" => show_main_window(app),
+            "tray-quit" => {
+                let state = app.state::<AppState>();
+                state.quitting.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 fn init_state(app: &tauri::AppHandle) -> AppResult<AppState> {
     let app_dir = app
         .path()
@@ -157,6 +206,8 @@ fn init_state(app: &tauri::AppHandle) -> AppResult<AppState> {
     std::fs::create_dir_all(&screenshots_root)?;
     let attachments_root = app_dir.join("attachments");
     std::fs::create_dir_all(&attachments_root)?;
+    let worktrees_root = app_dir.join("worktrees");
+    std::fs::create_dir_all(&worktrees_root)?;
     let config = ConfigStore::open(&app_dir)?;
     config.migrate_from_db(&db)?;
     let permissions = crate::permissions::PermissionStore::open(&app_dir)?;
@@ -218,6 +269,7 @@ fn init_state(app: &tauri::AppHandle) -> AppResult<AppState> {
         snapshots_root,
         screenshots_root,
         attachments_root,
+        worktrees_root,
         approvals: Arc::new(Mutex::new(HashMap::new())),
         cancels: Arc::new(Mutex::new(HashMap::new())),
         steers: Arc::new(Mutex::new(HashMap::new())),
@@ -227,6 +279,7 @@ fn init_state(app: &tauri::AppHandle) -> AppResult<AppState> {
         terminals: TerminalManager::default(),
         processes,
         permissions,
+        quitting: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -249,16 +302,25 @@ pub fn run() {
                 eprintln!("[openwork] headless mode: window disabled, backend only");
             } else {
                 create_main_window(app)?;
+                #[cfg(not(target_os = "macos"))]
+                create_tray(app)?;
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                let state = window.app_handle().state::<AppState>();
+                if !state.quitting.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         });
     if !headless {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }));
     }
     builder
@@ -280,6 +342,8 @@ pub fn run() {
             commands::compress_session,
             commands::revert_task_files,
             commands::revert_file_change,
+            commands::get_file_change_diff,
+            commands::revert_file_change_hunk,
             commands::send_message,
             commands::regenerate_message,
             commands::edit_message,
@@ -334,6 +398,9 @@ pub fn run() {
             commands::set_active_workspace,
             commands::git_repo_info,
             commands::git_checkout_branch,
+            commands::enable_session_worktree,
+            commands::remove_session_worktree,
+            commands::open_session_worktree,
             commands::search_messages,
             commands::open_external,
             commands::open_artifact,
@@ -365,6 +432,14 @@ pub fn run() {
             browser::browser_history,
             browser::browser_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running OpenWork");
+        .build(tauri::generate_context!())
+        .expect("error while running OpenWork")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_main_window(app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }

@@ -21,6 +21,7 @@ import { TerminalPanel } from "./components/TerminalPanel";
 import { Toast } from "./components/Toast";
 import { SyncNotice } from "./components/SyncNotice";
 import { AutomationView } from "./components/AutomationView";
+import { DiffReviewDialog } from "./components/DiffReviewDialog";
 
 function BootScreen() {
   return (
@@ -79,6 +80,7 @@ export default function App() {
   const activeWorkspaceId = useAppStore(
     (state) => state.bootstrap?.activeWorkspaceId ?? null,
   );
+  const activeSessionId = useAppStore((state) => state.activeSessionId);
   const theme = useAppStore((state) => state.bootstrap?.settings.theme ?? null);
   const [sidebarWidth, setSidebarWidth] = useState(268);
   const [automationsOpen, setAutomationsOpen] = useState(false);
@@ -100,6 +102,7 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     let unlistenAutoSync: (() => void) | undefined;
     let unlistenConfigUpdated: (() => void) | undefined;
+    let unlistenNotificationOpen: (() => void) | undefined;
     api
       .listenAgentEvents((event) => useAppStore.getState().handleEvent(event))
       .then((stop) => {
@@ -131,12 +134,24 @@ export default function App() {
       .catch((error) => {
         console.error("failed to subscribe to config update events", error);
       });
+    api
+      .listenNotificationOpen((sessionId) => {
+        void useAppStore.getState().openSession(sessionId);
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlistenNotificationOpen = stop;
+      })
+      .catch((error) => {
+        console.error("failed to subscribe to notification open events", error);
+      });
     void useAppStore.getState().init();
     return () => {
       disposed = true;
       unlisten?.();
       unlistenAutoSync?.();
       unlistenConfigUpdated?.();
+      unlistenNotificationOpen?.();
     };
   }, []);
 
@@ -296,7 +311,10 @@ export default function App() {
                 <ChatView />
                 {bottomTerminalOpen && (
                   <div className="flex h-[300px] min-h-0 shrink-0 flex-col overflow-hidden rounded-[16px] bg-surface ring-1 ring-line/70">
-                    <TerminalPanel workspaceId={activeWorkspaceId} />
+                    <TerminalPanel
+                      workspaceId={activeWorkspaceId}
+                      sessionId={activeSessionId}
+                    />
                   </div>
                 )}
               </div>
@@ -340,6 +358,7 @@ export default function App() {
       {settingsOpen && <SettingsDialog />}
       {workspaceDialogOpen && <CreateWorkspaceDialog />}
       <ApprovalDialog />
+      <DiffReviewDialog />
       <Toast />
       <SyncNotice />
     </div>

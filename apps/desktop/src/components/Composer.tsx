@@ -3,13 +3,36 @@ import {
   useRef,
   useState,
   type ClipboardEvent as ReactClipboardEvent,
+  type ComponentType,
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
-import { BookOpen, ArrowUp, CornerDownRight, FileDiff, Loader2, Monitor, Paperclip, Sparkles, Square, X } from "lucide-react";
-import type { ApprovalMode, FileChange, PendingAttachment, QueuedMessage, Workspace } from "../lib/types";
+import {
+  ArrowUp,
+  BookOpen,
+  Check,
+  CornerDownRight,
+  FileDiff,
+  ListChecks,
+  Loader2,
+  Monitor,
+  Paperclip,
+  Plug,
+  Sparkles,
+  Square,
+  Target,
+  X,
+} from "lucide-react";
+import { api } from "../lib/api";
+import {
+  MESSAGE_MODES,
+  messageModeInfo,
+  splitMessageMode,
+  type MessageMode,
+} from "../lib/messageMode";
+import type { ApprovalMode, FileChange, McpServerView, PendingAttachment, QueuedMessage, Session, Workspace } from "../lib/types";
 import { useAppStore } from "../store/useAppStore";
 import { cn } from "../lib/utils";
 import { ApprovalModeMenu } from "./ApprovalModeMenu";
@@ -30,12 +53,15 @@ interface ComposerProps {
   running: boolean;
   waitingApproval: boolean;
   modelName: string;
+  session: Session | null;
   workspace: Workspace | null;
   workspaces: Workspace[];
   workspaceSelectable: boolean;
   onSelectWorkspace: (workspaceId: string | null) => void;
   onCreateWorkspace: () => void;
   approvalMode: ApprovalMode;
+  mode: MessageMode | null;
+  onModeChange: (mode: MessageMode | null) => void;
   onOpenSettings: () => void;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   height: number;
@@ -46,7 +72,7 @@ interface ComposerProps {
   onEditQueued: (id: string) => void;
   onRemoveQueued: (id: string) => void;
   fileChanges: FileChange[];
-  onOpenChangedFile: (path: string) => void;
+  onReviewChangedFile: (path: string | null) => void;
   onRevertChangedFile: (path: string) => void;
   attachments: PendingAttachment[];
   attaching: boolean;
@@ -58,6 +84,25 @@ interface ComposerProps {
 
 const MAX_ATTACHMENTS = 8;
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+type SlashCategory = "mode" | "skill" | "connector";
+
+const SLASH_CATEGORIES: { id: SlashCategory; label: string }[] = [
+  { id: "mode", label: "模式" },
+  { id: "skill", label: "技能" },
+  { id: "connector", label: "连接器" },
+];
+
+interface SlashItem {
+  id: string;
+  name: string;
+  description: string;
+  keywords?: string;
+  icon: ComponentType<{ className?: string; strokeWidth?: number }>;
+  current?: boolean;
+  insert?: string;
+  run?: () => void;
+}
 
 function attachmentFileName(path: string): string {
   return path.split(/[\\/]/).pop() || "附件";
@@ -72,12 +117,15 @@ export function Composer({
   running,
   waitingApproval,
   modelName,
+  session,
   workspace,
   workspaces,
   workspaceSelectable,
   onSelectWorkspace,
   onCreateWorkspace,
   approvalMode,
+  mode,
+  onModeChange,
   onOpenSettings,
   textareaRef,
   height,
@@ -88,7 +136,7 @@ export function Composer({
   onEditQueued,
   onRemoveQueued,
   fileChanges,
-  onOpenChangedFile,
+  onReviewChangedFile,
   onRevertChangedFile,
   attachments,
   attaching,
@@ -112,16 +160,79 @@ export function Composer({
     value.startsWith("/") && !value.includes(" ") && !value.includes("\n")
       ? value.slice(1).toLowerCase()
       : null;
-  const skillSuggestions =
-    skillQuery === null || running
+  const slashOpen = skillQuery !== null;
+  const [mcpServers, setMcpServers] = useState<McpServerView[]>([]);
+  useEffect(() => {
+    if (!slashOpen) return;
+    let cancelled = false;
+    api
+      .listMcpServers()
+      .then((servers) => {
+        if (!cancelled) setMcpServers(servers);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [slashOpen]);
+  const slashItems: Record<SlashCategory, SlashItem[]> = {
+    mode: MESSAGE_MODES.map((item) => ({
+      id: `mode:${item.id}`,
+      name: item.label,
+      description: item.description,
+      keywords: item.id,
+      icon: item.id === "goal" ? Target : ListChecks,
+      current: mode === item.id,
+      run: () => onModeChange(item.id),
+    })),
+    skill: running
       ? []
       : skills
-          .filter(
-            (skill) =>
-              skill.enabled &&
-              (skillQuery === "" || skill.name.toLowerCase().includes(skillQuery)),
-          )
-          .slice(0, 6);
+          .filter((skill) => skill.enabled)
+          .map((skill) => ({
+            id: `skill:${skill.id}`,
+            name: skill.name,
+            description: skill.description,
+            icon: Sparkles,
+            insert: `/${skill.name} `,
+          })),
+    connector: mcpServers
+      .filter((server) => server.enabled)
+      .map((server) => {
+        const toolNames = server.tools
+          .filter((tool) => !tool.disabled)
+          .map((tool) => tool.name);
+        const description =
+          toolNames.length > 0
+            ? `${toolNames.length} 个工具 · ${toolNames.slice(0, 3).join(" / ")}${toolNames.length > 3 ? " …" : ""}`
+            : server.transport === "http"
+              ? server.url
+              : server.command;
+        return {
+          id: `connector:${server.id}`,
+          name: server.name,
+          description,
+          keywords: `${server.transport} ${server.url} ${server.command} ${toolNames.join(" ")}`,
+          icon: Plug,
+          insert: `@${server.name} `,
+        };
+      }),
+  };
+  const slashQuery = skillQuery ?? "";
+  const filterSlashItems = (items: SlashItem[]) =>
+    !slashQuery
+      ? items
+      : items.filter(
+          (item) =>
+            item.name.toLowerCase().includes(slashQuery) ||
+            item.description.toLowerCase().includes(slashQuery) ||
+            (item.keywords ?? "").toLowerCase().includes(slashQuery),
+        );
+  const slashGroups: Record<SlashCategory, SlashItem[]> = {
+    mode: filterSlashItems(slashItems.mode),
+    skill: filterSlashItems(slashItems.skill),
+    connector: filterSlashItems(slashItems.connector),
+  };
   const ruleMatch = !running && skillQuery === null ? /(?:^|\s)#([^\s#]*)$/.exec(value) : null;
   const ruleQuery = ruleMatch ? ruleMatch[1].toLowerCase() : null;
   const ruleSuggestions =
@@ -140,9 +251,126 @@ export function Composer({
     const start = value.length - ruleQuery.length - 1;
     onChange(`${value.slice(0, start)}#${name} `);
   };
+  const [slashCategory, setSlashCategory] = useState<SlashCategory>("mode");
+  const [slashActive, setSlashActive] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  useEffect(() => {
+    setSlashActive(0);
+    setSlashDismissed(false);
+    if (skillQuery === null) setSlashCategory("mode");
+  }, [value]);
+  useEffect(() => {
+    if (skillQuery === null || !skillQuery) return;
+    if (slashGroups[slashCategory].length > 0) return;
+    const fallback = SLASH_CATEGORIES.find((category) => slashGroups[category.id].length > 0);
+    if (fallback) setSlashCategory(fallback.id);
+  }, [skillQuery, slashCategory, mcpServers]);
+  const slashMenuOpen = slashOpen && !slashDismissed;
+  const activeSlashItems = slashGroups[slashCategory];
+  const activeSlashIndex = Math.min(slashActive, Math.max(activeSlashItems.length - 1, 0));
+  const slashEmptyText = slashQuery
+    ? "没有匹配项"
+    : slashCategory === "skill"
+      ? "暂无可用技能"
+      : slashCategory === "connector"
+        ? "暂无可用连接器"
+        : "暂无可用项";
+
+  const insertSlashText = (text: string) => {
+    onChange(text);
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(text.length, text.length);
+    });
+  };
+  const executeSlashItem = (item: SlashItem) => {
+    if (item.insert !== undefined) {
+      insertSlashText(item.insert);
+      return;
+    }
+    onChange("");
+    item.run?.();
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+  const switchSlashCategory = (direction: 1 | -1) => {
+    const index = SLASH_CATEGORIES.findIndex((category) => category.id === slashCategory);
+    const next =
+      SLASH_CATEGORIES[(index + direction + SLASH_CATEGORIES.length) % SLASH_CATEGORIES.length];
+    setSlashCategory(next.id);
+    setSlashActive(0);
+  };
+
+  const renderSlashItem = (item: SlashItem, index: number) => {
+    const Icon = item.icon;
+    const active = index === activeSlashIndex;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        role="option"
+        aria-selected={active}
+        onMouseDown={(event) => event.preventDefault()}
+        onMouseEnter={() => setSlashActive(index)}
+        onClick={() => executeSlashItem(item)}
+        className={cn(
+          "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition",
+          active ? "bg-canvas" : "",
+        )}
+      >
+        <Icon
+          className={cn("size-4 shrink-0", active ? "text-brand" : "text-muted")}
+          strokeWidth={1.8}
+        />
+        <span className="shrink-0 text-[12.5px] font-medium text-ink">{item.name}</span>
+        {item.description && (
+          <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted">
+            {item.description}
+          </span>
+        )}
+        {item.current && (
+          <Check className="ml-auto size-3.5 shrink-0 text-brand" strokeWidth={2} />
+        )}
+      </button>
+    );
+  };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (event.nativeEvent.isComposing) return;
+    if (slashMenuOpen) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        if (activeSlashItems.length > 0) {
+          setSlashActive((index) => (index + 1) % activeSlashItems.length);
+        }
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        if (activeSlashItems.length > 0) {
+          setSlashActive(
+            (index) => (index - 1 + activeSlashItems.length) % activeSlashItems.length,
+          );
+        }
+        return;
+      }
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        switchSlashCategory(event.key === "ArrowRight" ? 1 : -1);
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+        event.preventDefault();
+        const item = activeSlashItems[activeSlashIndex];
+        if (item) executeSlashItem(item);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       if (canSend) onSend();
     }
@@ -264,12 +492,17 @@ export function Composer({
         {fileChanges.length > 0 && (
           <div className="mb-2 flex justify-center">
             <div className="group relative">
-              <div className="inline-flex cursor-default items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-soft shadow-[0_6px_18px_-12px_rgba(15,23,42,0.5)]">
+              <button
+                type="button"
+                title="审阅修改"
+                onClick={() => onReviewChangedFile(null)}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-soft shadow-[0_6px_18px_-12px_rgba(15,23,42,0.5)] transition hover:border-line-strong hover:text-ink"
+              >
                 <FileDiff className="size-3.5 text-muted" strokeWidth={1.8} />
                 <span>{fileChanges.length} 个文件已修改</span>
                 <span className="text-emerald-600">+{totalAdded}</span>
                 <span className="text-red-500">-{totalRemoved}</span>
-              </div>
+              </button>
               <div className="invisible absolute bottom-full left-1/2 z-30 -translate-x-1/2 pb-2 opacity-0 transition group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100">
                 <div className="w-[340px] max-w-[70vw] rounded-xl border border-line bg-surface p-1.5 shadow-[0_18px_45px_-24px_rgba(15,23,42,0.55)]">
                   <div className="px-2 pb-1 pt-0.5 text-[11px] text-faint">
@@ -284,7 +517,7 @@ export function Composer({
                         <button
                           type="button"
                           title={file.path}
-                          onClick={() => onOpenChangedFile(file.path)}
+                          onClick={() => onReviewChangedFile(file.path)}
                           className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1.5 text-left"
                         >
                           <span
@@ -325,13 +558,19 @@ export function Composer({
         )}
         {queued.length > 0 && (
           <div className="mb-1.5 flex flex-col gap-1">
-            {queued.map((item) => (
+            {queued.map((item) => {
+              const parsed = splitMessageMode(item.content);
+              return (
               <div
                 key={item.id}
                 className="flex items-center gap-2 rounded-xl border border-line bg-surface px-3 py-1.5 text-[12.5px] text-ink-soft"
               >
                 <CornerDownRight className="size-3.5 shrink-0 text-faint" strokeWidth={1.8} />
-                <span className="min-w-0 flex-1 truncate">{item.content || "附件"}{item.attachments?.length ? ` · ${item.attachments.length} 个附件` : ""}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  {parsed.mode ? `${messageModeInfo(parsed.mode).label} · ` : ""}
+                  {parsed.content || "附件"}
+                  {item.attachments?.length ? ` · ${item.attachments.length} 个附件` : ""}
+                </span>
                 <button
                   type="button"
                   onClick={() => onSteerQueued(item.id)}
@@ -357,7 +596,8 @@ export function Composer({
                   删除
                 </button>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
         <div
@@ -384,29 +624,84 @@ export function Composer({
           >
             <span className="h-[6px] w-[92px] rounded-full border border-line bg-surface transition group-hover:border-line-strong group-active:border-line-strong" />
           </div>
-          {skillSuggestions.length > 0 && (
-            <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_45px_-24px_rgba(15,23,42,0.55)]">
-              {skillSuggestions.map((skill) => (
-                <button
-                  key={skill.id}
-                  type="button"
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => onChange(`/${skill.name} `)}
-                  className="flex w-full items-start gap-2 px-3 py-2 text-left transition hover:bg-canvas"
-                >
-                  <Sparkles className="mt-0.5 size-3.5 shrink-0 text-brand" strokeWidth={1.9} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block font-mono text-[11.5px] font-semibold text-ink">
-                      /{skill.name}
-                    </span>
-                    {skill.description && (
-                      <span className="mt-0.5 block truncate text-[11px] text-muted">
-                        {skill.description}
-                      </span>
-                    )}
-                  </span>
-                </button>
-              ))}
+          {slashMenuOpen && (
+            <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_18px_45px_-24px_rgba(15,23,42,0.55)]">
+              <div
+                role="tablist"
+                aria-label="分类"
+                className="flex items-center gap-4 border-b border-line px-3 pt-2"
+              >
+                {SLASH_CATEGORIES.map((category) => {
+                  const active = category.id === slashCategory;
+                  return (
+                    <button
+                      key={category.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        setSlashCategory(category.id);
+                        setSlashActive(0);
+                      }}
+                      className={cn(
+                        "relative pb-1.5 text-[12px] transition",
+                        active
+                          ? "font-semibold text-ink"
+                          : "text-muted hover:text-ink",
+                      )}
+                    >
+                      {category.label}
+                      {active && (
+                        <span className="absolute bottom-0 left-1/2 size-1 -translate-x-1/2 rounded-full bg-ink" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              <div
+                role="listbox"
+                aria-label="斜杠菜单"
+                className="scroll-thin max-h-[280px] min-h-[96px] overflow-y-auto p-1.5"
+              >
+                {activeSlashItems.length > 0 ? (
+                  activeSlashItems.map((item, index) => renderSlashItem(item, index))
+                ) : (
+                  <div className="flex h-[80px] items-center justify-center text-[12px] text-faint">
+                    {slashEmptyText}
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center gap-3 border-t border-line px-3 py-2 text-[11px] text-muted">
+                <span className="inline-flex items-center gap-1.5">
+                  <kbd className="inline-flex h-[18px] items-center rounded-md bg-canvas px-1.5 text-[10.5px] text-ink-soft">
+                    ↑↓
+                  </kbd>
+                  选择
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <kbd className="inline-flex h-[18px] items-center rounded-md bg-canvas px-1.5 text-[10.5px] text-ink-soft">
+                    ←→
+                  </kbd>
+                  切换类别
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <kbd className="inline-flex h-[18px] items-center rounded-md bg-canvas px-1.5 text-[10.5px] text-ink-soft">
+                    Enter
+                  </kbd>
+                  <span>/</span>
+                  <kbd className="inline-flex h-[18px] items-center rounded-md bg-canvas px-1.5 text-[10.5px] text-ink-soft">
+                    Tab
+                  </kbd>
+                  添加
+                </span>
+                <span className="ml-auto inline-flex items-center gap-1.5">
+                  <kbd className="inline-flex h-[18px] items-center rounded-md bg-canvas px-1.5 text-[10.5px] text-ink-soft">
+                    Esc
+                  </kbd>
+                  关闭
+                </span>
+              </div>
             </div>
           )}
           {ruleSuggestions.length > 0 && (
@@ -434,8 +729,26 @@ export function Composer({
               ))}
             </div>
           )}
-          {attachments.length > 0 && (
-            <div className="scroll-thin flex flex-wrap gap-2 px-4 pt-3">
+          {(mode || attachments.length > 0) && (
+            <div className="scroll-thin flex flex-wrap items-center gap-2 px-4 pt-3">
+              {mode && (() => {
+                const info = messageModeInfo(mode);
+                const Icon = mode === "goal" ? Target : ListChecks;
+                return (
+                  <span className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-brand/20 bg-brand-soft pl-2 pr-1 text-[12px] font-medium text-brand">
+                    <Icon className="size-3.5 shrink-0" strokeWidth={1.9} />
+                    {info.label}
+                    <button
+                      type="button"
+                      aria-label="取消模式"
+                      onClick={() => onModeChange(null)}
+                      className="flex size-5 items-center justify-center rounded-md transition hover:bg-brand/10"
+                    >
+                      <X className="size-3" strokeWidth={2} />
+                    </button>
+                  </span>
+                );
+              })()}
               {attachments.map((item) => {
                 const name = attachmentFileName(item.path);
                 const isImage = item.mime.toLowerCase().startsWith("image/");
@@ -532,7 +845,7 @@ export function Composer({
                 onSelect={onSelectWorkspace}
                 onCreate={onCreateWorkspace}
               />
-              {workspace && <BranchMenu workspace={workspace} />}
+              {workspace && <BranchMenu workspace={workspace} session={session} />}
               <ApprovalModeMenu mode={approvalMode} disabled={running} />
             </div>
             <div className="flex shrink-0 items-center gap-1.5">

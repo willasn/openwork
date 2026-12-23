@@ -9,7 +9,24 @@ use crate::models::{MessageAttachment, build_workspace_roots};
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 8;
 
-fn resolve_dir(db: &Db, fallback_root: &Path, workspace_id: Option<&str>) -> AppResult<PathBuf> {
+fn resolve_dir(
+    db: &Db,
+    fallback_root: &Path,
+    workspace_id: Option<&str>,
+    session_id: Option<&str>,
+) -> AppResult<PathBuf> {
+    if let Some(id) = session_id.map(str::trim).filter(|value| !value.is_empty())
+        && let Some(session) = db.get_session(id)?
+        && let Some(worktree_path) = session.worktree_path.as_deref()
+    {
+        let root = Path::new(worktree_path);
+        let dir = root.join(".openwork").join("attachments");
+        if root.is_dir() {
+            std::fs::create_dir_all(&dir)?;
+            return Ok(dir);
+        }
+        return Err(AppError::msg("工作树目录不存在，无法保存附件"));
+    }
     if let Some(id) = workspace_id.map(str::trim).filter(|value| !value.is_empty()) {
         let workspace = db
             .get_workspace(id)?
@@ -146,6 +163,7 @@ pub fn import_paths(
     db: &Db,
     fallback_root: &Path,
     workspace_id: Option<&str>,
+    session_id: Option<&str>,
     paths: &[String],
 ) -> AppResult<Vec<MessageAttachment>> {
     if paths.is_empty() {
@@ -156,7 +174,7 @@ pub fn import_paths(
             "单条消息最多添加 {MAX_ATTACHMENTS_PER_MESSAGE} 个附件"
         )));
     }
-    let dir = resolve_dir(db, fallback_root, workspace_id)?;
+    let dir = resolve_dir(db, fallback_root, workspace_id, session_id)?;
     let mut out = Vec::new();
     for raw in paths {
         let src = Path::new(raw.trim());
@@ -186,6 +204,7 @@ pub fn save_base64(
     db: &Db,
     fallback_root: &Path,
     workspace_id: Option<&str>,
+    session_id: Option<&str>,
     filename: &str,
     data_base64: &str,
     mime_hint: Option<&str>,
@@ -223,7 +242,7 @@ pub fn save_base64(
     {
         name = format!("{name}.{ext}");
     }
-    let dir = resolve_dir(db, fallback_root, workspace_id)?;
+    let dir = resolve_dir(db, fallback_root, workspace_id, session_id)?;
     let target = unique_target(&dir, &name);
     std::fs::write(&target, bytes)?;
     Ok(attachment_from_target(&target, mime))
@@ -282,8 +301,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("openwork-att-{}", crate::models::new_id()));
         let db = Db::open(&dir.join("test.sqlite3")).unwrap();
         let root = dir.join("fallback");
-        let first = save_base64(&db, &root, None, "note.txt", "aGVsbG8=", Some("text/plain")).unwrap();
-        let second = save_base64(&db, &root, None, "note.txt", "d29ybGQ=", Some("text/plain")).unwrap();
+        let first = save_base64(&db, &root, None, None, "note.txt", "aGVsbG8=", Some("text/plain")).unwrap();
+        let second = save_base64(&db, &root, None, None, "note.txt", "d29ybGQ=", Some("text/plain")).unwrap();
         assert_ne!(first.path, second.path);
         assert_eq!(first.mime, "text/plain");
         assert_eq!(std::fs::read_to_string(&first.path).unwrap(), "hello");

@@ -16,17 +16,25 @@ import {
   ChevronRight,
   Coins,
   Copy,
+  FileDiff,
   GitBranch,
+  ListChecks,
   Loader2,
   Paperclip,
   Pencil,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  Target,
   XCircle,
   Zap,
 } from "lucide-react";
 import { api } from "../lib/api";
+import {
+  appendMessageMode,
+  messageModeInfo,
+  splitMessageMode,
+} from "../lib/messageMode";
 import type { Message, MessageAttachment, Task, TaskStep } from "../lib/types";
 import { useScrollFade } from "../lib/useScrollFade";
 import {
@@ -195,16 +203,20 @@ function UserMessage({
 }) {
   const createdAt = formatFullDateTime(message.createdAt);
   const attachments = message.attachments ?? [];
+  const parsed = splitMessageMode(message.content);
+  const visibleContent = parsed.content;
+  const modeInfo = parsed.mode ? messageModeInfo(parsed.mode) : null;
+  const ModeIcon = parsed.mode === "goal" ? Target : ListChecks;
   const sessionId = useAppStore((state) => state.activeSessionId);
   const editAndResend = useAppStore((state) => state.editAndResend);
   const branchFromMessage = useAppStore((state) => state.branchFromMessage);
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(message.content);
+  const [draft, setDraft] = useState(visibleContent);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (!editing) setDraft(message.content);
-  }, [message.content, editing]);
+    if (!editing) setDraft(visibleContent);
+  }, [visibleContent, editing]);
 
   const retry = async () => {
     if (!sessionId || busy) return;
@@ -221,7 +233,7 @@ function UserMessage({
       const ok = await editAndResend(
         sessionId,
         message.id,
-        content,
+        appendMessageMode(content, parsed.mode),
         message.attachments ?? undefined,
       );
       if (ok) setEditing(false);
@@ -248,7 +260,7 @@ function UserMessage({
               <button
                 type="button"
                 onClick={() => {
-                  setDraft(message.content);
+                  setDraft(visibleContent);
                   setEditing(false);
                 }}
                 className="rounded-lg px-2.5 py-1 text-[12px] text-muted transition hover:bg-canvas"
@@ -274,26 +286,34 @@ function UserMessage({
     <div className="flex animate-fade-up flex-col items-end gap-1">
       <div className="max-w-[82%] rounded-2xl rounded-br-md border border-brand/10 bg-brand-soft px-4 py-3 text-[14px] leading-[1.7] text-ink shadow-[0_1px_1px_rgba(63,109,246,0.04)]">
         {attachments.length > 0 && (
-          <div className={cn("flex flex-wrap justify-end gap-2", message.content.trim() && "mb-2")}>
+          <div className={cn("flex flex-wrap justify-end gap-2", (visibleContent.trim() || modeInfo) && "mb-2")}>
             {attachments.map((attachment, index) => (
               <AttachmentView key={`${attachment.path}-${index}`} attachment={attachment} />
             ))}
           </div>
         )}
-        {message.content.trim() && (
+        {modeInfo && (
+          <div className="mb-1.5 flex justify-end">
+            <span className="inline-flex items-center gap-1 rounded-md bg-surface/70 px-1.5 py-0.5 text-[11px] font-medium text-brand">
+              <ModeIcon className="size-3 shrink-0" strokeWidth={1.9} />
+              {modeInfo.label}
+            </span>
+          </div>
+        )}
+        {visibleContent.trim() && (
           <div className="whitespace-pre-wrap break-words">
-            <HighlightMatches text={message.content} query={highlight} />
+            <HighlightMatches text={visibleContent} query={highlight} />
           </div>
         )}
       </div>
       <div className="flex items-center gap-1.5">
         {createdAt && <span className="text-[12px] text-faint tabular-nums">{createdAt}</span>}
-        <CopyMessageButton text={message.content} label="复制问题" className="-my-1" />
+        <CopyMessageButton text={visibleContent} label="复制问题" className="-my-1" />
         <IconAction
           label="编辑并重发"
           disabled={busy}
           onClick={() => {
-            setDraft(message.content);
+            setDraft(visibleContent);
             setEditing(true);
           }}
         >
@@ -1164,17 +1184,32 @@ const AssistantMessage = memo(function AssistantMessage({
         ) : (
           outcomeActions && <div className={cn(hasBody && "mt-2")}>{outcomeActions}</div>
         )}
-        {task &&
-          !active &&
-          task.fileChanges?.some((file) => file.reversible !== false) && (
-            <div>
+        {task && !active && (task.fileChanges?.length ?? 0) > 0 && (
+          <div className="mt-2 flex items-center gap-4">
+            <ReviewTaskFilesButton taskId={task.id} />
+            {task.fileChanges?.some((file) => file.reversible !== false) && (
               <RevertTaskFilesButton taskId={task.id} />
-            </div>
-          )}
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
 });
+
+function ReviewTaskFilesButton({ taskId }: { taskId: string }) {
+  const openDiffReview = useAppStore((state) => state.openDiffReview);
+  return (
+    <button
+      type="button"
+      onClick={() => openDiffReview(taskId)}
+      className="inline-flex items-center gap-1 rounded-md text-[11.5px] text-faint transition hover:text-ink"
+    >
+      <FileDiff className="size-3" strokeWidth={1.8} />
+      查看修改
+    </button>
+  );
+}
 
 function RevertTaskFilesButton({ taskId }: { taskId: string }) {
   const revertTaskFiles = useAppStore((state) => state.revertTaskFiles);
@@ -1191,7 +1226,7 @@ function RevertTaskFilesButton({ taskId }: { taskId: string }) {
           setBusy(false);
         }
       }}
-      className="mt-2 inline-flex items-center gap-1 rounded-md text-[11.5px] text-faint transition hover:text-ink disabled:opacity-60"
+      className="inline-flex items-center gap-1 rounded-md text-[11.5px] text-faint transition hover:text-ink disabled:opacity-60"
     >
       <RotateCcw className="size-3" strokeWidth={1.8} />
       {busy ? "正在撤销…" : "撤销本次文件修改"}

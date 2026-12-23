@@ -93,6 +93,10 @@ impl Db {
                 pinned INTEGER NOT NULL DEFAULT 0,
                 context_summary TEXT,
                 context_cutoff_seq INTEGER NOT NULL DEFAULT 0,
+                worktree_path TEXT,
+                worktree_branch TEXT,
+                worktree_base TEXT,
+                worktree_source TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -278,6 +282,16 @@ impl Db {
                 "ALTER TABLE sessions ADD COLUMN context_cutoff_seq INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        for column in [
+            "worktree_path",
+            "worktree_branch",
+            "worktree_base",
+            "worktree_source",
+        ] {
+            if !Self::has_column(&conn, "sessions", column)? {
+                conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {column} TEXT"), [])?;
+            }
         }
         if !Self::has_column(&conn, "messages", "reasoning")? {
             conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT", [])?;
@@ -1084,6 +1098,10 @@ impl Db {
             pinned: false,
             context_summary: None,
             context_cutoff_seq: 0,
+            worktree_path: None,
+            worktree_branch: None,
+            worktree_base: None,
+            worktree_source: None,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -1110,15 +1128,21 @@ impl Db {
             pinned: row.get(3)?,
             context_summary: row.get(4)?,
             context_cutoff_seq: row.get(5)?,
-            created_at: row.get(6)?,
-            updated_at: row.get(7)?,
+            worktree_path: row.get(6)?,
+            worktree_branch: row.get(7)?,
+            worktree_base: row.get(8)?,
+            worktree_source: row.get(9)?,
+            created_at: row.get(10)?,
+            updated_at: row.get(11)?,
         })
     }
 
     pub fn list_sessions(&self) -> AppResult<Vec<Session>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, title, workspace_id, pinned, context_summary, context_cutoff_seq, created_at, updated_at FROM sessions
+            "SELECT id, title, workspace_id, pinned, context_summary, context_cutoff_seq,
+                    worktree_path, worktree_branch, worktree_base, worktree_source, created_at, updated_at
+             FROM sessions
              ORDER BY pinned DESC, updated_at DESC, created_at DESC",
         )?;
         let rows = stmt.query_map([], Self::session_from_row)?;
@@ -1133,11 +1157,73 @@ impl Db {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT id, title, workspace_id, pinned, context_summary, context_cutoff_seq, created_at, updated_at FROM sessions WHERE id = ?1",
+                "SELECT id, title, workspace_id, pinned, context_summary, context_cutoff_seq,
+                        worktree_path, worktree_branch, worktree_base, worktree_source, created_at, updated_at
+                 FROM sessions WHERE id = ?1",
                 params![id],
                 Self::session_from_row,
             )
             .optional()?)
+    }
+
+    pub fn set_session_worktree(
+        &self,
+        id: &str,
+        path: &str,
+        branch: &str,
+        base: Option<&str>,
+        source: &str,
+    ) -> AppResult<Session> {
+        let now = now_iso();
+        {
+            let conn = self.conn();
+            let changed = conn.execute(
+                "UPDATE sessions SET worktree_path = ?1, worktree_branch = ?2, worktree_base = ?3,
+                        worktree_source = ?4, updated_at = ?5 WHERE id = ?6",
+                params![path, branch, base, source, now, id],
+            )?;
+            if changed == 0 {
+                return Err(AppError::msg("会话不存在"));
+            }
+        }
+        self.get_session(id)?
+            .ok_or_else(|| AppError::msg("会话不存在"))
+    }
+
+    pub fn clear_session_worktree(&self, id: &str) -> AppResult<Session> {
+        let now = now_iso();
+        {
+            let conn = self.conn();
+            let changed = conn.execute(
+                "UPDATE sessions SET worktree_path = NULL, worktree_branch = NULL,
+                        worktree_base = NULL, worktree_source = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )?;
+            if changed == 0 {
+                return Err(AppError::msg("会话不存在"));
+            }
+        }
+        self.get_session(id)?
+            .ok_or_else(|| AppError::msg("会话不存在"))
+    }
+
+    pub fn workspace_worktree_session_count(&self, workspace_id: &str) -> AppResult<i64> {
+        let conn = self.conn();
+        let count = conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE workspace_id = ?1 AND worktree_path IS NOT NULL",
+            params![workspace_id],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn delete_session_file_changes(&self, session_id: &str) -> AppResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM task_file_changes WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
     }
 
     pub fn set_session_context(

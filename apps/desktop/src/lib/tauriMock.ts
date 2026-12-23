@@ -10,6 +10,9 @@ import type {
   CreateWorkspaceInput,
   FetchModelsInput,
   FileChange,
+  FileChangeDiff,
+  DiffHunk,
+  DiffLine,
   GitAutoSyncEvent,
   GitBranchInfo,
   GitSyncConfigView,
@@ -67,6 +70,7 @@ export interface MockState {
   gitBranches: Record<string, { current: string; branches: string[] }>;
   exports: { path: string; content: string }[];
   calls: { command: string; args: Record<string, unknown> }[];
+  fileDiffs: Record<string, DiffHunk[]>;
 }
 
 declare global {
@@ -425,7 +429,34 @@ function createInitialState(): MockState {
     },
     exports: [],
     calls: [],
+    fileDiffs: {},
   };
+}
+
+function buildMockHunks(change: FileChange): DiffHunk[] {
+  if (change.added === 0 && change.removed === 0) return [];
+  const lines: DiffLine[] = [
+    { kind: "equal", oldLine: 1, newLine: 1, text: "// 示例文件内容\n" },
+  ];
+  let oldLine = 2;
+  let newLine = 2;
+  for (let index = 0; index < change.removed; index += 1) {
+    lines.push({ kind: "delete", oldLine: oldLine++, newLine: null, text: `旧内容 ${index + 1}\n` });
+  }
+  for (let index = 0; index < change.added; index += 1) {
+    lines.push({ kind: "insert", oldLine: null, newLine: newLine++, text: `新内容 ${index + 1}\n` });
+  }
+  lines.push({ kind: "equal", oldLine: oldLine, newLine: newLine, text: "// 结尾\n" });
+  return [
+    {
+      id: `mock-${change.path}`,
+      oldStart: 2,
+      oldLines: change.removed,
+      newStart: 2,
+      newLines: change.added,
+      lines,
+    },
+  ];
 }
 
 function listDirectory(
@@ -731,11 +762,26 @@ export function installTauriMock(): void {
           throw new Error("工作区不存在");
         }
         const now = new Date().toISOString();
+        const workspace = workspaceId
+          ? state.workspaces.find((item) => item.id === workspaceId)
+          : undefined;
+        if (args.worktree && (!workspace || workspace.folders.length !== 1)) {
+          throw new Error(workspace ? "仅支持单文件夹 Git 仓库工作区" : "请先选择工作区再使用独立工作树");
+        }
+        const id = nextId("s");
         const session: Session = {
-          id: nextId("s"),
+          id,
           title: str(args.title) || "新会话",
           workspaceId,
           pinned: false,
+          ...(args.worktree && workspace
+            ? {
+                worktreeBranch: `openwork/${id.replace(/[^a-zA-Z0-9]/g, "").slice(-6)}`,
+                worktreePath: `/Users/demo/.openwork/worktrees/${id}`,
+                worktreeBase: "master",
+                worktreeSource: workspace.folders[0],
+              }
+            : {}),
           createdAt: now,
           updatedAt: now,
         };
@@ -811,6 +857,59 @@ export function installTauriMock(): void {
           const current = task.fileChanges ?? [];
           const next =
             args.path && path ? current.filter((item) => item.path !== path) : [];
+          task.fileChanges = next;
+          remaining = next;
+        }
+        return remaining;
+      }
+      case "get_file_change_diff": {
+        const taskId = str(args.taskId);
+        const path = str(args.path);
+        let task: Task | undefined;
+        for (const sessionId of Object.keys(state.tasks)) {
+          task = (state.tasks[sessionId] ?? []).find((item) => item.id === taskId);
+          if (task) break;
+        }
+        const change = task?.fileChanges?.find((item) => item.path === path);
+        if (!task || !change) throw new Error("文件没有变更记录");
+        const key = `${taskId}:${path}`;
+        const hunks = state.fileDiffs[key] ?? buildMockHunks(change);
+        state.fileDiffs[key] = hunks;
+        return {
+          path,
+          added: change.added,
+          removed: change.removed,
+          deleted: change.deleted === true,
+          reversible: change.reversible !== false,
+          hunks,
+        } satisfies FileChangeDiff;
+      }
+      case "revert_file_change_hunk": {
+        const taskId = str(args.taskId);
+        const path = str(args.path);
+        const hunkId = str(args.hunkId);
+        const key = `${taskId}:${path}`;
+        const hunks = state.fileDiffs[key] ?? [];
+        const target = hunks.find((hunk) => hunk.id === hunkId);
+        if (!target) throw new Error("文件内容已发生变化，请刷新后重试");
+        state.fileDiffs[key] = hunks.filter((hunk) => hunk.id !== hunkId);
+        const removedAdded = target.lines.filter((line) => line.kind === "insert").length;
+        const removedRemoved = target.lines.filter((line) => line.kind === "delete").length;
+        let remaining: FileChange[] = [];
+        for (const sessionId of Object.keys(state.tasks)) {
+          const task = (state.tasks[sessionId] ?? []).find((item) => item.id === taskId);
+          if (!task) continue;
+          const next = (task.fileChanges ?? [])
+            .map((item) =>
+              item.path === path
+                ? {
+                    ...item,
+                    added: Math.max(0, item.added - removedAdded),
+                    removed: Math.max(0, item.removed - removedRemoved),
+                  }
+                : item,
+            )
+            .filter((item) => item.path !== path || item.added + item.removed > 0);
           task.fileChanges = next;
           remaining = next;
         }
@@ -1570,6 +1669,7 @@ export function installTauriMock(): void {
           isRepo: true,
           current: branches.current,
           branches: branches.branches,
+          worktreeSupported: workspace.folders.length === 1,
         };
         return info;
       }
@@ -1588,9 +1688,45 @@ export function installTauriMock(): void {
           isRepo: true,
           current: branches.current,
           branches: branches.branches,
+          worktreeSupported: workspace.folders.length === 1,
         };
         return info;
       }
+      case "enable_session_worktree": {
+        const sessionId = str(args.sessionId);
+        const session = requireSession(sessionId);
+        const workspace = state.workspaces.find((item) => item.id === session.workspaceId);
+        if (!workspace || workspace.folders.length !== 1) throw new Error("仅支持单文件夹 Git 仓库工作区");
+        if (session.worktreePath) return session;
+        const branch = `openwork/${sessionId.replace(/[^a-zA-Z0-9]/g, "").slice(-6)}`;
+        const updated: Session = {
+          ...session,
+          worktreeBranch: branch,
+          worktreePath: `/Users/demo/.openwork/worktrees/${sessionId}`,
+          worktreeBase: "master",
+          worktreeSource: workspace.folders[0],
+          updatedAt: new Date().toISOString(),
+        };
+        saveSession(updated);
+        return updated;
+      }
+      case "remove_session_worktree": {
+        const sessionId = str(args.sessionId);
+        const session = requireSession(sessionId);
+        const keptBranch = session.worktreeBranch ?? null;
+        const updated: Session = {
+          ...session,
+          worktreeBranch: null,
+          worktreePath: null,
+          worktreeBase: null,
+          worktreeSource: null,
+          updatedAt: new Date().toISOString(),
+        };
+        saveSession(updated);
+        return { session: updated, keptBranch };
+      }
+      case "open_session_worktree":
+        return null;
       case "search_messages": {
         const query = str(args.query).trim().toLowerCase();
         const limit = typeof args.limit === "number" ? args.limit : 20;

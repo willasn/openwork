@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rmcp::{RoleClient, service::Peer};
@@ -37,6 +38,7 @@ pub struct AppState {
     pub snapshots_root: PathBuf,
     pub screenshots_root: PathBuf,
     pub attachments_root: PathBuf,
+    pub worktrees_root: PathBuf,
     pub approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
     pub cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pub steers: Arc<Mutex<HashMap<String, Vec<String>>>>,
@@ -46,6 +48,7 @@ pub struct AppState {
     pub terminals: TerminalManager,
     pub processes: ProcessManager,
     pub permissions: PermissionStore,
+    pub quitting: Arc<AtomicBool>,
 }
 
 impl AppState {

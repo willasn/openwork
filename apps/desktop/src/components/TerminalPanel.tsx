@@ -174,6 +174,7 @@ function splitPane(
 
 interface TerminalPaneProps {
   workspaceId: string | null;
+  sessionId: string | null;
   theme: ThemeMode;
   active: boolean;
   emphasizeActive: boolean;
@@ -183,6 +184,7 @@ interface TerminalPaneProps {
 
 function TerminalPane({
   workspaceId,
+  sessionId,
   theme,
   active,
   emphasizeActive,
@@ -278,7 +280,7 @@ function TerminalPane({
       unlisteners.push(unlistenExit);
 
       try {
-        const created = await api.createTerminal(workspaceId, term.cols, term.rows);
+        const created = await api.createTerminal(workspaceId, term.cols, term.rows, sessionId);
         if (disposed) {
           void api.killTerminal(created.id).catch(() => {});
           return;
@@ -320,7 +322,7 @@ function TerminalPane({
       fitRef.current = null;
       terminal?.dispose();
     };
-  }, [workspaceId, restartKey]);
+  }, [workspaceId, sessionId, restartKey]);
 
   useEffect(() => {
     if (termRef.current) termRef.current.options.theme = TERMINAL_THEMES[theme];
@@ -431,14 +433,25 @@ function TerminalPane({
   );
 }
 
-export function TerminalPanel({ workspaceId }: { workspaceId: string | null }) {
+export function TerminalPanel({
+  workspaceId,
+  sessionId = null,
+}: {
+  workspaceId: string | null;
+  sessionId?: string | null;
+}) {
   const theme = useAppStore((state) => state.terminalTheme);
   const setTerminalTheme = useAppStore((state) => state.setTerminalTheme);
   const bootstrap = useAppStore((state) => state.bootstrap);
+  const activeSession = useAppStore(
+    (state) => state.sessions.find((session) => session.id === state.activeSessionId) ?? null,
+  );
   const chrome = chromeFor(theme);
   const folder =
-    bootstrap?.workspaces.find((workspace) => workspace.id === workspaceId)?.folders[0] ?? "";
-  const tabLabel = folder ? baseName(folder) : "本机";
+    activeSession?.worktreePath ||
+    bootstrap?.workspaces.find((workspace) => workspace.id === workspaceId)?.folders[0] ||
+    "";
+  const tabLabel = activeSession?.worktreeBranch || (folder ? baseName(folder) : "本机");
 
   const [tabs, setTabs] = useState<TerminalTab[]>(() => {
     const paneId = nextPaneId();
@@ -513,6 +526,7 @@ export function TerminalPanel({ workspaceId }: { workspaceId: string | null }) {
         <TerminalPane
           key={node.paneId}
           workspaceId={workspaceId}
+          sessionId={sessionId}
           theme={theme}
           active={tab.id === activeTabId && node.paneId === tab.activePaneId}
           emphasizeActive={paneCount > 1}

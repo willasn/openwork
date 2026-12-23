@@ -141,6 +141,59 @@ test("新建任务并发送消息后收到流式回复", async ({ page }) => {
   await expect(page.getByRole("button", { name: "打开右侧栏" })).toBeVisible();
 });
 
+test("输入框斜杠呼出分类菜单并可用键盘切换与选择", async ({ page }) => {
+  await page.getByRole("button", { name: /新建任务/ }).click();
+  const input = page.getByLabel("输入任务内容");
+
+  await input.fill("/");
+  const tabs = page.getByRole("tablist", { name: "分类" });
+  const options = page.getByRole("listbox", { name: "斜杠菜单" }).getByRole("option");
+  await expect(tabs.getByRole("tab", { name: "模式" })).toHaveAttribute("aria-selected", "true");
+  await expect(tabs.getByRole("tab", { name: "技能" })).toBeVisible();
+  await expect(tabs.getByRole("tab", { name: "连接器" })).toBeVisible();
+  await expect(tabs.getByRole("tab", { name: "命令" })).toHaveCount(0);
+  await expect(options.first()).toContainText("目标");
+  await expect(options.first()).toContainText("锁定目标，持续执行直到达成");
+  await expect(options.nth(1)).toContainText("计划");
+  await expect(options.nth(1)).toContainText("先拆解成计划，再按计划推进");
+
+  await input.press("ArrowDown");
+  await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
+  await input.press("Enter");
+  await expect(input).toHaveValue("");
+  await expect(page.getByRole("button", { name: "取消模式" })).toBeVisible();
+
+  await input.fill("/");
+  await input.press("ArrowRight");
+  await expect(tabs.getByRole("tab", { name: "技能" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByText("暂无可用技能")).toBeVisible();
+  await input.press("ArrowRight");
+  await expect(tabs.getByRole("tab", { name: "连接器" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByText("暂无可用连接器")).toBeVisible();
+  await input.press("ArrowRight");
+  await expect(tabs.getByRole("tab", { name: "模式" })).toHaveAttribute("aria-selected", "true");
+  await input.press("Escape");
+  await expect(tabs).toBeHidden();
+  await expect(input).toHaveValue("/");
+
+  await input.fill("/计划");
+  await expect(options).toHaveCount(1);
+  await input.press("Enter");
+  await expect(input).toHaveValue("");
+
+  await input.fill("帮我拆解这个任务");
+  await page.getByRole("button", { name: "发送" }).click();
+  await expect(page.getByText("帮我拆解这个任务", { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "取消模式" })).toHaveCount(0);
+  const sent = await page.evaluate(() => {
+    const mock = (window as MockWindow).__openworkMock.state;
+    const session = mock.sessions.find((item) => item.title.includes("帮我拆解这个任务"));
+    if (!session) return null;
+    return mock.messages[session.id]?.find((item) => item.role === "user")?.content ?? null;
+  });
+  expect(sent).toContain("[mode:plan]");
+});
+
 test("对话进行中可点击停止中断", async ({ page }) => {
   await page.getByRole("button", { name: /新建任务/ }).click();
   await page.getByLabel("输入任务内容").fill("整理季度复盘");
@@ -1063,6 +1116,49 @@ test("设置中可测试 Git 仓库并同步配置，测试通过前禁用同步
 
   await page.getByLabel("Git 仓库").fill("https://git.example.com/acme/other.git");
   await expect(syncButton).toBeDisabled();
+});
+
+test("变更审阅弹窗可查看逐行差异并回退单处修改", async ({ page }) => {
+  await page.evaluate(() => {
+    const mock = (window as MockWindow).__openworkMock;
+    const files = [
+      { path: "notes.txt", added: 2, removed: 1, reversible: true },
+      { path: "src/app.ts", added: 1, removed: 0, reversible: true },
+    ];
+    const task = mock.state.tasks["s-1"]?.[0];
+    if (task) task.fileChanges = files;
+    return mock.emitEvent({
+      type: "fileChangesUpdated",
+      sessionId: "s-1",
+      taskId: "t-1",
+      files,
+    });
+  });
+
+  const chip = page.getByRole("button", { name: /2 个文件已修改/ });
+  await expect(chip).toBeVisible();
+  await chip.click();
+
+  const dialog = page.getByRole("dialog", { name: "变更审阅" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText("notes.txt", { exact: true }).first()).toBeVisible();
+  await expect(dialog.getByText("旧内容 1", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("新内容 1", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("src/app.ts", { exact: true }).first()).toBeVisible();
+
+  await dialog.getByRole("button", { name: "回退", exact: true }).click();
+  await expect(dialog.getByText("notes.txt", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByText("新内容 1", { exact: true })).toBeVisible();
+
+  await dialog.getByRole("button", { name: "回退", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("button", { name: /个文件已修改/ })).toHaveCount(0);
+
+  const remaining = await page.evaluate(() => {
+    const task = (window as MockWindow).__openworkMock.state.tasks["s-1"]?.[0];
+    return task?.fileChanges ?? [];
+  });
+  expect(remaining).toEqual([]);
 });
 
 test("设置中可查看并编辑模型、MCP 与技能配置文件", async ({ page }) => {

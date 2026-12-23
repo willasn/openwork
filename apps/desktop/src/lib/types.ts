@@ -7,6 +7,10 @@ export interface Session {
   pinned?: boolean;
   contextSummary?: string | null;
   contextCutoffSeq?: number;
+  worktreePath?: string | null;
+  worktreeBranch?: string | null;
+  worktreeBase?: string | null;
+  worktreeSource?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -87,6 +91,12 @@ export interface GitBranchInfo {
   isRepo: boolean;
   current: string | null;
   branches: string[];
+  worktreeSupported: boolean;
+}
+
+export interface WorktreeRemoval {
+  session: Session;
+  keptBranch: string | null;
 }
 
 export interface Automation {
@@ -536,6 +546,31 @@ export interface FileChange {
   removed: number;
   deleted?: boolean;
   reversible?: boolean;
+}
+
+export interface DiffLine {
+  kind: "equal" | "insert" | "delete";
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+}
+
+export interface DiffHunk {
+  id: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+}
+
+export interface FileChangeDiff {
+  path: string;
+  added: number;
+  removed: number;
+  deleted: boolean;
+  reversible: boolean;
+  hunks: DiffHunk[];
 }
 
 export interface QueuedMessage {

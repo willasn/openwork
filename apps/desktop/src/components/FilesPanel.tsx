@@ -22,6 +22,7 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  GitFork,
   ListTree,
   Loader2,
   Save,
@@ -367,12 +368,17 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
   const workspaceRevision = useAppStore((state) => state.workspaceRevision);
   const fileFocusRequest = useAppStore((state) => state.fileFocusRequest);
   const clearFileFocusRequest = useAppStore((state) => state.clearFileFocusRequest);
+  const activeSessionId = useAppStore((state) => state.activeSessionId);
+  const activeSession = useAppStore(
+    (state) => state.sessions.find((session) => session.id === state.activeSessionId) ?? null,
+  );
+  const worktreeBranch = activeSession?.worktreeBranch ?? null;
   const activeWorkspace =
     bootstrap?.workspaces.find((item) => item.id === bootstrap.activeWorkspaceId) ?? null;
   const workspace = activeWorkspace?.folders.join(" · ") ?? "";
   const rootName = activeWorkspace?.name || "工作区";
   const multiFolder = (activeWorkspace?.folders.length ?? 0) > 1;
-  const workspaceKey = activeWorkspace?.id ?? "";
+  const workspaceKey = `${activeWorkspace?.id ?? ""}:${activeSessionId ?? ""}:${worktreeBranch ?? ""}`;
 
   const [dirs, setDirs] = useState<Record<string, WorkspaceEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -514,7 +520,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
   const loadDir = useCallback(async (path: string) => {
     setLoadingDirs((prev) => new Set(prev).add(path));
     try {
-      const listing = await api.listWorkspaceDir(path || undefined);
+      const listing = await api.listWorkspaceDir(path || undefined, activeSessionId);
       setDirs((prev) => ({ ...prev, [path]: listing.entries }));
       setTreeError(null);
     } catch (error) {
@@ -526,7 +532,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
         return next;
       });
     }
-  }, []);
+  }, [activeSessionId]);
 
   useEffect(() => {
     setDirs({});
@@ -571,7 +577,12 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     setSearchBusy(true);
     const timer = window.setTimeout(async () => {
       try {
-        const results = await api.searchWorkspaceFiles(query);
+        const results = await api.searchWorkspaceFiles(
+          query,
+          undefined,
+          undefined,
+          activeSessionId,
+        );
         if (cancelled) return;
         setSearchResults(results);
         setSearchError(null);
@@ -587,7 +598,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchQuery, searchTick, workspaceKey]);
+  }, [searchQuery, searchTick, workspaceKey, activeSessionId]);
 
   const toggleDir = (entry: WorkspaceEntry) => {
     const path = entry.path;
@@ -614,7 +625,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     setSavedContent("");
     setDraft("");
     try {
-      const file = await api.readWorkspaceFile(path);
+      const file = await api.readWorkspaceFile(path, activeSessionId);
       if (openSeq.current !== seq) return;
       setSavedContent(file.content);
       setDraft(file.content);
@@ -624,7 +635,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     } finally {
       if (openSeq.current === seq) setFileLoading(false);
     }
-  }, []);
+  }, [activeSessionId]);
 
   const openFile = (path: string) => {
     if (path === activePath) return;
@@ -670,7 +681,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     setSaving(true);
     setSaveError(null);
     try {
-      await api.writeWorkspaceFile(activePath, draft);
+      await api.writeWorkspaceFile(activePath, draft, activeSessionId);
       setSavedContent(draft);
       setSavedAt(Date.now());
       void refreshTree();
@@ -681,7 +692,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     } finally {
       setSaving(false);
     }
-  }, [activePath, draft, fileError, refreshTree, savedContent, saving]);
+  }, [activePath, activeSessionId, draft, fileError, refreshTree, savedContent, saving]);
 
   const requestCloseFile = () => {
     if (dirty) {
@@ -709,7 +720,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
   const openWith = async (mode: FileOpenMode) => {
     if (!activePath) return;
     try {
-      await api.openWorkspaceFile(activePath, mode === "manager");
+      await api.openWorkspaceFile(activePath, mode === "manager", activeSessionId);
     } catch (error) {
       setSaveError(errorMessage(error));
     }
@@ -727,7 +738,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
   const revealEntry = async (entry: WorkspaceEntry) => {
     setMenu(null);
     try {
-      await api.openWorkspaceFile(entry.path, true);
+      await api.openWorkspaceFile(entry.path, true, activeSessionId);
     } catch (error) {
       showToast(errorMessage(error), "error");
     }
@@ -742,7 +753,9 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
   const copyEntryPath = async (entry: WorkspaceEntry, relative: boolean) => {
     setMenu(null);
     try {
-      const text = relative ? entry.path : await api.workspaceFileAbsPath(entry.path);
+      const text = relative
+        ? entry.path
+        : await api.workspaceFileAbsPath(entry.path, activeSessionId);
       const ok = await copyText(text);
       showToast(ok ? "已复制路径" : "复制失败", ok ? "info" : "error");
     } catch (error) {
@@ -762,7 +775,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     }
     setRenameBusy(true);
     try {
-      const result = await api.renameWorkspaceFile(previous, name);
+      const result = await api.renameWorkspaceFile(previous, name, activeSessionId);
       const nextPath = result.path;
       const remap = (value: string) =>
         value === previous
@@ -789,7 +802,7 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     setDeleteBusy(true);
     try {
       const target = deleteTarget;
-      await api.deleteWorkspaceFile(target.path);
+      await api.deleteWorkspaceFile(target.path, activeSessionId);
       setDeleteTarget(null);
       const underTarget = (value: string | null) =>
         value !== null && (value === target.path || value.startsWith(`${target.path}/`));
@@ -829,13 +842,13 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     setCreateError(null);
     try {
       if (creatingKind === "dir") {
-        await api.createWorkspaceDir(path.replace(/\/+$/, ""));
+        await api.createWorkspaceDir(path.replace(/\/+$/, ""), activeSessionId);
         setCreatingKind(null);
         setNewPath("");
         await refreshTree();
         return;
       }
-      const result = await api.createWorkspaceFile(path);
+      const result = await api.createWorkspaceFile(path, activeSessionId);
       setCreatingKind(null);
       setNewPath("");
       await refreshTree();
@@ -1176,7 +1189,18 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
               ) : null}
             </>
           ) : (
-            <span title={workspace || rootName} className="truncate font-mono text-[13px] text-muted">{rootName}</span>
+            <>
+              <span title={workspace || rootName} className="truncate font-mono text-[13px] text-muted">{rootName}</span>
+              {worktreeBranch && (
+                <span
+                  title={activeSession?.worktreePath ?? undefined}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md bg-brand-soft px-1.5 py-0.5 text-[10px] font-medium text-brand"
+                >
+                  <GitFork className="size-3 shrink-0" strokeWidth={1.8} />
+                  <span className="max-w-[120px] truncate">{worktreeBranch}</span>
+                </span>
+              )}
+            </>
           )}
         </div>
         <div className="flex shrink-0 items-center gap-1">

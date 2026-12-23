@@ -24,6 +24,7 @@ use crate::skills::{self, SkillRegistry};
 use crate::snapshots;
 use crate::state::AppState;
 use crate::websearch;
+use crate::worktree;
 
 const KEY_APPROVAL_MODE: &str = "approval_mode";
 const KEY_ACTIVE_WORKSPACE: &str = "active_workspace_id";
@@ -54,6 +55,105 @@ fn sync_workspace_roots(state: &AppState, workspace: &Workspace) -> AppResult<Ve
         .map_err(|_| AppError::msg("工作区状态不可用"))?;
     *guard = roots.clone();
     Ok(roots)
+}
+
+fn create_session_worktree(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    session: &Session,
+    workspace: &Workspace,
+) -> AppResult<Session> {
+    let created = worktree::create(workspace, &session.id, &state.worktrees_root)?;
+    match state.db.set_session_worktree(
+        &session.id,
+        &created.path,
+        &created.branch,
+        created.base.as_deref(),
+        &created.source,
+    ) {
+        Ok(updated) => {
+            if let Some(app) = app {
+                emit_event(
+                    app,
+                    AgentEvent::SessionUpdated {
+                        session: updated.clone(),
+                    },
+                );
+            }
+            Ok(updated)
+        }
+        Err(error) => {
+            let _ = worktree::remove(
+                &state.worktrees_root,
+                &created.source,
+                &created.path,
+                &created.branch,
+                created.base.as_deref(),
+            );
+            Err(error)
+        }
+    }
+}
+
+fn cleanup_session_worktree(state: &AppState, session: &Session) -> AppResult<Option<String>> {
+    let Some(path) = session.worktree_path.as_deref() else {
+        return Ok(None);
+    };
+    let branch = session.worktree_branch.as_deref().unwrap_or("");
+    let source = session.worktree_source.as_deref().unwrap_or("");
+    let removed = worktree::remove(
+        &state.worktrees_root,
+        source,
+        path,
+        branch,
+        session.worktree_base.as_deref(),
+    )?;
+    Ok(removed.kept_branch)
+}
+
+/// Rewrites attachment paths that were saved into the main workspace before a
+/// draft session created its worktree.
+fn rebase_attachments_for_worktree(
+    session: &Session,
+    attachments: &[MessageAttachment],
+) -> Vec<MessageAttachment> {
+    let Some(worktree_path) = session.worktree_path.as_deref() else {
+        return attachments.to_vec();
+    };
+    let Some(source) = session.worktree_source.as_deref() else {
+        return attachments.to_vec();
+    };
+    let source_dir = Path::new(source).join(".openwork").join("attachments");
+    let target_dir = Path::new(worktree_path).join(".openwork").join("attachments");
+    attachments
+        .iter()
+        .map(|attachment| {
+            let path = Path::new(&attachment.path);
+            if let Ok(relative) = path.strip_prefix(&source_dir) {
+                let target = target_dir.join(relative);
+                if target.is_file() {
+                    return MessageAttachment {
+                        mime: attachment.mime.clone(),
+                        path: target.to_string_lossy().to_string(),
+                    };
+                }
+            }
+            attachment.clone()
+        })
+        .collect()
+}
+
+fn workspace_dirs_for(
+    state: &AppState,
+    session_id: Option<&str>,
+) -> AppResult<WorkspaceDirs> {
+    if let Some(id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        if let Some(session) = state.db.get_session(id)? {
+            let roots = agent::session_workspace_roots(&state.db, &session)?;
+            return Ok(std::sync::Arc::new(std::sync::RwLock::new(roots)));
+        }
+    }
+    Ok(state.workspace.clone())
 }
 
 fn normalize_workspace_folders(raw_folders: &[String]) -> AppResult<Vec<String>> {
@@ -635,6 +735,7 @@ pub fn create_session(
     state: State<'_, AppState>,
     title: Option<String>,
     workspace_id: Option<String>,
+    worktree: Option<bool>,
 ) -> AppResult<Session> {
     let title = title
         .map(|value| value.trim().to_string())
@@ -643,14 +744,134 @@ pub fn create_session(
     let workspace_id = workspace_id
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    if let Some(id) = &workspace_id
-        && state.db.get_workspace(id)?.is_none()
-    {
-        return Err(AppError::msg("工作区不存在"));
+    let workspace = match &workspace_id {
+        Some(id) => Some(
+            state
+                .db
+                .get_workspace(id)?
+                .ok_or_else(|| AppError::msg("工作区不存在"))?,
+        ),
+        None => None,
+    };
+    if worktree.unwrap_or(false) && workspace.is_none() {
+        return Err(AppError::msg("请先选择工作区再使用独立工作树"));
     }
-    state
+    let session = state
         .db
-        .create_session(&truncate_chars(&title, 60), workspace_id.as_deref())
+        .create_session(&truncate_chars(&title, 60), workspace_id.as_deref())?;
+    if worktree.unwrap_or(false)
+        && let Some(workspace) = workspace.as_ref()
+    {
+        return match create_session_worktree(None, state.inner(), &session, workspace) {
+            Ok(updated) => Ok(updated),
+            Err(error) => {
+                let _ = state.db.delete_session(&session.id);
+                Err(error)
+            }
+        };
+    }
+    Ok(session)
+}
+
+#[tauri::command]
+pub fn enable_session_worktree(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<Session> {
+    if state.db.running_task_id(&session_id)?.is_some() {
+        return Err(AppError::msg("当前会话还有任务正在运行，请等待完成后再切换工作树"));
+    }
+    let session = state
+        .db
+        .get_session(&session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    if session.worktree_path.is_some() {
+        return Ok(session);
+    }
+    let workspace_id = session
+        .workspace_id
+        .as_deref()
+        .ok_or_else(|| AppError::msg("会话没有关联工作区"))?;
+    let workspace = state
+        .db
+        .get_workspace(workspace_id)?
+        .ok_or_else(|| AppError::msg("会话关联的工作区不存在"))?;
+    if !state.db.list_tasks(&session_id)?.is_empty() {
+        return Err(AppError::msg("会话已开始运行，请新建会话后再使用工作树"));
+    }
+    create_session_worktree(Some(&app), state.inner(), &session, &workspace)
+}
+
+#[tauri::command]
+pub fn remove_session_worktree(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<WorktreeRemoval> {
+    if state.db.running_task_id(&session_id)?.is_some() {
+        return Err(AppError::msg("当前会话还有任务正在运行，请等待完成后再移除工作树"));
+    }
+    let session = state
+        .db
+        .get_session(&session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    if session.worktree_path.is_none() {
+        return Ok(WorktreeRemoval {
+            session,
+            kept_branch: None,
+        });
+    }
+    let kept_branch = cleanup_session_worktree(state.inner(), &session)?;
+    let task_ids = state.db.task_ids_for_session(&session_id)?;
+    let updated = state.db.clear_session_worktree(&session_id)?;
+    state.db.delete_session_file_changes(&session_id)?;
+    snapshots::remove_task_snapshots(&state.snapshots_root, &task_ids);
+    emit_event(
+        &app,
+        AgentEvent::SessionUpdated {
+            session: updated.clone(),
+        },
+    );
+    if let Some(latest_id) = state.db.latest_task_id(&session_id)? {
+        emit_event(
+            &app,
+            AgentEvent::FileChangesUpdated {
+                session_id: session_id.clone(),
+                task_id: latest_id,
+                files: Vec::new(),
+            },
+        );
+    }
+    Ok(WorktreeRemoval {
+        session: updated,
+        kept_branch,
+    })
+}
+
+#[tauri::command]
+pub fn open_session_worktree(
+    state: State<'_, AppState>,
+    session_id: String,
+    target: String,
+) -> AppResult<()> {
+    let session = state
+        .db
+        .get_session(&session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let path = session
+        .worktree_path
+        .as_deref()
+        .ok_or_else(|| AppError::msg("会话未启用独立工作树"))?;
+    let dir = PathBuf::from(path);
+    if !dir.is_dir() {
+        return Err(AppError::msg("工作树目录不存在"));
+    }
+    match target.trim() {
+        "finder" => open_with_system(&dir, false),
+        "terminal" => open_in_terminal(&dir),
+        other => Err(AppError::msg(format!("不支持的打开方式：{other}"))),
+    }
 }
 
 #[tauri::command]
@@ -708,6 +929,24 @@ pub fn clear_history(state: State<'_, AppState>) -> AppResult<HistoryStats> {
     if state.db.has_running_task()? {
         return Err(AppError::msg("还有任务正在运行，请等待完成后再清理历史"));
     }
+    let sessions = state.db.list_sessions()?;
+    let worktree_sessions: Vec<&Session> = sessions
+        .iter()
+        .filter(|session| session.worktree_path.is_some())
+        .collect();
+    for session in &worktree_sessions {
+        if let Some(path) = session.worktree_path.as_deref()
+            && Path::new(path).exists()
+            && worktree::is_dirty(path).map_err(AppError::msg)?
+        {
+            return Err(AppError::msg(
+                "有会话的工作树还有未提交的修改，请先提交或清理后再清理历史",
+            ));
+        }
+    }
+    for session in &worktree_sessions {
+        cleanup_session_worktree(state.inner(), session)?;
+    }
     state.db.clear_history()?;
     snapshots::cleanup(&state.snapshots_root, &state.db);
     state.db.history_stats()
@@ -720,6 +959,11 @@ pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResu
         return Err(AppError::msg(
             "当前会话还有任务正在运行，请等待完成后再删除",
         ));
+    }
+    if let Some(session) = state.db.get_session(&session_id)?
+        && session.worktree_path.is_some()
+    {
+        cleanup_session_worktree(state.inner(), &session)?;
     }
     let task_ids = state.db.task_ids_for_session(&session_id)?;
     state.db.delete_session(&session_id)?;
@@ -802,6 +1046,115 @@ pub fn revert_file_change(
     revert_task_files(app, state, task_id, Some(vec![path]))
 }
 
+fn find_file_change_record(
+    state: &AppState,
+    task_id: &str,
+    path: &str,
+) -> AppResult<FileChangeRecord> {
+    state
+        .db
+        .file_change_records(task_id)?
+        .into_iter()
+        .find(|record| record.path == path)
+        .ok_or_else(|| AppError::msg("文件没有变更记录"))
+}
+
+fn emit_latest_file_changes(app: &AppHandle, state: &AppState, session_id: &str) -> AppResult<()> {
+    if let Some(latest_id) = state.db.latest_task_id(session_id)? {
+        emit_event(
+            app,
+            AgentEvent::FileChangesUpdated {
+                session_id: session_id.to_string(),
+                task_id: latest_id,
+                files: state.db.latest_file_changes(session_id)?,
+            },
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_file_change_diff(
+    state: State<'_, AppState>,
+    task_id: String,
+    path: String,
+) -> AppResult<FileChangeDiff> {
+    let task = state
+        .db
+        .get_task(&task_id)?
+        .ok_or_else(|| AppError::msg("任务不存在"))?;
+    let session = state
+        .db
+        .get_session(&task.session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let record = find_file_change_record(&state, &task_id, &path)?;
+    if !record.reversible() {
+        return Ok(FileChangeDiff {
+            path: record.path,
+            added: record.added,
+            removed: record.removed,
+            deleted: record.deleted,
+            reversible: false,
+            hunks: Vec::new(),
+        });
+    }
+    let roots = agent::session_workspace_roots(&state.db, &session)?;
+    let hunks = snapshots::diff_for(&record, &roots).map_err(AppError::msg)?;
+    Ok(FileChangeDiff {
+        path: record.path,
+        added: record.added,
+        removed: record.removed,
+        deleted: record.deleted,
+        reversible: true,
+        hunks,
+    })
+}
+
+#[tauri::command]
+pub fn revert_file_change_hunk(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    path: String,
+    hunk_id: String,
+) -> AppResult<Vec<FileChange>> {
+    let task = state
+        .db
+        .get_task(&task_id)?
+        .ok_or_else(|| AppError::msg("任务不存在"))?;
+    let session = state
+        .db
+        .get_session(&task.session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let record = find_file_change_record(&state, &task_id, &path)?;
+    let roots = agent::session_workspace_roots(&state.db, &session)?;
+    match snapshots::revert_hunk_on_disk(&record, &roots, &hunk_id).map_err(AppError::msg)? {
+        None => {
+            state.db.delete_file_change(&task_id, &path)?;
+        }
+        Some((added, removed)) => {
+            state.db.upsert_file_change(
+                &task_id,
+                &session.id,
+                &record.path,
+                added,
+                removed,
+                false,
+                record.baseline_exists,
+                record.snapshot_path.as_deref(),
+            )?;
+        }
+    }
+    emit_latest_file_changes(&app, &state, &session.id)?;
+    state.db.touch_session(&session.id)?;
+    Ok(state
+        .db
+        .file_change_records(&task_id)?
+        .iter()
+        .map(FileChangeRecord::to_change)
+        .collect())
+}
+
 #[tauri::command]
 pub async fn compress_session(
     app: AppHandle,
@@ -876,11 +1229,12 @@ pub(crate) fn prepare_session_run(
             "当前会话还有任务正在运行，请等待完成或处理审批",
         ));
     }
-    crate::attachments::validate_for_message(attachments)?;
     let existing = state
         .db
         .get_session(session_id)?
         .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let attachments = rebase_attachments_for_worktree(&existing, attachments);
+    crate::attachments::validate_for_message(&attachments)?;
     agent::session_workspace_roots(&state.db, &existing)?;
     let user_message = state.db.insert_message(NewMessage {
         session_id,
@@ -894,7 +1248,7 @@ pub(crate) fn prepare_session_run(
         attachments: if attachments.is_empty() {
             None
         } else {
-            Some(attachments)
+            Some(attachments.as_slice())
         },
     })?;
     let title_source = if content.is_empty() {
@@ -952,12 +1306,14 @@ fn attachment_display_name(attachment: Option<&MessageAttachment>) -> Option<Str
 pub fn import_chat_attachments(
     state: State<'_, AppState>,
     workspace_id: Option<String>,
+    session_id: Option<String>,
     paths: Vec<String>,
 ) -> AppResult<Vec<MessageAttachment>> {
     crate::attachments::import_paths(
         &state.db,
         &state.attachments_root,
         workspace_id.as_deref(),
+        session_id.as_deref(),
         &paths,
     )
 }
@@ -966,6 +1322,7 @@ pub fn import_chat_attachments(
 pub fn save_chat_attachment(
     state: State<'_, AppState>,
     workspace_id: Option<String>,
+    session_id: Option<String>,
     filename: String,
     data_base64: String,
     mime: Option<String>,
@@ -974,6 +1331,7 @@ pub fn save_chat_attachment(
         &state.db,
         &state.attachments_root,
         workspace_id.as_deref(),
+        session_id.as_deref(),
         &filename,
         &data_base64,
         mime.as_deref(),
@@ -2554,6 +2912,17 @@ pub fn update_workspace(
         return Err(AppError::msg("工作区名称不能为空"));
     }
     let folders = normalize_workspace_folders(&input.folders)?;
+    let mut existing_folders = existing.folders.clone();
+    let mut next_folders = folders.clone();
+    existing_folders.sort();
+    next_folders.sort();
+    if existing_folders != next_folders
+        && state.db.workspace_worktree_session_count(&existing.id)? > 0
+    {
+        return Err(AppError::msg(
+            "该工作区有会话正在使用独立工作树，请先移除工作树后再修改文件夹",
+        ));
+    }
     let icon = input
         .icon
         .as_deref()
@@ -2598,6 +2967,11 @@ pub fn delete_workspace(state: State<'_, AppState>, workspace_id: String) -> App
         .db
         .get_workspace(&workspace_id)?
         .ok_or_else(|| AppError::msg("工作区不存在"))?;
+    if state.db.workspace_worktree_session_count(&workspace.id)? > 0 {
+        return Err(AppError::msg(
+            "该工作区有会话正在使用独立工作树，请先移除工作树后再删除工作区",
+        ));
+    }
     let active_id = state.db.get_setting(KEY_ACTIVE_WORKSPACE)?;
     let was_active = active_id.as_deref() == Some(workspace.id.as_str());
     state.db.delete_workspace(&workspace.id)?;
@@ -2662,12 +3036,13 @@ fn find_git_root(folders: &[String]) -> Option<PathBuf> {
     None
 }
 
-fn git_branch_info(folders: &[String]) -> AppResult<GitBranchInfo> {
+fn git_branch_info(folders: &[String], worktree_supported: bool) -> AppResult<GitBranchInfo> {
     let Some(root) = find_git_root(folders) else {
         return Ok(GitBranchInfo {
             is_repo: false,
             current: None,
             branches: Vec::new(),
+            worktree_supported: false,
         });
     };
     let run_git = |args: &[&str]| -> AppResult<std::process::Output> {
@@ -2708,6 +3083,7 @@ fn git_branch_info(folders: &[String]) -> AppResult<GitBranchInfo> {
         is_repo: true,
         current,
         branches,
+        worktree_supported,
     })
 }
 
@@ -2717,7 +3093,8 @@ pub fn git_repo_info(state: State<'_, AppState>, workspace_id: String) -> AppRes
         .db
         .get_workspace(&workspace_id)?
         .ok_or_else(|| AppError::msg("工作区不存在"))?;
-    git_branch_info(&workspace.folders)
+    let supported = worktree::supports_workspace(&workspace);
+    git_branch_info(&workspace.folders, supported)
 }
 
 #[tauri::command]
@@ -2747,7 +3124,8 @@ pub fn git_checkout_branch(
         let detail = stderr.lines().next().unwrap_or("未知错误");
         return Err(AppError::msg(format!("切换分支失败：{detail}")));
     }
-    git_branch_info(&workspace.folders)
+    let supported = worktree::supports_workspace(&workspace);
+    git_branch_info(&workspace.folders, supported)
 }
 
 #[tauri::command]
@@ -3108,13 +3486,20 @@ fn create_file_impl(
 pub fn list_workspace_dir(
     state: State<'_, AppState>,
     path: Option<String>,
+    session_id: Option<String>,
 ) -> AppResult<WorkspaceListing> {
-    list_dir_impl(&state.workspace, &path.unwrap_or_default())
+    let workspace = workspace_dirs_for(&state, session_id.as_deref())?;
+    list_dir_impl(&workspace, &path.unwrap_or_default())
 }
 
 #[tauri::command]
-pub fn read_workspace_file(state: State<'_, AppState>, path: String) -> AppResult<WorkspaceFile> {
-    read_file_impl(&state.workspace, &path)
+pub fn read_workspace_file(
+    state: State<'_, AppState>,
+    path: String,
+    session_id: Option<String>,
+) -> AppResult<WorkspaceFile> {
+    let workspace = workspace_dirs_for(&state, session_id.as_deref())?;
+    read_file_impl(&workspace, &path)
 }
 
 #[tauri::command]
@@ -3122,29 +3507,35 @@ pub fn write_workspace_file(
     state: State<'_, AppState>,
     path: String,
     content: String,
+    session_id: Option<String>,
 ) -> AppResult<WorkspaceWriteResult> {
-    write_file_impl(&state.workspace, &path, &content)
+    let workspace = workspace_dirs_for(&state, session_id.as_deref())?;
+    write_file_impl(&workspace, &path, &content)
 }
 
 #[tauri::command]
 pub fn create_workspace_file(
     state: State<'_, AppState>,
     path: String,
+    session_id: Option<String>,
 ) -> AppResult<WorkspaceWriteResult> {
-    create_file_impl(&state.workspace, &path)
+    let workspace = workspace_dirs_for(&state, session_id.as_deref())?;
+    create_file_impl(&workspace, &path)
 }
 
 #[tauri::command]
 pub fn create_workspace_dir(
     state: State<'_, AppState>,
     path: String,
+    session_id: Option<String>,
 ) -> AppResult<WorkspaceWriteResult> {
     let normalized = path.trim().trim_end_matches('/');
     if normalized.is_empty() {
         return Err(AppError::msg("请填写文件夹名称"));
     }
+    let workspace = workspace_dirs_for(&state, session_id.as_deref())?;
     let (target, relative) =
-        mcp::resolve_for_write(&state.workspace, normalized).map_err(AppError::msg)?;
+        mcp::resolve_for_write(&workspace, normalized).map_err(AppError::msg)?;
     if target.exists() {
         return Err(AppError::msg(format!("文件夹已存在：{relative}")));
     }
@@ -3160,12 +3551,14 @@ pub fn rename_workspace_file(
     state: State<'_, AppState>,
     path: String,
     new_name: String,
+    session_id: Option<String>,
 ) -> AppResult<WorkspaceWriteResult> {
     let name = new_name.trim();
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err(AppError::msg("请输入有效的名称"));
     }
-    let (target, _) = mcp::resolve_existing(&state.workspace, &path).map_err(AppError::msg)?;
+    let workspace = workspace_dirs_for(&state, session_id.as_deref())?;
+    let (target, _) = mcp::resolve_existing(&workspace, &path).map_err(AppError::msg)?;
     let parent = target
         .parent()
         .ok_or_else(|| AppError::msg("无法定位所在目录"))?;
@@ -3186,8 +3579,13 @@ pub fn rename_workspace_file(
 }
 
 #[tauri::command]
-pub fn delete_workspace_file(state: State<'_, AppState>, path: String) -> AppResult<()> {
-    let (target, _) = mcp::resolve_existing(&state.workspace, &path).map_err(AppError::msg)?;
+pub fn delete_workspace_file(
+    state: State<'_, AppState>,
+    path: String,
+    session_id: Option<String>,
+) -> AppResult<()> {
+    let workspace = workspace_dirs_for(&state, session_id.as_deref())?;
+    let (target, _) = mcp::resolve_existing(&workspace, &path).map_err(AppError::msg)?;
     if target.is_dir() {
         std::fs::remove_dir_all(&target)?;
     } else {
@@ -3257,6 +3655,7 @@ pub fn search_workspace_files(
     query: String,
     workspace_id: Option<String>,
     limit: Option<usize>,
+    session_id: Option<String>,
 ) -> AppResult<Vec<WorkspaceEntry>> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
@@ -3270,7 +3669,10 @@ pub fn search_workspace_files(
                 .ok_or_else(|| AppError::msg("工作区不存在"))?;
             build_workspace_roots(&workspace.folders)
         }
-        None => mcp::load_roots(&state.workspace).map_err(AppError::msg)?,
+        None => {
+            let workspace = workspace_dirs_for(&state, session_id.as_deref())?;
+            mcp::load_roots(&workspace).map_err(AppError::msg)?
+        }
     };
     if roots.is_empty() {
         return Ok(Vec::new());
@@ -3297,8 +3699,13 @@ pub fn search_workspace_files(
 }
 
 #[tauri::command]
-pub fn workspace_file_abs_path(state: State<'_, AppState>, path: String) -> AppResult<String> {
-    let (target, _) = mcp::resolve_existing(&state.workspace, &path).map_err(AppError::msg)?;
+pub fn workspace_file_abs_path(
+    state: State<'_, AppState>,
+    path: String,
+    session_id: Option<String>,
+) -> AppResult<String> {
+    let workspace = workspace_dirs_for(&state, session_id.as_deref())?;
+    let (target, _) = mcp::resolve_existing(&workspace, &path).map_err(AppError::msg)?;
     Ok(target.to_string_lossy().to_string())
 }
 
@@ -3307,8 +3714,10 @@ pub fn open_workspace_file(
     state: State<'_, AppState>,
     path: String,
     reveal: Option<bool>,
+    session_id: Option<String>,
 ) -> AppResult<()> {
-    let (target, _) = mcp::resolve_existing(&state.workspace, &path).map_err(AppError::msg)?;
+    let workspace = workspace_dirs_for(&state, session_id.as_deref())?;
+    let (target, _) = mcp::resolve_existing(&workspace, &path).map_err(AppError::msg)?;
     let reveal = reveal.unwrap_or(false);
     if !target.is_file() && !(reveal && target.is_dir()) {
         return Err(AppError::msg("目标不是文件"));

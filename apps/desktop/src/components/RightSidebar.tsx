@@ -35,6 +35,7 @@ export function RightSidebar({
   const closeTool = useAppStore((state) => state.closeRightPanelTab);
   const setOpen = useAppStore((state) => state.setRightPanelOpen);
   const workspaceId = useAppStore((state) => state.bootstrap?.activeWorkspaceId ?? null);
+  const activeSessionId = useAppStore((state) => state.activeSessionId);
   const files = useRef<FilesPanelHandle>(null);
   const menu = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -250,7 +251,7 @@ export function RightSidebar({
         )}
         {tabs.includes("terminal") && (
           <div className={cn("absolute inset-0 flex flex-col", tab !== "terminal" && "hidden")}>
-            <TerminalPanel workspaceId={workspaceId} />
+            <TerminalPanel workspaceId={workspaceId} sessionId={activeSessionId} />
           </div>
         )}
         {tabs.includes("processes") && (

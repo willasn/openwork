@@ -130,7 +130,23 @@ fn normalize_cwd(cwd: PathBuf) -> PathBuf {
     cwd
 }
 
-fn resolve_cwd(state: &AppState, workspace_id: Option<&str>) -> PathBuf {
+fn resolve_cwd(
+    state: &AppState,
+    workspace_id: Option<&str>,
+    session_id: Option<&str>,
+) -> AppResult<PathBuf> {
+    if let Some(id) = session_id.map(str::trim).filter(|id| !id.is_empty())
+        && let Some(session) = state.db.get_session(id)?
+        && session.worktree_path.is_some()
+    {
+        let roots = crate::agent::session_workspace_roots(&state.db, &session)?;
+        if let Some(root) = roots.first()
+            && root.path.is_dir()
+        {
+            return Ok(root.path.clone());
+        }
+        return Err(AppError::msg("工作树目录不可用，请移除工作树后重试"));
+    }
     let workspace_folders = workspace_id
         .and_then(|id| state.db.get_workspace(id).ok().flatten())
         .map(|workspace| workspace.folders)
@@ -138,20 +154,20 @@ fn resolve_cwd(state: &AppState, workspace_id: Option<&str>) -> PathBuf {
     for folder in workspace_folders {
         if let Ok(canonical) = PathBuf::from(folder).canonicalize() {
             if canonical.is_dir() {
-                return canonical;
+                return Ok(canonical);
             }
         }
     }
     if let Ok(roots) = state.workspace.read() {
         if let Some(root) = roots.first() {
             if root.path.is_dir() {
-                return root.path.clone();
+                return Ok(root.path.clone());
             }
         }
     }
-    home_dir()
+    Ok(home_dir()
         .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from(".")))
 }
 
 fn build_shell_command(shell: &str, cwd: &Path) -> CommandBuilder {
@@ -306,10 +322,11 @@ pub fn terminal_create(
     app: AppHandle,
     state: State<'_, AppState>,
     workspace_id: Option<String>,
+    session_id: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> AppResult<TerminalInfo> {
-    let cwd = resolve_cwd(&state, workspace_id.as_deref());
+    let cwd = resolve_cwd(&state, workspace_id.as_deref(), session_id.as_deref())?;
     state
         .terminals
         .create(&app, cwd, cols.unwrap_or(80), rows.unwrap_or(24))

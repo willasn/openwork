@@ -24,6 +24,7 @@
 - 会话 / 消息 / 任务 / 步骤 / 产物 / 审计 SQLite 持久化，消息全文搜索与中断任务恢复
 - 产物面板：内置预览 Markdown / 文本 / CSV 表格 / 图片 / HTML / PDF / Word / Excel / PPT，支持系统程序打开、定位与还原到生成前
 - 会话导出：导出 Markdown、HTML（可打印为 PDF）或复制为 Markdown
+- 独立 Git 工作树：单文件夹 Git 仓库工作区可让会话在独立工作树与分支中运行，工作树菜单支持打开目录、打开终端与移除；文件面板、终端与修改还原自动跟随当前会话工作树
 - 三栏工作台：会话侧栏、Markdown 对话区、任务 / 产物 / 记录侧栏、设置与审批弹窗
 
 完整功能清单、验证记录、已知缺口与下一步见 [PROGRESS.md](./PROGRESS.md)。
@@ -42,7 +43,7 @@ pnpm desktop:dev
 ## 测试与构建
 
 ```bash
-pnpm desktop:test      # Rust 单元 + Agent 端到端测试（51 项，另有 1 项需真实 MCP 的忽略用例）
+pnpm desktop:test      # Rust 单元 + Agent 端到端测试（145 项，另有 1 项需真实 MCP 的忽略用例）
 pnpm desktop:check     # TypeScript 检查 + Vite 构建
 pnpm desktop:build     # Tauri release 打包（macOS 生成 OpenWork.app）
 ```
