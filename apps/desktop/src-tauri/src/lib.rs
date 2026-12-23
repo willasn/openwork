@@ -1,4 +1,6 @@
 mod agent;
+mod attachments;
+mod automations;
 mod browser;
 mod commands;
 mod computer;
@@ -12,12 +14,15 @@ mod mcp_manager;
 mod models;
 mod notify;
 mod permissions;
+mod preview;
 mod process;
 mod rules;
 mod runtime;
+mod secrets;
 mod skills;
 mod snapshots;
 mod state;
+mod sync_merge;
 mod terminal;
 mod webfetch;
 mod websearch;
@@ -44,13 +49,72 @@ fn is_headless() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "windows")]
+fn set_caption_colors(window: &tauri::WebviewWindow, dark: bool) {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attribute: u32,
+            value: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+    // COLORREF 为 0x00BBGGRR，与前端画布 / 正文色保持一致
+    let (caption, text): (u32, u32) = if dark {
+        (0x0013_0F0D, 0x00F2_ECE9)
+    } else {
+        (0x00F8_F5F4, 0x001B_1614)
+    };
+    if let Ok(hwnd) = window.hwnd() {
+        let hwnd = hwnd.0 as isize;
+        unsafe {
+            DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const u32 as _, 4);
+            DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &text as *const u32 as _, 4);
+        }
+    }
+}
+
+pub(crate) fn apply_window_theme(window: &tauri::WebviewWindow, dark: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window.set_theme(Some(if dark {
+            tauri::Theme::Dark
+        } else {
+            tauri::Theme::Light
+        }));
+        set_caption_colors(window, dark);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (window, dark);
+}
+
 fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
+    let saved_theme = app
+        .state::<AppState>()
+        .db
+        .get_setting(crate::models::KEY_THEME)
+        .ok()
+        .flatten();
+    let preferred = match saved_theme.as_deref() {
+        Some("dark") => Some(tauri::Theme::Dark),
+        Some("light") => Some(tauri::Theme::Light),
+        _ => None,
+    };
+
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("OpenWork")
         .inner_size(1320.0, 840.0)
         .min_inner_size(1040.0, 680.0)
-        .center()
-        .background_color(tauri::window::Color(244, 242, 237, 255));
+        .center();
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.theme(preferred);
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -59,7 +123,18 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
             .hidden_title(true);
     }
 
-    builder.build()?;
+    let window = builder.build()?;
+    let dark = match preferred {
+        Some(tauri::Theme::Dark) => true,
+        Some(tauri::Theme::Light) => false,
+        _ => matches!(window.theme(), Ok(tauri::Theme::Dark)),
+    };
+    let _ = window.set_background_color(Some(if dark {
+        tauri::window::Color(13, 15, 19, 255)
+    } else {
+        tauri::window::Color(244, 245, 248, 255)
+    }));
+    apply_window_theme(&window, dark);
     Ok(())
 }
 
@@ -80,6 +155,8 @@ fn init_state(app: &tauri::AppHandle) -> AppResult<AppState> {
     snapshots::cleanup(&snapshots_root, &db);
     let screenshots_root = app_dir.join("screenshots");
     std::fs::create_dir_all(&screenshots_root)?;
+    let attachments_root = app_dir.join("attachments");
+    std::fs::create_dir_all(&attachments_root)?;
     let config = ConfigStore::open(&app_dir)?;
     config.migrate_from_db(&db)?;
     let permissions = crate::permissions::PermissionStore::open(&app_dir)?;
@@ -140,9 +217,13 @@ fn init_state(app: &tauri::AppHandle) -> AppResult<AppState> {
         memory_root,
         snapshots_root,
         screenshots_root,
+        attachments_root,
         approvals: Arc::new(Mutex::new(HashMap::new())),
         cancels: Arc::new(Mutex::new(HashMap::new())),
         steers: Arc::new(Mutex::new(HashMap::new())),
+        unattended: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        aborts: Arc::new(Mutex::new(HashMap::new())),
+        automation_runs: Arc::new(Mutex::new(std::collections::HashSet::new())),
         terminals: TerminalManager::default(),
         processes,
         permissions,
@@ -157,8 +238,11 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             let state = init_state(app.handle())?;
+            let scheduler_state = state.clone();
             app.manage(state);
             crate::notify::install(app.handle());
+            commands::spawn_remote_check_loop(app.handle().clone(), scheduler_state.clone());
+            automations::spawn_scheduler(app.handle().clone(), scheduler_state);
             if headless {
                 #[cfg(target_os = "macos")]
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -182,6 +266,8 @@ pub fn run() {
             commands::get_bootstrap,
             commands::list_automations,
             commands::save_automation,
+            commands::set_automation_enabled,
+            commands::run_automation_now,
             commands::delete_automation,
             commands::list_sessions,
             commands::create_session,
@@ -195,6 +281,12 @@ pub fn run() {
             commands::revert_task_files,
             commands::revert_file_change,
             commands::send_message,
+            commands::regenerate_message,
+            commands::edit_message,
+            commands::branch_session,
+            commands::import_chat_attachments,
+            commands::save_chat_attachment,
+            commands::preview_attachment,
             commands::steer_message,
             commands::cancel_task,
             commands::resume_task,
@@ -202,7 +294,9 @@ pub fn run() {
             commands::get_permissions,
             commands::save_permissions,
             commands::save_settings,
+            commands::set_window_theme,
             runtime::get_runtime_environment,
+            runtime::install_office_libraries,
             commands::list_mcp_servers,
             commands::save_mcp_server,
             commands::delete_mcp_server,
@@ -227,8 +321,12 @@ pub fn run() {
             commands::verify_model_provider,
             commands::set_approval_mode,
             commands::get_git_sync_config,
+            commands::set_git_auto_sync,
             commands::test_git_sync,
             commands::sync_git_config,
+            commands::get_config_files,
+            commands::save_config_file,
+            commands::open_config_dir,
             commands::create_workspace,
             commands::update_workspace,
             commands::set_workspace_pinned,
@@ -240,6 +338,8 @@ pub fn run() {
             commands::open_external,
             commands::open_artifact,
             commands::reveal_artifact,
+            commands::preview_artifact,
+            commands::write_export_file,
             commands::list_workspace_dir,
             commands::read_workspace_file,
             commands::write_workspace_file,
@@ -260,6 +360,7 @@ pub fn run() {
             terminal::clipboard_read,
             terminal::clipboard_write,
             browser::browser_open,
+            browser::browser_state,
             browser::browser_set_bounds,
             browser::browser_history,
             browser::browser_close,

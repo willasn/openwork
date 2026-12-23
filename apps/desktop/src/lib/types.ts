@@ -138,6 +138,15 @@ export interface OpenAiToolCall {
   };
 }
 
+export interface MessageAttachment {
+  mime: string;
+  path: string;
+}
+
+export interface PendingAttachment extends MessageAttachment {
+  previewUrl?: string | null;
+}
+
 export interface Message {
   seq: number;
   id: string;
@@ -149,7 +158,7 @@ export interface Message {
   toolCalls?: OpenAiToolCall[] | null;
   toolCallId?: string | null;
   name?: string | null;
-  attachments?: { mime: string; path: string }[] | null;
+  attachments?: MessageAttachment[] | null;
   createdAt: string;
 }
 
@@ -202,6 +211,26 @@ export interface Artifact {
   size: number;
   mime: string;
   createdAt: string;
+}
+
+export interface PreviewSheet {
+  name: string;
+  rows: string[][];
+  totalRows: number;
+  totalCols: number;
+}
+
+export interface ArtifactPreview {
+  artifact: Artifact;
+  exists: boolean;
+  kind: string;
+  text: string | null;
+  dataUrl: string | null;
+  sheets: PreviewSheet[] | null;
+  truncated: boolean;
+  size: number;
+  modifiedAt: string | null;
+  canRevert: boolean;
 }
 
 export interface AuditEntry {
@@ -298,6 +327,7 @@ export interface GitSyncConfigView {
   branch: string;
   hasPassword: boolean;
   passwordHint?: string | null;
+  autoSync: boolean;
 }
 
 export interface GitSyncInput {
@@ -320,6 +350,23 @@ export interface GitSyncResult {
   branch: string;
   files: number;
   commit: string;
+}
+
+export interface GitAutoSyncEvent {
+  ok: boolean;
+  message: string;
+  fullName?: string | null;
+  branch?: string | null;
+  files?: number | null;
+  commit?: string | null;
+}
+
+export type ConfigFileName = "models" | "mcp" | "skills";
+
+export interface ConfigFilesView {
+  models: string;
+  mcp: string;
+  skills: string;
 }
 
 export type ApprovalMode = "ask" | "auto" | "full";
@@ -494,6 +541,7 @@ export interface FileChange {
 export interface QueuedMessage {
   id: string;
   content: string;
+  attachments?: MessageAttachment[];
 }
 
 export interface SendMessageResult {
@@ -641,4 +689,8 @@ export interface BrowserBounds {
   y: number;
   width: number;
   height: number;
+}
+
+export interface BrowserState {
+  url: string;
 }

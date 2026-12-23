@@ -44,6 +44,10 @@ calamine = "0.40.0"
 xcap = "0.10.2"
 enigo = "0.6.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+chrono-tz = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [profile.release]
 codegen-units = 1

@@ -129,6 +129,12 @@ pub struct GitSyncFile {
     pub repo: String,
     #[serde(default = "default_sync_branch")]
     pub branch: String,
+    #[serde(default)]
+    pub auto_sync: bool,
+    #[serde(default)]
+    pub last_sync_commit: String,
+    #[serde(default)]
+    pub last_sync_digest: String,
 }
 
 impl Default for GitSyncFile {
@@ -140,14 +146,27 @@ impl Default for GitSyncFile {
             email: String::new(),
             repo: String::new(),
             branch: default_sync_branch(),
+            auto_sync: false,
+            last_sync_commit: String::new(),
+            last_sync_digest: String::new(),
         }
     }
 }
 
-fn pretty_json_bytes<T: Serialize>(value: &T) -> AppResult<Vec<u8>> {
+fn pretty_json_text<T: Serialize>(value: &T) -> AppResult<String> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
-    Ok(text.into_bytes())
+    Ok(text)
+}
+
+fn write_text_file(path: &Path, text: &str) -> AppResult<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -169,6 +188,10 @@ impl ConfigStore {
         self.dir.join(file)
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn with_lock<T>(&self, f: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
         let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         f()
@@ -183,21 +206,21 @@ impl ConfigStore {
         if raw.trim().is_empty() {
             return Ok(T::default());
         }
-        serde_json::from_str(&raw)
+        let mut value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|error| AppError::msg(format!("{file} 解析失败：{error}")))?;
+        crate::secrets::transform_config_value(file, &mut value, false);
+        serde_json::from_value(value)
             .map_err(|error| AppError::msg(format!("{file} 解析失败：{error}")))
     }
 
     fn write_file<T: Serialize>(&self, file: &str, value: &T) -> AppResult<()> {
-        let path = self.path(file);
-        let mut text = serde_json::to_string_pretty(value)?;
-        text.push('\n');
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        if let Err(error) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(error.into());
-        }
-        Ok(())
+        let mut value = serde_json::to_value(value)?;
+        crate::secrets::transform_config_value(file, &mut value, true);
+        write_text_file(&self.path(file), &pretty_json_text(&value)?)
+    }
+
+    fn write_text(&self, file: &str, text: &str) -> AppResult<()> {
+        write_text_file(&self.path(file), text)
     }
 
     /// Writes config files from legacy SQLite data when they do not exist yet.
@@ -476,14 +499,18 @@ impl ConfigStore {
 
     // ---------- git sync config ----------
 
-    pub fn git_sync_config(&self) -> AppResult<GitSyncConfig> {
+    fn read_git_sync_file(&self) -> AppResult<GitSyncFile> {
         // 兼容旧版 GitHub 同步配置。
         let file_name = if self.path(GIT_SYNC_FILE).exists() {
             GIT_SYNC_FILE
         } else {
             LEGACY_GITHUB_FILE
         };
-        let file = self.read_file::<GitSyncFile>(file_name)?;
+        self.read_file::<GitSyncFile>(file_name)
+    }
+
+    pub fn git_sync_config(&self) -> AppResult<GitSyncConfig> {
+        let file = self.read_git_sync_file()?;
         Ok(GitSyncConfig {
             username: file.username,
             password: file.password,
@@ -494,6 +521,9 @@ impl ConfigStore {
             } else {
                 file.branch
             },
+            auto_sync: file.auto_sync,
+            last_sync_commit: file.last_sync_commit,
+            last_sync_digest: file.last_sync_digest,
         })
     }
 
@@ -510,22 +540,239 @@ impl ConfigStore {
                 } else {
                     config.branch.clone()
                 },
+                auto_sync: config.auto_sync,
+                last_sync_commit: config.last_sync_commit.clone(),
+                last_sync_digest: config.last_sync_digest.clone(),
             };
+            self.write_file(GIT_SYNC_FILE, &file)
+        })
+    }
+
+    pub fn update_git_sync_state(&self, commit: &str, digest: &str) -> AppResult<()> {
+        self.with_lock(|| {
+            let mut file = self.read_git_sync_file()?;
+            file.last_sync_commit = commit.to_string();
+            file.last_sync_digest = digest.to_string();
             self.write_file(GIT_SYNC_FILE, &file)
         })
     }
 
     /// Serializes the model, MCP and skill preference files for Git sync.
     pub fn export_sync_files(&self) -> AppResult<Vec<(String, Vec<u8>)>> {
-        let models = self.read_file::<ModelsFile>(MODELS_FILE)?;
-        let mcp = self.read_file::<McpFile>(MCP_FILE)?;
-        let skills = self.read_file::<SkillsFile>(SKILLS_FILE)?;
+        let models = self.sealed_file_bytes(MODELS_FILE, &ModelsFile::default())?;
+        let mcp = self.sealed_file_bytes(MCP_FILE, &McpFile::default())?;
+        let skills = self.sealed_file_bytes(SKILLS_FILE, &SkillsFile::default())?;
         Ok(vec![
-            ("models.json".to_string(), pretty_json_bytes(&models)?),
-            ("mcp.json".to_string(), pretty_json_bytes(&mcp)?),
-            ("skills.json".to_string(), pretty_json_bytes(&skills)?),
+            ("models.json".to_string(), models),
+            ("mcp.json".to_string(), mcp),
+            ("skills.json".to_string(), skills),
         ])
     }
+
+    fn sealed_file_bytes<T: Serialize + Default>(
+        &self,
+        file: &str,
+        fallback: &T,
+    ) -> AppResult<Vec<u8>> {
+        let path = self.path(file);
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path)?;
+            if !raw.trim().is_empty() {
+                return Ok(raw.into_bytes());
+            }
+        }
+        Ok(pretty_json_text(fallback)?.into_bytes())
+    }
+
+    /// Validates and writes the config JSON files contained in a remote sync snapshot.
+    pub fn apply_sync_config_files(&self, files: &[(String, Vec<u8>)]) -> AppResult<()> {
+        let mut pending: Vec<(&'static str, String)> = Vec::new();
+        for (remote_name, file_name) in [
+            ("models.json", MODELS_FILE),
+            ("mcp.json", MCP_FILE),
+            ("skills.json", SKILLS_FILE),
+        ] {
+            let Some((_, bytes)) = files.iter().find(|(path, _)| path == remote_name) else {
+                continue;
+            };
+            let raw = String::from_utf8(bytes.clone())
+                .map_err(|_| AppError::msg(format!("{remote_name} 不是有效的 UTF-8 文本")))?;
+            let text = format!("{}\n", raw.trim_end());
+            match file_name {
+                MODELS_FILE => {
+                    let parsed: ModelsFile = parse_config_text(MODELS_FILE, &text)?;
+                    validate_models_file(&parsed)?;
+                    let mut value: serde_json::Value = serde_json::from_str(&text)
+                        .map_err(|error| AppError::msg(format!("{remote_name} 解析失败：{error}")))?;
+                    crate::secrets::transform_config_value(file_name, &mut value, true);
+                    pending.push((file_name, pretty_json_text(&value)?));
+                    continue;
+                }
+                MCP_FILE => {
+                    let parsed: McpFile = parse_config_text(MCP_FILE, &text)?;
+                    validate_mcp_file(&parsed)?;
+                    let mut value: serde_json::Value = serde_json::from_str(&text)
+                        .map_err(|error| AppError::msg(format!("{remote_name} 解析失败：{error}")))?;
+                    crate::secrets::transform_config_value(file_name, &mut value, true);
+                    pending.push((file_name, pretty_json_text(&value)?));
+                    continue;
+                }
+                _ => {
+                    let _: SkillsFile = parse_config_text(SKILLS_FILE, &text)?;
+                }
+            }
+            pending.push((file_name, text));
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        self.with_lock(|| {
+            for (file_name, text) in &pending {
+                self.write_text(file_name, text)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Returns the raw JSON text of the three editable config files.
+    pub fn raw_config_files(&self) -> AppResult<ConfigFilesView> {
+        Ok(ConfigFilesView {
+            models: self.raw_text(MODELS_FILE, &ModelsFile::default())?,
+            mcp: self.raw_text(MCP_FILE, &McpFile::default())?,
+            skills: self.raw_text(SKILLS_FILE, &SkillsFile::default())?,
+        })
+    }
+
+    fn raw_text<T: Serialize + Default>(&self, file: &str, fallback: &T) -> AppResult<String> {
+        let path = self.path(file);
+        let mut value: serde_json::Value = if path.exists() {
+            let raw = std::fs::read_to_string(&path)?;
+            if !raw.trim().is_empty() {
+                serde_json::from_str(&raw)
+                    .map_err(|error| AppError::msg(format!("{file} 解析失败：{error}")))?
+            } else {
+                serde_json::to_value(fallback)?
+            }
+        } else {
+            serde_json::to_value(fallback)?
+        };
+        crate::secrets::transform_config_value(file, &mut value, false);
+        pretty_json_text(&value)
+    }
+
+    /// Validates and writes one of the editable config files.
+    pub fn write_raw_config_file(&self, name: &str, content: &str) -> AppResult<()> {
+        let text = format!("{}\n", content.trim_end());
+        match name {
+            "models" => {
+                let file: ModelsFile = parse_config_text(MODELS_FILE, &text)?;
+                validate_models_file(&file)?;
+                let mut value: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|error| AppError::msg(format!("{MODELS_FILE} 解析失败：{error}")))?;
+                crate::secrets::transform_config_value(MODELS_FILE, &mut value, true);
+                let output = pretty_json_text(&value)?;
+                self.with_lock(|| self.write_text(MODELS_FILE, &output))
+            }
+            "mcp" => {
+                let file: McpFile = parse_config_text(MCP_FILE, &text)?;
+                validate_mcp_file(&file)?;
+                let mut value: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|error| AppError::msg(format!("{MCP_FILE} 解析失败：{error}")))?;
+                crate::secrets::transform_config_value(MCP_FILE, &mut value, true);
+                let output = pretty_json_text(&value)?;
+                self.with_lock(|| self.write_text(MCP_FILE, &output))
+            }
+            "skills" => {
+                let _: SkillsFile = parse_config_text(SKILLS_FILE, &text)?;
+                self.with_lock(|| self.write_text(SKILLS_FILE, &text))
+            }
+            _ => Err(AppError::msg("未知的配置文件")),
+        }
+    }
+}
+
+fn parse_config_text<T: DeserializeOwned>(file: &str, text: &str) -> AppResult<T> {
+    serde_json::from_str(text).map_err(|error| AppError::msg(format!("{file} 解析失败：{error}")))
+}
+
+fn validate_models_file(file: &ModelsFile) -> AppResult<()> {
+    let mut seen = HashSet::new();
+    for provider in &file.providers {
+        let id = provider.id.trim();
+        if id.is_empty() {
+            return Err(AppError::msg("模型配置缺少 id"));
+        }
+        if !seen.insert(id) {
+            return Err(AppError::msg(format!("模型配置 id 重复：{id}")));
+        }
+        if !matches!(
+            provider.api_type.as_str(),
+            API_TYPE_CHAT | API_TYPE_RESPONSES | API_TYPE_ANTHROPIC
+        ) {
+            return Err(AppError::msg(format!(
+                "模型配置 {id} 的 apiType 不受支持：{}",
+                provider.api_type
+            )));
+        }
+        let parsed = reqwest::Url::parse(provider.base_url.trim()).ok();
+        if !matches!(parsed.as_ref().map(|url| url.scheme()), Some("http" | "https"))
+            || parsed.as_ref().and_then(|url| url.host_str()).is_none()
+        {
+            return Err(AppError::msg(format!(
+                "模型配置 {id} 的 baseUrl 格式不正确"
+            )));
+        }
+        let mut model_ids = HashSet::new();
+        for model_id in &provider.model_ids {
+            let trimmed = model_id.trim();
+            if trimmed.is_empty() || !model_ids.insert(trimmed) {
+                return Err(AppError::msg(format!(
+                    "模型配置 {id} 的 modelIds 不能为空或重复"
+                )));
+            }
+        }
+        if model_ids.is_empty() {
+            return Err(AppError::msg(format!("模型配置 {id} 至少需要一个 Model ID")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mcp_file(file: &McpFile) -> AppResult<()> {
+    let mut seen = HashSet::new();
+    for server in &file.servers {
+        let id = server.id.trim();
+        if id.is_empty() {
+            return Err(AppError::msg("MCP 服务缺少 id"));
+        }
+        if !seen.insert(id) {
+            return Err(AppError::msg(format!("MCP 服务 id 重复：{id}")));
+        }
+        if server.name.trim().is_empty() {
+            return Err(AppError::msg(format!("MCP 服务 {id} 缺少名称")));
+        }
+        match server.transport.trim() {
+            MCP_TRANSPORT_STDIO => {
+                if server.command.trim().is_empty() {
+                    return Err(AppError::msg(format!("MCP 服务 {id} 缺少启动命令")));
+                }
+            }
+            MCP_TRANSPORT_HTTP => {
+                let parsed = reqwest::Url::parse(server.url.trim()).ok();
+                if !matches!(parsed.as_ref().map(|url| url.scheme()), Some("http" | "https"))
+                    || parsed.as_ref().and_then(|url| url.host_str()).is_none()
+                {
+                    return Err(AppError::msg(format!("MCP 服务 {id} 的 URL 格式不正确")));
+                }
+            }
+            other => {
+                return Err(AppError::msg(format!(
+                    "MCP 服务 {id} 的传输方式不受支持：{other}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -599,6 +846,57 @@ mod tests {
     }
 
     #[test]
+    fn raw_config_files_read_and_write_roundtrip() {
+        let (store, dir) = temp_store("raw");
+        let initial = store.raw_config_files().unwrap();
+        assert!(initial.models.contains("\"providers\": []"));
+        assert!(initial.mcp.contains("\"servers\": []"));
+        assert!(initial.skills.contains("\"disabledSkills\": []"));
+
+        let models = r#"{
+  "version": 1,
+  "activeProviderId": "p1",
+  "activeModelId": "m1",
+  "providers": [
+    {"id":"p1","name":"Demo","apiType":"chat_completions","baseUrl":"https://example.com/v1","apiKey":"sk-x","modelIds":["m1"]}
+  ]
+}"#;
+        store.write_raw_config_file("models", models).unwrap();
+        assert_eq!(store.list_model_providers().unwrap().len(), 1);
+        assert!(store.raw_config_files().unwrap().models.contains("sk-x"));
+
+        let mcp = r#"{"version":1,"servers":[{"id":"s1","name":"fs","transport":"stdio","command":"npx","enabled":true}]}"#;
+        store.write_raw_config_file("mcp", mcp).unwrap();
+        assert_eq!(store.list_mcp_servers().unwrap().len(), 1);
+
+        let skills = r#"{"version":1,"disabledSkills":["weekly"]}"#;
+        store.write_raw_config_file("skills", skills).unwrap();
+        assert!(store.disabled_skill_ids().unwrap().contains("weekly"));
+
+        assert!(store.write_raw_config_file("models", "{bad").is_err());
+        assert!(store
+            .write_raw_config_file(
+                "models",
+                r#"{"providers":[{"id":"p","name":"x","apiType":"bad","baseUrl":"https://a.b","modelIds":["m"]}]}"#,
+            )
+            .is_err());
+        assert!(store
+            .write_raw_config_file(
+                "models",
+                r#"{"providers":[{"id":"p","name":"x","apiType":"responses","baseUrl":"https://a.b","modelIds":[]}]}"#,
+            )
+            .is_err());
+        assert!(store
+            .write_raw_config_file(
+                "mcp",
+                r#"{"servers":[{"id":"s","name":"x","transport":"http","url":"ftp://x"}]}"#,
+            )
+            .is_err());
+        assert!(store.write_raw_config_file("unknown", "{}").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn git_sync_config_roundtrip_and_export() {
         let (store, dir) = temp_store("git");
         let config = GitSyncConfig {
@@ -607,6 +905,9 @@ mod tests {
             email: "acme@example.com".to_string(),
             repo: "https://git.example.com/acme/config.git".to_string(),
             branch: "sync".to_string(),
+            auto_sync: true,
+            last_sync_commit: String::new(),
+            last_sync_digest: String::new(),
         };
         store.save_git_sync_config(&config).unwrap();
         let loaded = store.git_sync_config().unwrap();
@@ -618,6 +919,18 @@ mod tests {
         let files = store.export_sync_files().unwrap();
         let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, vec!["models.json", "mcp.json", "skills.json"]);
+        let remote = vec![
+            (
+                "models.json".to_string(),
+                br#"{"version":1,"activeProviderId":null,"activeModelId":null,"providers":[]}"#.to_vec(),
+            ),
+            ("skills.json".to_string(), br#"{"version":1,"disabledSkills":["a"]}"#.to_vec()),
+        ];
+        store.apply_sync_config_files(&remote).unwrap();
+        assert!(store.list_model_providers().unwrap().is_empty());
+        assert!(store.disabled_skill_ids().unwrap().contains("a"));
+        let invalid = vec![("models.json".to_string(), b"not json".to_vec())];
+        assert!(store.apply_sync_config_files(&invalid).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

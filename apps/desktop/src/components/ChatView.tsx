@@ -1,20 +1,32 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pencil } from "lucide-react";
-import type { Session } from "../lib/types";
+import { api } from "../lib/api";
+import type { MessageAttachment, PendingAttachment, Session } from "../lib/types";
 import { contextWindowTokens, resolveModelConfig } from "../lib/modelConfig";
-import { cn, estimateTextTokens, isTaskActive } from "../lib/utils";
+import { cn, errorMessage, estimateTextTokens, isTaskActive } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { Composer } from "./Composer";
+import { ExportMenu } from "./ExportMenu";
 import { MessageList } from "./Messages";
 import { TodoList } from "./TodoList";
 import { PanelIcon } from "./PanelIcon";
 import { WorkspaceOpenMenu } from "./WorkspaceOpenMenu";
 
-function greetingForHour(hour: number) {
-  if (hour >= 5 && hour < 12) return "早上好";
-  if (hour >= 12 && hour < 18) return "下午好";
-  if (hour >= 18 && hour < 23) return "晚上好";
-  return "夜深了";
+const HOME_TITLE = "Create with Openwork";
+const MAX_ATTACHMENTS = 8;
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+function readFileBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result ?? "");
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
 }
 
 function TitleEditor({ session }: { session: Session | null }) {
@@ -122,8 +134,10 @@ export function ChatView() {
   const setMessageHighlight = useAppStore((state) => state.setMessageHighlight);
 
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [attaching, setAttaching] = useState(false);
+  const [fileDragActive, setFileDragActive] = useState(false);
   const [composerHeight, setComposerHeight] = useState(140);
-  const [greeting, setGreeting] = useState(() => greetingForHour(new Date().getHours()));
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -136,13 +150,6 @@ export function ChatView() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [messageHighlight, setMessageHighlight]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setGreeting(greetingForHour(new Date().getHours()));
-    }, 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   const activeSession = sessions.find((session) => session.id === activeSessionId) ?? null;
   const storedStreaming = activeSessionId ? streamingMap[activeSessionId] : undefined;
@@ -212,6 +219,8 @@ export function ChatView() {
 
   useEffect(() => {
     setInput("");
+    setAttachments([]);
+    setAttaching(false);
     const timer = window.setTimeout(() => textareaRef.current?.focus(), 60);
     return () => window.clearTimeout(timer);
   }, [activeSessionId]);
@@ -225,21 +234,123 @@ export function ChatView() {
     textareaRef.current?.focus();
   }, [composerInsert]);
 
+  const withPreviews = async (items: MessageAttachment[]): Promise<PendingAttachment[]> =>
+    Promise.all(
+      items.map(async (item) => ({
+        ...item,
+        previewUrl: item.mime.toLowerCase().startsWith("image/")
+          ? await api.previewAttachment(item.path).catch(() => null)
+          : null,
+      })),
+    );
+
+  const attachPrepared = async (saved: MessageAttachment[]) => {
+    if (saved.length === 0) return;
+    const prepared = await withPreviews(saved);
+    setAttachments((prev) => {
+      const existing = new Set(prev.map((item) => item.path));
+      return [...prev, ...prepared.filter((item) => !existing.has(item.path))].slice(0, MAX_ATTACHMENTS);
+    });
+  };
+
+  const handleAttachFiles = async (files: File[]) => {
+    const usable = files.filter((file) => file.size <= MAX_ATTACHMENT_BYTES);
+    if (usable.length < files.length) showToast("单个附件不能超过 20 MB", "info");
+    const room = MAX_ATTACHMENTS - attachments.length;
+    if (room <= 0) {
+      showToast(`单条消息最多 ${MAX_ATTACHMENTS} 个附件`, "info");
+      return;
+    }
+    const accepted = usable.slice(0, room);
+    if (usable.length > room) showToast(`单条消息最多 ${MAX_ATTACHMENTS} 个附件`, "info");
+    if (accepted.length === 0) return;
+    setAttaching(true);
+    try {
+      const saved: MessageAttachment[] = [];
+      for (const file of accepted) {
+        const data = await readFileBase64(file);
+        saved.push(await api.saveChatAttachment(contextWorkspaceId, file.name, data, file.type || null));
+      }
+      await attachPrepared(saved);
+    } catch (error) {
+      showToast(errorMessage(error), "error");
+    } finally {
+      setAttaching(false);
+    }
+  };
+
+  const handleAttachPaths = async (paths: string[]) => {
+    const room = MAX_ATTACHMENTS - attachments.length;
+    if (room <= 0) {
+      showToast(`单条消息最多 ${MAX_ATTACHMENTS} 个附件`, "info");
+      return;
+    }
+    const accepted = paths.slice(0, room);
+    if (paths.length > room) showToast(`单条消息最多 ${MAX_ATTACHMENTS} 个附件`, "info");
+    setAttaching(true);
+    try {
+      const saved = await api.importChatAttachments(contextWorkspaceId, accepted);
+      await attachPrepared(saved);
+    } catch (error) {
+      showToast(errorMessage(error), "error");
+    } finally {
+      setAttaching(false);
+    }
+  };
+
+  const attachPathsRef = useRef(handleAttachPaths);
+  attachPathsRef.current = handleAttachPaths;
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((event) => {
+          const payload = event.payload;
+          if (payload.type === "enter" || payload.type === "over") {
+            setFileDragActive(true);
+          } else if (payload.type === "leave") {
+            setFileDragActive(false);
+          } else if (payload.type === "drop") {
+            setFileDragActive(false);
+            if (payload.paths.length > 0) void attachPathsRef.current(payload.paths);
+          }
+        }),
+      )
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleRemoveAttachment = (path: string) =>
+    setAttachments((prev) => prev.filter((item) => item.path !== path));
+
   const handleSend = () => {
     const content = input.trim();
-    if (!content || sending) return;
+    const ready = attachments.map(({ mime, path }) => ({ mime, path }));
+    if ((!content && ready.length === 0) || sending || attaching) return;
     if (!configured) {
       openModelSettings();
       showToast("请先在设置中添加并启用一个模型", "info");
       return;
     }
     if (running) {
-      enqueueMessage(content);
+      enqueueMessage(content, ready);
       setInput("");
+      setAttachments([]);
       return;
     }
     setInput("");
-    void sendMessage(content);
+    setAttachments([]);
+    void sendMessage(content, undefined, ready);
   };
 
   const queued = activeSessionId ? (queuedBySession[activeSessionId] ?? []) : [];
@@ -253,6 +364,10 @@ export function ChatView() {
     if (!item) return;
     removeQueuedMessage(activeSessionId, id);
     setInput(item.content);
+    setAttachments([]);
+    if (item.attachments?.length) {
+      void withPreviews(item.attachments).then((prepared) => setAttachments(prepared));
+    }
     window.setTimeout(() => textareaRef.current?.focus(), 0);
   };
   const handleRemoveQueued = (id: string) => {
@@ -283,21 +398,16 @@ export function ChatView() {
           <div className="relative z-[1] flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-8 py-10">
             <div className="mx-auto w-full max-w-[860px] animate-fade-up">
               <div className="mb-5 flex items-center justify-center gap-3 px-1">
-                <div className="flex min-w-0 items-center gap-3">
-                  <span
-                    aria-hidden="true"
-                    className="relative flex size-2.5 shrink-0 items-center justify-center"
-                  >
-                    <span className="absolute inset-0 rounded-full bg-brand/30 motion-safe:animate-signal-pulse" />
-                    <span className="relative size-2 rounded-full bg-brand shadow-[0_0_10px_rgba(63,109,246,0.45)]" />
-                  </span>
-                  <h1 className="greeting-sheen truncate text-[30px] font-semibold leading-[1.2] tracking-[-0.03em]">
-                    {greeting}
-                  </h1>
-                </div>
-                <span className="inline-flex shrink-0 items-center rounded-full border border-brand/15 bg-brand-soft/45 py-1.5 pl-3.5 pr-2 text-[13px] tracking-[0.01em] text-ink-soft shadow-[inset_0_1px_0_var(--pill-highlight),0_6px_18px_-12px_rgba(63,109,246,0.5)]">
-                  想做点什么？
+                <span
+                  aria-hidden="true"
+                  className="relative flex size-2.5 shrink-0 items-center justify-center"
+                >
+                  <span className="absolute inset-0 rounded-full bg-brand/30 motion-safe:animate-signal-pulse" />
+                  <span className="relative size-2 rounded-full bg-brand shadow-[0_0_10px_rgba(63,109,246,0.45)]" />
                 </span>
+                <h1 className="greeting-sheen home-title-fade truncate text-[30px] font-semibold leading-[1.2] tracking-[-0.03em]">
+                  {HOME_TITLE}
+                </h1>
               </div>
               <Composer
                 hero
@@ -329,6 +439,11 @@ export function ChatView() {
                 fileChanges={visibleFileChanges}
                 onOpenChangedFile={handleOpenChangedFile}
                 onRevertChangedFile={handleRevertChangedFile}
+                attachments={attachments}
+                attaching={attaching}
+                draggingFiles={fileDragActive}
+                onAttachFiles={(files) => void handleAttachFiles(files)}
+                onRemoveAttachment={handleRemoveAttachment}
               />
             </div>
           </div>
@@ -345,6 +460,7 @@ export function ChatView() {
 
         <div className="flex shrink-0 items-center gap-1.5">
           <WorkspaceOpenMenu workspace={contextWorkspace} />
+          <ExportMenu />
           <button
             type="button"
             onClick={toggleBottomTerminal}
@@ -434,6 +550,11 @@ export function ChatView() {
           fileChanges={visibleFileChanges}
           onOpenChangedFile={handleOpenChangedFile}
           onRevertChangedFile={handleRevertChangedFile}
+          attachments={attachments}
+          attaching={attaching}
+          draggingFiles={fileDragActive}
+          onAttachFiles={(files) => void handleAttachFiles(files)}
+          onRemoveAttachment={handleRemoveAttachment}
         />
       )}
     </section>

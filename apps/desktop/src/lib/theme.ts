@@ -1,3 +1,4 @@
+import { api } from "./api";
 import type { ThemeMode } from "./types";
 
 export type ResolvedTheme = "light" | "dark";
@@ -5,6 +6,7 @@ export type ResolvedTheme = "light" | "dark";
 const STORAGE_KEY = "openwork.theme";
 const listeners = new Set<() => void>();
 let current: ResolvedTheme = "light";
+let syncedWindowTheme: ResolvedTheme | null = null;
 
 function darkQuery(): MediaQueryList {
   return window.matchMedia("(prefers-color-scheme: dark)");
@@ -20,6 +22,10 @@ export function applyTheme(mode: ThemeMode): ResolvedTheme {
   const root = document.documentElement;
   root.dataset.theme = resolved;
   root.style.colorScheme = resolved;
+  if (resolved !== syncedWindowTheme) {
+    syncedWindowTheme = resolved;
+    void api.setWindowTheme(resolved).catch(() => {});
+  }
   try {
     localStorage.setItem(STORAGE_KEY, mode);
   } catch {

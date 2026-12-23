@@ -1,11 +1,15 @@
 import {
   useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
-import { BookOpen, ArrowUp, CornerDownRight, FileDiff, Loader2, Monitor, Sparkles, Square } from "lucide-react";
-import type { ApprovalMode, FileChange, QueuedMessage, Workspace } from "../lib/types";
+import { BookOpen, ArrowUp, CornerDownRight, FileDiff, Loader2, Monitor, Paperclip, Sparkles, Square, X } from "lucide-react";
+import type { ApprovalMode, FileChange, PendingAttachment, QueuedMessage, Workspace } from "../lib/types";
 import { useAppStore } from "../store/useAppStore";
 import { cn } from "../lib/utils";
 import { ApprovalModeMenu } from "./ApprovalModeMenu";
@@ -44,7 +48,19 @@ interface ComposerProps {
   fileChanges: FileChange[];
   onOpenChangedFile: (path: string) => void;
   onRevertChangedFile: (path: string) => void;
+  attachments: PendingAttachment[];
+  attaching: boolean;
+  draggingFiles: boolean;
+  onAttachFiles: (files: File[]) => void;
+  onRemoveAttachment: (path: string) => void;
   hero?: boolean;
+}
+
+const MAX_ATTACHMENTS = 8;
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+function attachmentFileName(path: string): string {
+  return path.split(/[\\/]/).pop() || "附件";
 }
 
 export function Composer({
@@ -74,9 +90,17 @@ export function Composer({
   fileChanges,
   onOpenChangedFile,
   onRevertChangedFile,
+  attachments,
+  attaching,
+  draggingFiles,
+  onAttachFiles,
+  onRemoveAttachment,
   hero = false,
 }: ComposerProps) {
-  const canSend = value.trim().length > 0 && !sending;
+  const canSend = (value.trim().length > 0 || attachments.length > 0) && !sending;
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [localDragActive, setLocalDragActive] = useState(false);
+  const dragActive = localDragActive || draggingFiles;
   const skills = useAppStore((state) => state.bootstrap?.skills ?? []);
   const manualRules = useAppStore((state) => state.bootstrap?.manualRules ?? []);
   const refreshManualRules = useAppStore((state) => state.refreshManualRules);
@@ -122,6 +146,56 @@ export function Composer({
       event.preventDefault();
       if (canSend) onSend();
     }
+  };
+
+  const pickFiles = (files: File[]) => {
+    const usable = files.filter((file) => file.size <= MAX_ATTACHMENT_BYTES);
+    if (usable.length < files.length) {
+      useAppStore.getState().showToast("单个附件不能超过 20 MB", "info");
+    }
+    const room = MAX_ATTACHMENTS - attachments.length;
+    if (room <= 0) {
+      useAppStore.getState().showToast(`单条消息最多 ${MAX_ATTACHMENTS} 个附件`, "info");
+      return;
+    }
+    if (usable.length > room) {
+      useAppStore.getState().showToast(`单条消息最多 ${MAX_ATTACHMENTS} 个附件`, "info");
+    }
+    const accepted = usable.slice(0, room);
+    if (accepted.length > 0) onAttachFiles(accepted);
+  };
+
+  const handlePaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    if (event.clipboardData.getData("text/plain").trim()) return;
+    const files: File[] = [];
+    for (const item of Array.from(event.clipboardData.items)) {
+      if (item.kind !== "file") continue;
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+    if (files.length === 0) files.push(...Array.from(event.clipboardData.files));
+    if (files.length === 0) return;
+    event.preventDefault();
+    pickFiles(files);
+  };
+
+  const handleDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    setLocalDragActive(true);
+  };
+
+  const handleDragLeave = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    setLocalDragActive(false);
+  };
+
+  const handleDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    const files = Array.from(event.dataTransfer.files);
+    setLocalDragActive(false);
+    if (files.length === 0) return;
+    event.preventDefault();
+    pickFiles(files);
   };
 
   const beginResize = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -257,7 +331,7 @@ export function Composer({
                 className="flex items-center gap-2 rounded-xl border border-line bg-surface px-3 py-1.5 text-[12.5px] text-ink-soft"
               >
                 <CornerDownRight className="size-3.5 shrink-0 text-faint" strokeWidth={1.8} />
-                <span className="min-w-0 flex-1 truncate">{item.content}</span>
+                <span className="min-w-0 flex-1 truncate">{item.content || "附件"}{item.attachments?.length ? ` · ${item.attachments.length} 个附件` : ""}</span>
                 <button
                   type="button"
                   onClick={() => onSteerQueued(item.id)}
@@ -287,12 +361,20 @@ export function Composer({
           </div>
         )}
         <div
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
           className={
             hero
               ? "relative rounded-3xl border border-line bg-surface shadow-[0_24px_70px_-42px_rgba(15,23,42,0.55)] transition duration-200 focus-within:border-brand/35 focus-within:ring-4 focus-within:ring-brand/8"
               : "relative rounded-2xl border border-line bg-surface shadow-[0_12px_38px_-26px_rgba(15,23,42,0.5)] transition duration-200 focus-within:border-brand/35 focus-within:ring-4 focus-within:ring-brand/8"
           }
         >
+          {dragActive && (
+            <div className={cn("pointer-events-none absolute inset-0 z-30 flex items-center justify-center border-2 border-dashed border-brand/50 bg-surface/90 text-[12.5px] font-medium text-brand backdrop-blur-[1px]", hero ? "rounded-3xl" : "rounded-2xl")}>
+              释放以添加附件
+            </div>
+          )}
           <div
             role="separator"
             aria-orientation="horizontal"
@@ -352,6 +434,45 @@ export function Composer({
               ))}
             </div>
           )}
+          {attachments.length > 0 && (
+            <div className="scroll-thin flex flex-wrap gap-2 px-4 pt-3">
+              {attachments.map((item) => {
+                const name = attachmentFileName(item.path);
+                const isImage = item.mime.toLowerCase().startsWith("image/");
+                return (
+                  <div key={item.path} className="group relative">
+                    {isImage ? (
+                      item.previewUrl ? (
+                        <img src={item.previewUrl} alt={name} title={name} className="size-16 rounded-lg border border-line object-cover" />
+                      ) : (
+                        <span className="flex size-16 items-center justify-center rounded-lg border border-line bg-canvas text-faint" title={name}>
+                          <Paperclip className="size-4" />
+                        </span>
+                      )
+                    ) : (
+                      <span className="flex h-16 max-w-[180px] items-center gap-1.5 rounded-lg border border-line bg-canvas px-2.5 text-[11.5px] text-ink-soft" title={item.path}>
+                        <Paperclip className="size-3.5 shrink-0 text-muted" />
+                        <span className="truncate">{name}</span>
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      aria-label="移除附件"
+                      onClick={() => onRemoveAttachment(item.path)}
+                      className="absolute -right-1.5 -top-1.5 flex size-4 items-center justify-center rounded-full bg-ink text-canvas opacity-80 transition hover:opacity-100"
+                    >
+                      <X className="size-2.5" strokeWidth={2.5} />
+                    </button>
+                  </div>
+                );
+              })}
+              {attaching && (
+                <span className="flex size-16 items-center justify-center rounded-lg border border-dashed border-line text-faint">
+                  <Loader2 className="size-4 animate-spin" />
+                </span>
+              )}
+            </div>
+          )}
           <textarea
             ref={textareaRef}
             value={value}
@@ -359,6 +480,7 @@ export function Composer({
             style={{ height }}
             onChange={(event) => onChange(event.target.value)}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
             placeholder={placeholder}
             aria-label="输入任务内容"
             className={
@@ -375,6 +497,27 @@ export function Composer({
             }
           >
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(event) => {
+                  const files = Array.from(event.target.files ?? []);
+                  event.target.value = "";
+                  if (files.length > 0) pickFiles(files);
+                }}
+              />
+              <button
+                type="button"
+                title="添加附件"
+                aria-label="添加附件"
+                disabled={attaching}
+                onClick={() => fileInputRef.current?.click()}
+                className="flex size-[26px] shrink-0 items-center justify-center rounded-lg text-muted transition hover:bg-canvas hover:text-ink disabled:opacity-50"
+              >
+                {attaching ? <Loader2 className="size-3.5 animate-spin" strokeWidth={1.8} /> : <Paperclip className="size-3.5" strokeWidth={1.8} />}
+              </button>
               <span
                 title="在本机运行"
                 className="inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-lg bg-canvas px-2 text-[12px] text-muted"
@@ -397,7 +540,7 @@ export function Composer({
               <ContextUsage {...contextUsage} />
               {running ? (
                 <>
-                  {value.trim().length > 0 && (
+                  {(value.trim().length > 0 || attachments.length > 0) && (
                     <button
                       type="button"
                       onClick={onSend}

@@ -10,6 +10,7 @@ use similar::{ChangeTag, TextDiff};
 use tokio::process::Command;
 use tokio::sync::watch;
 
+use crate::browser;
 use crate::computer;
 use crate::error::{AppError, AppResult};
 use crate::llm::{self, ProviderConfig, ToolCall};
@@ -111,7 +112,10 @@ pub fn provider_config(
             "尚未配置模型：请在设置中添加并启用一个模型",
         ));
     }
-    let api_key = db.get_setting("provider_api_key")?.unwrap_or_default();
+    let api_key = db
+        .get_setting("provider_api_key")?
+        .map(|value| crate::secrets::open_or_original(&value))
+        .unwrap_or_default();
     let model = model.trim().to_string();
     Ok(ProviderConfig {
         api_type: API_TYPE_CHAT.to_string(),
@@ -667,14 +671,24 @@ fn expand_file_mentions(roots: &[WorkspaceRoot], messages: &mut [Value]) {
         if message.get("role").and_then(Value::as_str) != Some("user") {
             continue;
         }
-        let Some(content) = message.get("content").and_then(Value::as_str) else {
+        let Some(content) = message.get("content") else {
             continue;
         };
-        if content.contains("[用户 @ 提及的文件]") {
+        let text = match content {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                .and_then(|part| part.get("text").and_then(Value::as_str))
+                .map(str::to_string)
+                .unwrap_or_default(),
+            _ => continue,
+        };
+        if text.trim().is_empty() || text.contains("[用户 @ 提及的文件]") {
             continue;
         }
         let mut sections: Vec<String> = Vec::new();
-        for mention in extract_file_mentions(content) {
+        for mention in extract_file_mentions(&text) {
             if budget == 0 {
                 break;
             }
@@ -687,20 +701,28 @@ fn expand_file_mentions(roots: &[WorkspaceRoot], messages: &mut [Value]) {
             if !meta.is_file() || meta.len() > mcp::MAX_READ_BYTES {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&target) else {
+            let Ok(file_text) = std::fs::read_to_string(&target) else {
                 continue;
             };
             budget -= 1;
             sections.push(format!(
                 "### {display}\n{}",
-                truncate_chars(text.trim_end(), MENTION_FILE_CHARS)
+                truncate_chars(file_text.trim_end(), MENTION_FILE_CHARS)
             ));
         }
         if sections.is_empty() {
             continue;
         }
-        let expanded = format!("{content}\n\n[用户 @ 提及的文件]\n{}", sections.join("\n\n"));
-        message["content"] = Value::String(expanded);
+        let expanded = format!("{text}\n\n[用户 @ 提及的文件]\n{}", sections.join("\n\n"));
+        if content.is_string() {
+            message["content"] = Value::String(expanded);
+        } else if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut)
+            && let Some(part) = parts
+                .iter_mut()
+                .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            part["text"] = Value::String(expanded);
+        }
     }
 }
 
@@ -735,6 +757,59 @@ fn tool_message_content(tool_message: &Message) -> Value {
     }
 }
 
+fn attachment_file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("附件")
+        .to_string()
+}
+
+fn image_part(attachment: &MessageAttachment) -> Option<Value> {
+    let metadata = std::fs::metadata(&attachment.path).ok()?;
+    if metadata.len() > MAX_INLINE_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&attachment.path).ok()?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(json!({
+        "type": "image_url",
+        "image_url": {"url": format!("data:{};base64,{}", attachment.mime, encoded)}
+    }))
+}
+
+fn user_message_content(message: &Message) -> Value {
+    let attachments = message.attachments.as_deref().unwrap_or(&[]);
+    if attachments.is_empty() {
+        return Value::String(message.content.clone());
+    }
+    let mut notes = Vec::new();
+    let mut images = Vec::new();
+    for attachment in attachments {
+        let name = attachment_file_name(&attachment.path);
+        notes.push(format!("- {name}：{}", attachment.path));
+        if attachment.mime.to_ascii_lowercase().starts_with("image/")
+            && let Some(part) = image_part(attachment)
+        {
+            images.push(part);
+        }
+    }
+    let mut sections = Vec::new();
+    if !message.content.trim().is_empty() {
+        sections.push(message.content.clone());
+    }
+    if !notes.is_empty() {
+        sections.push(format!("[用户附件]\n{}", notes.join("\n")));
+    }
+    let text = sections.join("\n\n");
+    if images.is_empty() {
+        return Value::String(text);
+    }
+    let mut parts = vec![json!({"type": "text", "text": text})];
+    parts.extend(images);
+    Value::Array(parts)
+}
+
 /// Converts persisted chat history into sanitized OpenAI-compatible messages.
 /// Any assistant tool_call without a matching tool result gets a synthetic result so
 /// a previously interrupted run can never poison the next turn.
@@ -751,7 +826,10 @@ pub fn build_llm_history(
         let message = &history[index];
         match message.role.as_str() {
             "user" => {
-                out.push(json!({"role": "user", "content": message.content}));
+                out.push(json!({
+                    "role": "user",
+                    "content": user_message_content(message)
+                }));
                 index += 1;
             }
             "assistant" => {
@@ -1084,6 +1162,12 @@ async fn run_terminal(
                 .db
                 .set_step_status(step_id, "denied", Some(&deny_reason));
             let _ = emit_task(sink, state, task_id);
+            if state.is_unattended(task_id) {
+                state.abort_task(
+                    task_id,
+                    format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                );
+            }
             return ToolOutcome {
                 model_text: format!(
                     "该命令被安全规则禁止执行：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
@@ -1593,6 +1677,9 @@ fn is_read_only_tool(name: &str) -> bool {
             | "web_search"
             | "web_fetch"
             | "explore"
+            | "session_search"
+            | "session_read"
+            | "render_preview"
             | SKILL_TOOL_READ
             | SKILL_TOOL_LIST_FILES
             | RULE_TOOL_READ
@@ -1648,6 +1735,42 @@ fn task_tool_definition() -> Value {
     })
 }
 
+fn session_search_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "session_search",
+            "description": "搜索本机的历史会话消息（跨会话搜索用户提问与助手回复，返回命中片段、会话标题、时间和会话 id）。适合回答“上次/上周那版方案怎么定的”等需要回顾历史对话的问题；多个词用空格分隔表示同时包含，找不到时可换更短的核心词。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键词，空格分隔多个词表示同时包含；建议用项目名、方案名、主题词等 2-6 个核心词"},
+                    "limit": {"type": "integer", "description": "返回条数，默认 8，最多 20"}
+                },
+                "required": ["query"]
+            }
+        }
+    })
+}
+
+fn session_read_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "session_read",
+            "description": "读取指定历史会话的对话记录（用户与助手的文本消息，按时间顺序，默认最近 40 条）。通常在 session_search 命中后调用，用于获取完整上下文。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string", "description": "会话 id（来自 session_search 结果）"},
+                    "limit": {"type": "integer", "description": "读取最近多少条对话，默认 40，最多 100"}
+                },
+                "required": ["session_id"]
+            }
+        }
+    })
+}
+
 fn env_probe_tool_definition() -> Value {
     json!({
         "type": "function",
@@ -1660,6 +1783,103 @@ fn env_probe_tool_definition() -> Value {
             }
         }
     })
+}
+
+fn render_preview_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "render_preview",
+            "description": "回读并自检已生成的产物（pdf/docx/xlsx/pptx/图片/文本等）：返回页数、段落与表格、工作表行列等结构摘要；PDF 会用 pymupdf 渲染前几页为图片附件，Office 文档在已安装 LibreOffice 时转 PDF 再渲染，用于核对版式、分页与内容遮挡。生成或修改产物后建议调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "工作区内的产物路径"},
+                    "pages": {"type": "integer", "description": "渲染前几页，默认 2，最多 5"}
+                },
+                "required": ["path"]
+            }
+        }
+    })
+}
+
+fn browser_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "browser_open",
+                "description": "在内置浏览器中打开 http/https 网页（复用右侧浏览器面板，操作过程用户可见）。静态页面优先用 web_fetch；需要登录态、JS 渲染或点击流程时使用浏览器工具。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "要打开的网页地址"}
+                    },
+                    "required": ["url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "browser_snapshot",
+                "description": "获取当前浏览器页面的快照：标题、网址、可交互元素编号（ref）与页面文本。点击或输入前先调用它获取最新 ref；操作后重新快照确认结果。",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "browser_click",
+                "description": "点击当前浏览器页面中指定 ref 的元素（ref 来自最近一次 browser_snapshot）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "ref": {"type": "string", "description": "元素编号，例如 e3"}
+                    },
+                    "required": ["ref"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "browser_type",
+                "description": "向当前浏览器页面中指定 ref 的输入框/文本域/下拉框写入内容；submit=true 时回车并提交表单。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "ref": {"type": "string", "description": "输入元素编号，例如 e5"},
+                        "text": {"type": "string", "description": "要输入的内容"},
+                        "submit": {"type": "boolean", "description": "输入后是否提交，默认 false"}
+                    },
+                    "required": ["ref", "text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "browser_press",
+                "description": "向当前浏览器页面发送按键，例如 Enter、Escape、Tab、Shift+Tab、ArrowDown、Backspace。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "key": {"type": "string", "description": "按键名，例如 Enter"}
+                    },
+                    "required": ["key"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "browser_extract",
+                "description": "提取当前浏览器页面的标题、网址与可见正文文本（最多约 12000 字），适合读取交互后的页面内容。",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }),
+    ]
 }
 
 fn task_status_tool_definition() -> Value {
@@ -1677,6 +1897,209 @@ fn task_status_tool_definition() -> Value {
             }
         }
     })
+}
+
+fn format_history_time(raw: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|value| {
+            value
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+fn run_session_search(state: &AppState, args: &Value) -> ToolOutcome {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if query.is_empty() {
+        return ToolOutcome::failed("session_search 缺少 query 参数".to_string(), "failed");
+    }
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(8)
+        .clamp(1, 20) as u32;
+    let hits = match state.db.search_session_history(query, limit) {
+        Ok(hits) => hits,
+        Err(error) => {
+            return ToolOutcome::failed(format!("搜索历史会话失败：{error}"), "failed");
+        }
+    };
+    if hits.is_empty() {
+        let text = format!(
+            "未在历史会话中找到与「{query}」匹配的消息。可以换用更短的核心词（如项目名、方案名、主题词）后重试。"
+        );
+        return ToolOutcome::success(
+            truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+            truncate_text(&text, STEP_OUTPUT_CHARS),
+        );
+    }
+    let mut lines = vec![format!("找到 {} 条历史消息（关键词：{query}）：", hits.len())];
+    for (index, hit) in hits.iter().enumerate() {
+        let role = if hit.role == "user" { "用户" } else { "助手" };
+        let title = if hit.session_title.trim().is_empty() {
+            "未命名会话"
+        } else {
+            hit.session_title.trim()
+        };
+        lines.push(format!(
+            "{}. [{}] 《{}》· {role} · 会话 id: {}\n   {}",
+            index + 1,
+            format_history_time(&hit.created_at),
+            title,
+            hit.session_id,
+            hit.snippet.trim().replace(['\r', '\n'], " ")
+        ));
+    }
+    lines.push("需要查看某个会话的完整上下文时，用 session_read 传入会话 id。".to_string());
+    let text = lines.join("\n");
+    ToolOutcome::success(
+        truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+        truncate_text(&text, STEP_OUTPUT_CHARS),
+    )
+}
+
+fn run_session_read(state: &AppState, args: &Value) -> ToolOutcome {
+    let session_id = args
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if session_id.is_empty() {
+        return ToolOutcome::failed("session_read 缺少 session_id 参数".to_string(), "failed");
+    }
+    let session = match state.db.get_session(session_id) {
+        Ok(Some(session)) => session,
+        Ok(None) => return ToolOutcome::failed(format!("会话不存在：{session_id}"), "failed"),
+        Err(error) => return ToolOutcome::failed(format!("读取会话失败：{error}"), "failed"),
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(40)
+        .clamp(1, 100) as usize;
+    let messages = match state.db.list_messages(session_id) {
+        Ok(messages) => messages,
+        Err(error) => return ToolOutcome::failed(format!("读取会话消息失败：{error}"), "failed"),
+    };
+    let visible: Vec<&Message> = messages
+        .iter()
+        .filter(|message| {
+            matches!(message.role.as_str(), "user" | "assistant")
+                && !message.content.trim().is_empty()
+        })
+        .collect();
+    if visible.is_empty() {
+        let text = format!("会话 {session_id} 没有可读的对话文本。");
+        return ToolOutcome::success(
+            truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+            truncate_text(&text, STEP_OUTPUT_CHARS),
+        );
+    }
+    let total = visible.len();
+    let start = total.saturating_sub(limit);
+    let slice = &visible[start..];
+    let title = if session.title.trim().is_empty() {
+        "未命名会话"
+    } else {
+        session.title.trim()
+    };
+    let mut lines = vec![format!(
+        "会话《{title}》id: {}（共 {total} 条对话，显示最近 {} 条）：",
+        session.id,
+        slice.len()
+    )];
+    for message in slice {
+        let role = if message.role == "user" { "用户" } else { "助手" };
+        let content = truncate_chars(message.content.trim(), 1500);
+        lines.push(format!(
+            "[{}] {role}：{content}",
+            format_history_time(&message.created_at)
+        ));
+    }
+    if start > 0 {
+        lines.push(format!("（更早的 {start} 条对话未显示）"));
+    }
+    let text = lines.join("\n\n");
+    ToolOutcome::success(
+        truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+        truncate_text(&text, STEP_OUTPUT_CHARS),
+    )
+}
+
+async fn run_render_preview(state: &AppState, tools: &TaskTools, args: &Value) -> ToolOutcome {
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_path.is_empty() {
+        return ToolOutcome::failed("render_preview 缺少 path 参数".to_string(), "failed");
+    }
+    let (canonical, _display) = match mcp::resolve_existing(&tools.workspace, raw_path) {
+        Ok(value) => value,
+        Err(message) => return ToolOutcome::failed(message, "failed"),
+    };
+    if !canonical.is_file() {
+        return ToolOutcome::failed(format!("文件不存在：{raw_path}"), "failed");
+    }
+    let name = canonical
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(raw_path)
+        .to_string();
+    let pages = args
+        .get("pages")
+        .and_then(Value::as_u64)
+        .unwrap_or(2)
+        .clamp(1, 5) as usize;
+    let out_dir = state
+        .screenshots_root
+        .join(format!("render-{}", crate::models::new_id()));
+    let vision = tools.provider.vision;
+    let path_for_task = canonical.clone();
+    let name_for_task = name.clone();
+    let out_for_task = out_dir.clone();
+    let rendered = tokio::task::spawn_blocking(move || {
+        crate::preview::render(&path_for_task, &name_for_task, pages, vision, &out_for_task)
+    })
+    .await;
+    match rendered {
+        Ok(Ok(result)) => {
+            let mut text = result.summary;
+            let mut attachments: Vec<MessageAttachment> = Vec::new();
+            for image in result.images {
+                let path = image.to_string_lossy().to_string();
+                let mime = crate::attachments::mime_for_name(&path).to_string();
+                attachments.push(MessageAttachment { mime, path });
+            }
+            if attachments.is_empty() {
+                let _ = std::fs::remove_dir_all(&out_dir);
+            }
+            if !attachments.is_empty() && !vision {
+                text.push_str("\n（当前模型未开启视觉能力，页图未作为附件发送。）");
+            }
+            let step_output = truncate_text(&text, STEP_OUTPUT_CHARS);
+            ToolOutcome::success_with_attachments(
+                truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                step_output,
+                attachments,
+            )
+        }
+        Ok(Err(message)) => ToolOutcome::failed(
+            truncate_text(&format!("render_preview 失败：{message}"), MODEL_TOOL_OUTPUT_CHARS),
+            "failed",
+        ),
+        Err(error) => ToolOutcome::failed(
+            format!("render_preview 执行失败：{error}"),
+            "failed",
+        ),
+    }
 }
 
 fn run_todo_write(
@@ -2292,6 +2715,12 @@ async fn run_process_tool(
                         .db
                         .set_step_status(step_id, "denied", Some(&deny_reason));
                     let _ = emit_task(sink, state, task_id);
+                    if state.is_unattended(task_id) {
+                        state.abort_task(
+                            task_id,
+                            format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                        );
+                    }
                     return ToolOutcome {
                         model_text: format!(
                             "该命令被安全规则禁止执行：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
@@ -2635,6 +3064,164 @@ fn is_web_tool(name: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_browser_tool(
+    sink: &EventSink,
+    state: &AppState,
+    session_id: &str,
+    task_id: &str,
+    step_id: &str,
+    tool: &str,
+    raw_args: &Value,
+) -> ToolOutcome {
+    let command = browser::summarize(tool, raw_args);
+    let cwd = "内置浏览器".to_string();
+    let mode = approval_mode(&state.db);
+    let decision = state.permissions.decide(tool, raw_args, mode);
+    let (approved, rule_source) = match decision {
+        Decision::Allow { rule_source } => (true, rule_source),
+        Decision::Deny {
+            reason: deny_reason,
+            rule_source,
+        } => {
+            let audit_id = state
+                .db
+                .insert_audit(NewAudit {
+                    session_id,
+                    task_id: Some(task_id),
+                    tool,
+                    command: &command,
+                    cwd: &cwd,
+                    decision: "denied",
+                    rule_source: Some(&rule_source),
+                })
+                .unwrap_or_default();
+            if !audit_id.is_empty() {
+                let _ = state
+                    .db
+                    .update_audit_result(&audit_id, None, 0, &truncate_chars(&deny_reason, 400));
+            }
+            let _ = state
+                .db
+                .set_step_status(step_id, "denied", Some(&deny_reason));
+            let _ = emit_task(sink, state, task_id);
+            if state.is_unattended(task_id) {
+                state.abort_task(
+                    task_id,
+                    format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                );
+            }
+            return ToolOutcome {
+                model_text: format!(
+                    "该浏览器操作被安全规则禁止：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
+                ),
+                step_status: "denied".to_string(),
+                step_output: deny_reason,
+                attachments: Vec::new(),
+                usage: TokenUsage::default(),
+            };
+        }
+        Decision::Ask {
+            reason: decide_reason,
+            rule_source,
+        } => {
+            let (allowed, remember) = request_approval(
+                sink,
+                state,
+                session_id,
+                task_id,
+                step_id,
+                "browser",
+                tool,
+                command.clone(),
+                cwd.clone(),
+                Some(decide_reason),
+                Some(rule_source.clone()),
+                None,
+            )
+            .await;
+            let rule_source = if allowed {
+                match remember_scope(&remember) {
+                    Some(scope) => state
+                        .permissions
+                        .remember(tool, None, scope)
+                        .unwrap_or(rule_source),
+                    None => rule_source,
+                }
+            } else {
+                rule_source
+            };
+            (allowed, rule_source)
+        }
+    };
+    let audit_id = state
+        .db
+        .insert_audit(NewAudit {
+            session_id,
+            task_id: Some(task_id),
+            tool,
+            command: &command,
+            cwd: &cwd,
+            decision: if approved { "allowed" } else { "denied" },
+            rule_source: Some(&rule_source),
+        })
+        .unwrap_or_default();
+    if !approved {
+        let _ = state.db.set_task_status(task_id, TASK_RUNNING, None);
+        let _ = state
+            .db
+            .set_step_status(step_id, "denied", Some("用户拒绝执行"));
+        let _ = emit_task(sink, state, task_id);
+        return ToolOutcome {
+            model_text:
+                "用户拒绝了这次浏览器操作。不要重复同一操作；请说明情况，或改用不需要该操作的方案。"
+                    .to_string(),
+            step_status: "denied".to_string(),
+            step_output: "用户拒绝执行".to_string(),
+            attachments: Vec::new(),
+            usage: TokenUsage::default(),
+        };
+    }
+    let _ = state.db.set_task_status(task_id, TASK_RUNNING, None);
+    let _ = state.db.set_step_status(step_id, "running", None);
+    let _ = emit_task(sink, state, task_id);
+    let started = Instant::now();
+    let result = browser::execute_agent_tool(tool, raw_args).await;
+    let duration_ms = started.elapsed().as_millis() as i64;
+    let outcome = match result {
+        Ok(text) => {
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    Some(0),
+                    duration_ms,
+                    &truncate_chars(&text, 400),
+                );
+            }
+            ToolOutcome::success(
+                truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                truncate_text(&text, STEP_OUTPUT_CHARS),
+            )
+        }
+        Err(message) => {
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    Some(1),
+                    duration_ms,
+                    &truncate_chars(&message, 400),
+                );
+            }
+            ToolOutcome::failed(
+                truncate_text(&format!("浏览器操作失败：{message}"), MODEL_TOOL_OUTPUT_CHARS),
+                "failed",
+            )
+        }
+    };
+    let _ = emit_task(sink, state, task_id);
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_computer_tool(
     sink: &EventSink,
     state: &AppState,
@@ -2685,6 +3272,12 @@ async fn run_computer_tool(
                 .db
                 .set_step_status(step_id, "denied", Some(&deny_reason));
             let _ = emit_task(sink, state, task_id);
+            if state.is_unattended(task_id) {
+                state.abort_task(
+                    task_id,
+                    format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                );
+            }
             return ToolOutcome {
                 model_text: format!(
                     "该电脑操作被安全规则禁止：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
@@ -3133,6 +3726,12 @@ async fn run_external_tool(
                 .db
                 .set_step_status(step_id, "denied", Some(&deny_reason));
             let _ = emit_task(sink, state, task_id);
+            if state.is_unattended(task_id) {
+                state.abort_task(
+                    task_id,
+                    format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                );
+            }
             return ToolOutcome {
                 model_text: format!(
                     "该 MCP 工具调用被安全规则禁止：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
@@ -3300,6 +3899,14 @@ async fn request_approval(
     rule_source: Option<String>,
     mcp: Option<(String, String, String)>,
 ) -> (bool, Option<String>) {
+    if state.is_unattended(task_id) {
+        let reason = format!(
+            "自动化无人值守运行：{tool_name}（{}）需要人工审批，已终止本次运行。可在权限设置中把它设为 allow 后重试。",
+            truncate_chars(&command, 60)
+        );
+        state.abort_task(task_id, reason);
+        return (false, Some("automation:unattended".to_string()));
+    }
     let approval_id = new_id();
     let (sender, receiver) =
         tokio::sync::oneshot::channel::<crate::state::ApprovalReply>();
@@ -3450,6 +4057,12 @@ async fn run_file_delete(
                 .db
                 .set_step_status(step_id, "denied", Some(&deny_reason));
             let _ = emit_task(sink, state, task_id);
+            if state.is_unattended(task_id) {
+                state.abort_task(
+                    task_id,
+                    format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                );
+            }
             return ToolOutcome {
                 model_text: format!(
                     "该文件删除被安全规则禁止：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
@@ -3716,12 +4329,27 @@ fn execute_tool<'a>(
             }
         }
         "task_status" => run_task_status(tools, &parsed_args),
+        "session_search" => run_session_search(state, &parsed_args),
+        "session_read" => run_session_read(state, &parsed_args),
         "env_probe" => {
             let summary = crate::runtime::env_summary();
             ToolOutcome::success(
                 truncate_text(&summary, MODEL_TOOL_OUTPUT_CHARS),
                 truncate_text(&summary, STEP_OUTPUT_CHARS),
             )
+        }
+        "render_preview" => run_render_preview(state, tools, &parsed_args).await,
+        name if browser::is_tool(name) => {
+            run_browser_tool(
+                sink,
+                state,
+                session_id,
+                task_id,
+                &step.id,
+                name,
+                &parsed_args,
+            )
+            .await
         }
         "explore" => {
             if tools.depth > 0 {
@@ -4035,10 +4663,14 @@ async fn run_task_inner(
     }
     tools_payload.push(todo_tool_definition());
     tools_payload.push(task_status_tool_definition());
+    tools_payload.push(session_search_tool_definition());
+    tools_payload.push(session_read_tool_definition());
+    tools_payload.extend(browser_tool_definitions());
     if !roots.is_empty() {
         tools_payload.push(explore_tool_definition());
         tools_payload.push(task_tool_definition());
         tools_payload.push(env_probe_tool_definition());
+        tools_payload.push(render_preview_tool_definition());
     }
     tools_payload.extend(external_payload);
     if tools.skill_tools_enabled {
@@ -4064,9 +4696,20 @@ async fn run_task_inner(
     if let Some(memory) = memory_snapshot.prompt_section() {
         base_prompt.push_str(&memory);
     }
+    base_prompt.push_str(
+        "\n\n## 历史会话\n需要回顾过往讨论（例如“上次/上周那版方案怎么定的”）时，先用 session_search 按关键词搜索历史消息，再用 session_read 读取命中会话的上下文；引用历史结论时说明来源会话标题与时间，不要凭空编造。",
+    );
+    base_prompt.push_str(
+        "\n\n## 内置浏览器\n静态页面优先用 web_fetch；需要登录态、JS 交互或点击流程时用 browser_open 打开网页，browser_snapshot 获取元素编号与页面文本，再用 browser_click / browser_type / browser_press 操作，browser_extract 读取正文。元素 ref 每次快照后可能变化，操作前先取最新快照；操作后重新快照确认结果。",
+    );
+    if state.is_unattended(task_id) {
+        base_prompt.push_str(
+            "\n\n## 自动化无人值守运行\n本次运行由自动化计划触发，无人实时值守：仅自动放行权限中设为 allow 的操作，任何需要审批的操作都会直接终止本次运行。若缺少权限，请直接说明需要放行哪条工具或命令规则。",
+        );
+    }
     if !roots.is_empty() {
         base_prompt.push_str(&format!(
-            "\n\n## 运行环境（自动探测）\n{}\n如需复查可用 env_probe；若缺少运行时，不要反复盲试，直接说明需要安装或改用其他方案。",
+            "\n\n## 运行环境（自动探测）\n{}\n如需复查可用 env_probe；缺少 Office 库或 LibreOffice 时不要反复盲试脚本，直接说明缺少项并提示用户在 设置 → 运行环境 点击「一键安装 Office 库」，或改用不依赖它们的方式。",
             crate::runtime::env_summary()
         ));
     }
@@ -4081,6 +4724,9 @@ async fn run_task_inner(
     loop {
         if *cancel_rx.borrow() {
             return Ok(RunOutcome::Cancelled);
+        }
+        if let Some(reason) = state.take_task_abort(task_id) {
+            return Err(AppError::msg(reason));
         }
         rounds += 1;
         let spent_tokens =
@@ -4443,6 +5089,9 @@ async fn run_task_inner(
                     _ = wait_cancelled(&mut cancel_rx) => return Ok(RunOutcome::Cancelled),
                     outcome = execute_tool(sink, state, &tools, session_id, task_id, call) => outcome,
                 };
+                if let Some(reason) = state.take_task_abort(task_id) {
+                    return Err(AppError::msg(reason));
+                }
                 let usage = tool_outcome.usage;
                 if !usage.is_empty() {
                     total_input_tokens += usage.input;
@@ -4492,6 +5141,7 @@ pub async fn run_task(sink: EventSink, state: AppState, session_id: String, task
     let result = run_task_inner(&sink, &state, &session_id, &task_id, cancel_rx).await;
     state.unregister_cancel(&task_id);
     state.clear_steers(&task_id);
+    state.clear_unattended(&task_id);
     state.processes.stop_task_processes(&task_id);
     for info in state.processes.list(Some(&task_id), None) {
         emit_process_update(&sink, &info, None, 0);
@@ -4814,9 +5464,13 @@ mod tests {
             memory_root,
             snapshots_root,
             screenshots_root,
+            attachments_root: std::env::temp_dir().join(format!("openwork-attachments-{}", new_id())),
             approvals: Arc::new(Mutex::new(HashMap::new())),
             cancels: Arc::new(Mutex::new(HashMap::new())),
             steers: Arc::new(Mutex::new(HashMap::new())),
+            unattended: Arc::new(Mutex::new(HashSet::new())),
+            aborts: Arc::new(Mutex::new(HashMap::new())),
+            automation_runs: Arc::new(Mutex::new(HashSet::new())),
             terminals: crate::terminal::TerminalManager::default(),
             processes: crate::process::ProcessManager::default(),
             permissions: permissions::PermissionStore::open(&config_dir).unwrap(),
@@ -4895,7 +5549,22 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect();
-        assert_eq!(tool_names, vec!["todo_write", "task_status", "memory"]);
+        assert_eq!(
+            tool_names,
+            vec![
+                "todo_write",
+                "task_status",
+                "session_search",
+                "session_read",
+                "browser_open",
+                "browser_snapshot",
+                "browser_click",
+                "browser_type",
+                "browser_press",
+                "browser_extract",
+                "memory"
+            ]
+        );
         let system = requests[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("未指定工作区"));
 
@@ -6481,5 +7150,40 @@ mod tests {
             .iter()
             .any(|event| event["type"] == "sessionUpdated"));
         let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[test]
+    fn user_message_with_attachments_inlines_images_and_lists_files() {
+        let dir = std::env::temp_dir().join(format!("openwork-user-att-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("shot.png");
+        std::fs::write(&image, [137u8, 80, 78, 71]).unwrap();
+        let doc = dir.join("contract.pdf");
+        std::fs::write(&doc, b"pdf").unwrap();
+        let mut user = message("user", "帮我看下这份合同和截图");
+        user.attachments = Some(vec![
+            MessageAttachment {
+                mime: "image/png".to_string(),
+                path: image.to_string_lossy().to_string(),
+            },
+            MessageAttachment {
+                mime: "application/pdf".to_string(),
+                path: doc.to_string_lossy().to_string(),
+            },
+        ]);
+        let history = build_llm_history(&[user], "sys", false);
+        let content = &history[1]["content"];
+        let parts = content.as_array().expect("user content should be multimodal");
+        assert_eq!(parts[0]["type"], "text");
+        let text = parts[0]["text"].as_str().unwrap();
+        assert!(text.contains("[用户附件]"));
+        assert!(text.contains("shot.png"));
+        assert!(text.contains("contract.pdf"));
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

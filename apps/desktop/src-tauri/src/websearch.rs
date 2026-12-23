@@ -90,6 +90,7 @@ pub fn api_key_for(db: &Db, spec: &ProviderSpec) -> String {
     db.get_setting(&key_setting(spec.id))
         .ok()
         .flatten()
+        .map(|value| crate::secrets::open_or_original(&value))
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .or_else(|| {

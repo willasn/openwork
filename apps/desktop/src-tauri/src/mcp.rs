@@ -1501,7 +1501,7 @@ fn docx_heading_level(value: &str) -> Option<usize> {
     )
 }
 
-fn extract_docx_summary(bytes: &[u8]) -> Result<String, String> {
+pub(crate) fn extract_docx_summary(bytes: &[u8]) -> Result<String, String> {
     let xml = read_zip_entry(bytes, "word/document.xml")?;
     let mut reader = quick_xml::Reader::from_str(&xml);
     let mut lines: Vec<String> = Vec::new();
@@ -1653,7 +1653,7 @@ fn extract_docx_summary(bytes: &[u8]) -> Result<String, String> {
     Ok(result)
 }
 
-fn extract_pptx_summary(bytes: &[u8]) -> Result<String, String> {
+pub(crate) fn extract_pptx_summary(bytes: &[u8]) -> Result<String, String> {
     let names = zip_entry_names(bytes)?;
     let mut slides: Vec<(u32, String)> = names
         .iter()

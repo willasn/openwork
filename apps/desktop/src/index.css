@@ -133,6 +133,17 @@
   }
 }
 
+@keyframes home-title-in {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+  }
+}
+
 @keyframes caret-blink {
   0%,
   50% {
@@ -237,6 +248,10 @@
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
+  }
+
+  .home-title-fade {
+    animation: home-title-in 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .scroll-thin {

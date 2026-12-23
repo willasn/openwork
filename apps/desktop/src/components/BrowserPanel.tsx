@@ -88,6 +88,22 @@ export function BrowserPanel({ active }: { active: boolean }) {
 
   useEffect(() => {
     let disposed = false;
+    api
+      .browserState()
+      .then((state) => {
+        if (disposed || !state?.url) return;
+        setUrl(state.url);
+        setInput(state.url);
+        setHasPage(true);
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
     const unlisteners: UnlistenFn[] = [];
     const setup = async () => {
       const unlistenNavigated = await api.listenBrowserNavigated((next) => {

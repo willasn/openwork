@@ -16,13 +16,18 @@ import {
   ChevronRight,
   Coins,
   Copy,
+  GitBranch,
   Loader2,
+  Paperclip,
+  Pencil,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   XCircle,
   Zap,
 } from "lucide-react";
-import type { Message, Task, TaskStep } from "../lib/types";
+import { api } from "../lib/api";
+import type { Message, MessageAttachment, Task, TaskStep } from "../lib/types";
 import { useScrollFade } from "../lib/useScrollFade";
 import {
   cn,
@@ -110,16 +115,203 @@ function CopyMessageButton({
   );
 }
 
-function UserMessage({ message, highlight }: { message: Message; highlight?: string }) {
+function IconAction({
+  label,
+  disabled,
+  onClick,
+  children,
+}: {
+  label: string;
+  disabled?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      disabled={disabled}
+      onClick={onClick}
+      className="flex size-6 items-center justify-center rounded-md text-faint transition hover:bg-surface hover:text-ink disabled:opacity-40"
+    >
+      {children}
+    </button>
+  );
+}
+
+function AttachmentView({ attachment }: { attachment: MessageAttachment }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const isImage = attachment.mime.toLowerCase().startsWith("image/");
+  const name = attachment.path.split(/[\\/]/).pop() || "附件";
+  useEffect(() => {
+    if (!isImage) return;
+    let cancelled = false;
+    api
+      .previewAttachment(attachment.path)
+      .then((data) => {
+        if (!cancelled) setSrc(data);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [attachment.path, isImage]);
+  if (isImage) {
+    return src ? (
+      <img
+        src={src}
+        alt={name}
+        title={name}
+        className="max-h-44 max-w-full rounded-xl border border-brand/10 object-contain"
+      />
+    ) : (
+      <span className="inline-flex h-20 w-28 items-center justify-center rounded-xl border border-brand/10 bg-white/60 px-2 text-center text-[11px] text-muted">
+        {name}
+      </span>
+    );
+  }
+  return (
+    <span
+      title={attachment.path}
+      className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-brand/10 bg-white/60 px-2.5 py-1.5 text-[12px] text-ink-soft"
+    >
+      <Paperclip className="size-3.5 shrink-0 text-muted" strokeWidth={1.8} />
+      <span className="truncate">{name}</span>
+    </span>
+  );
+}
+
+function UserMessage({
+  message,
+  highlight,
+  hasLater,
+  busy,
+}: {
+  message: Message;
+  highlight?: string;
+  hasLater: boolean;
+  busy: boolean;
+}) {
   const createdAt = formatFullDateTime(message.createdAt);
+  const attachments = message.attachments ?? [];
+  const sessionId = useAppStore((state) => state.activeSessionId);
+  const editAndResend = useAppStore((state) => state.editAndResend);
+  const branchFromMessage = useAppStore((state) => state.branchFromMessage);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.content);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!editing) setDraft(message.content);
+  }, [message.content, editing]);
+
+  const retry = async () => {
+    if (!sessionId || busy) return;
+    if (hasLater && !window.confirm("将丢弃这条消息之后的内容并重新执行，是否继续？")) return;
+    await editAndResend(sessionId, message.id, message.content, message.attachments ?? undefined);
+  };
+
+  const save = async () => {
+    if (!sessionId || saving) return;
+    const content = draft.trim();
+    if (!content && attachments.length === 0) return;
+    setSaving(true);
+    try {
+      const ok = await editAndResend(
+        sessionId,
+        message.id,
+        content,
+        message.attachments ?? undefined,
+      );
+      if (ok) setEditing(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <div className="flex animate-fade-up flex-col items-end gap-1">
+        <div className="w-full max-w-[82%] rounded-2xl rounded-br-md border border-brand/30 bg-surface px-4 py-3 text-[14px] leading-[1.7] text-ink shadow-[0_1px_1px_rgba(63,109,246,0.04)] ring-4 ring-brand/8">
+          <textarea
+            autoFocus
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            rows={Math.min(8, Math.max(2, draft.split("\n").length))}
+            className="scroll-thin w-full resize-none bg-transparent outline-none"
+            aria-label="编辑消息"
+          />
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-faint">保存后将丢弃此后的对话并重新执行</span>
+            <div className="flex shrink-0 gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDraft(message.content);
+                  setEditing(false);
+                }}
+                className="rounded-lg px-2.5 py-1 text-[12px] text-muted transition hover:bg-canvas"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={saving || (!draft.trim() && attachments.length === 0)}
+                onClick={() => void save()}
+                className="rounded-lg bg-brand px-2.5 py-1 text-[12px] font-semibold text-white transition hover:bg-brand-strong disabled:opacity-50"
+              >
+                {saving ? "发送中…" : "保存并重发"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex animate-fade-up flex-col items-end gap-1">
-      <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md border border-brand/10 bg-brand-soft px-4 py-3 text-[14px] leading-[1.7] text-ink shadow-[0_1px_1px_rgba(63,109,246,0.04)]">
-        <HighlightMatches text={message.content} query={highlight} />
+      <div className="max-w-[82%] rounded-2xl rounded-br-md border border-brand/10 bg-brand-soft px-4 py-3 text-[14px] leading-[1.7] text-ink shadow-[0_1px_1px_rgba(63,109,246,0.04)]">
+        {attachments.length > 0 && (
+          <div className={cn("flex flex-wrap justify-end gap-2", message.content.trim() && "mb-2")}>
+            {attachments.map((attachment, index) => (
+              <AttachmentView key={`${attachment.path}-${index}`} attachment={attachment} />
+            ))}
+          </div>
+        )}
+        {message.content.trim() && (
+          <div className="whitespace-pre-wrap break-words">
+            <HighlightMatches text={message.content} query={highlight} />
+          </div>
+        )}
       </div>
       <div className="flex items-center gap-1.5">
         {createdAt && <span className="text-[12px] text-faint tabular-nums">{createdAt}</span>}
         <CopyMessageButton text={message.content} label="复制问题" className="-my-1" />
+        <IconAction
+          label="编辑并重发"
+          disabled={busy}
+          onClick={() => {
+            setDraft(message.content);
+            setEditing(true);
+          }}
+        >
+          <Pencil className="size-3" strokeWidth={1.8} />
+        </IconAction>
+        <IconAction label={hasLater ? "从这里重试（丢弃后续内容）" : "重新发送"} disabled={busy} onClick={() => void retry()}>
+          <RotateCcw className="size-3" strokeWidth={1.8} />
+        </IconAction>
+        <IconAction
+          label="从这里分支会话"
+          disabled={busy || !sessionId}
+          onClick={() => {
+            if (!sessionId) return;
+            void branchFromMessage(sessionId, message.id);
+          }}
+        >
+          <GitBranch className="size-3" strokeWidth={1.8} />
+        </IconAction>
       </div>
     </div>
   );
@@ -863,6 +1055,9 @@ interface AssistantMessageProps {
   streamingContent: string;
   streamingReasoning: string;
   highlight?: string;
+  busy: boolean;
+  isLatest: boolean;
+  branchMessageId: string | null;
 }
 
 const AssistantMessage = memo(function AssistantMessage({
@@ -872,6 +1067,9 @@ const AssistantMessage = memo(function AssistantMessage({
   streamingContent,
   streamingReasoning,
   highlight,
+  busy,
+  isLatest,
+  branchMessageId,
 }: AssistantMessageProps) {
   const steps = task?.steps ?? EMPTY_STEPS;
   const segments = useMemo(
@@ -887,6 +1085,47 @@ const AssistantMessage = memo(function AssistantMessage({
   const showCopy = Boolean(conclusion) && !conclusion?.streaming;
   const createdAt = turn.createdAt || task?.createdAt || "";
   const hasBody = showProcess || Boolean(conclusion) || showThinking;
+  const sessionId = useAppStore((state) => state.activeSessionId);
+  const regenerateMessage = useAppStore((state) => state.regenerateMessage);
+  const branchFromMessage = useAppStore((state) => state.branchFromMessage);
+  const [regenerating, setRegenerating] = useState(false);
+  const canAct = !active && !live;
+  const actionCount = (showCopy ? 1 : 0) + (branchMessageId && sessionId ? 1 : 0) + (isLatest ? 1 : 0);
+  const outcomeActions = canAct && actionCount > 0 ? (
+    <span className="flex items-center gap-0.5">
+      {showCopy && conclusion && (
+        <CopyMessageButton text={conclusion.content} label="复制回答" className="-ml-1 size-5" />
+      )}
+      {branchMessageId && sessionId && (
+        <IconAction
+          label="从这条回复分支会话"
+          disabled={busy}
+          onClick={() => void branchFromMessage(sessionId, branchMessageId)}
+        >
+          <GitBranch className="size-3" strokeWidth={1.8} />
+        </IconAction>
+      )}
+      {isLatest && (
+        <IconAction
+          label="重新生成"
+          disabled={busy || regenerating}
+          onClick={async () => {
+            if (!sessionId) return;
+            setRegenerating(true);
+            try {
+              await regenerateMessage(sessionId);
+            } finally {
+              setRegenerating(false);
+            }
+          }}
+        >
+          <RefreshCw className={cn("size-3", regenerating && "animate-spin")} strokeWidth={1.8} />
+        </IconAction>
+      )}
+    </span>
+  ) : showCopy && conclusion ? (
+    <CopyMessageButton text={conclusion.content} label="复制回答" className="-ml-1 size-5" />
+  ) : undefined;
 
   return (
     <div className="flex animate-fade-up gap-3.5">
@@ -920,27 +1159,10 @@ const AssistantMessage = memo(function AssistantMessage({
           <TaskOutcome
             task={task}
             className={hasBody ? "mt-2" : undefined}
-            leading={
-              showCopy && conclusion ? (
-                <CopyMessageButton
-                  text={conclusion.content}
-                  label="复制回答"
-                  className="-ml-1 size-5"
-                />
-              ) : undefined
-            }
+            leading={outcomeActions}
           />
         ) : (
-          showCopy &&
-          conclusion && (
-            <div className={cn(hasBody && "mt-2")}>
-              <CopyMessageButton
-                text={conclusion.content}
-                label="复制回答"
-                className="-ml-1 size-5"
-              />
-            </div>
-          )
+          outcomeActions && <div className={cn(hasBody && "mt-2")}>{outcomeActions}</div>
         )}
         {task &&
           !active &&
@@ -979,7 +1201,10 @@ function RevertTaskFilesButton({ taskId }: { taskId: string }) {
 
 function FailedTaskCard({ task }: { task: Task }) {
   const resumeTask = useAppStore((state) => state.resumeTask);
+  const sessionId = useAppStore((state) => state.activeSessionId);
+  const regenerateMessage = useAppStore((state) => state.regenerateMessage);
   const [resuming, setResuming] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const error = task.error ?? "任务执行被中断";
   const configHint = /模型|HTTP|连接|API|响应|超时/i.test(error);
   return (
@@ -997,22 +1222,41 @@ function FailedTaskCard({ task }: { task: Task }) {
             可以在左下角设置里检查模型配置，然后重新发送。
           </div>
         )}
-        <button
-          type="button"
-          disabled={resuming}
-          onClick={async () => {
-            setResuming(true);
-            try {
-              await resumeTask(task.id);
-            } finally {
-              setResuming(false);
-            }
-          }}
-          className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
-        >
-          <RotateCcw className="size-3" strokeWidth={1.8} />
-          {resuming ? "正在继续…" : "继续运行"}
-        </button>
+        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={resuming}
+            onClick={async () => {
+              setResuming(true);
+              try {
+                await resumeTask(task.id);
+              } finally {
+                setResuming(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
+          >
+            <RotateCcw className="size-3" strokeWidth={1.8} />
+            {resuming ? "正在继续…" : "继续运行"}
+          </button>
+          <button
+            type="button"
+            disabled={retrying || !sessionId}
+            onClick={async () => {
+              if (!sessionId) return;
+              setRetrying(true);
+              try {
+                await regenerateMessage(sessionId);
+              } finally {
+                setRetrying(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:bg-canvas disabled:opacity-60"
+          >
+            <RefreshCw className="size-3" strokeWidth={1.8} />
+            {retrying ? "正在重试…" : "重新生成"}
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -1150,11 +1394,16 @@ export function MessageList({
           </div>
         ) : showEmpty ? null : (
           <div className="mx-auto w-full max-w-[800px] space-y-7 px-7 pb-8 pt-7">
-            {turns.list.map((turn) => {
+            {turns.list.map((turn, index) => {
               if (turn.kind === "user") {
                 return (
                   <div key={turn.key} data-turn-key={turn.key}>
-                    <UserMessage message={turn.message} highlight={messageHighlight} />
+                    <UserMessage
+                      message={turn.message}
+                      highlight={messageHighlight}
+                      hasLater={index < turns.list.length - 1}
+                      busy={loading || Boolean(activeTask)}
+                    />
                   </div>
                 );
               }
@@ -1168,6 +1417,9 @@ export function MessageList({
                   streamingContent={live ? (streaming?.content ?? "") : ""}
                   streamingReasoning={live ? (streaming?.reasoning ?? "") : ""}
                   highlight={messageHighlight}
+                  busy={loading || Boolean(activeTask)}
+                  isLatest={index === turns.list.length - 1}
+                  branchMessageId={turn.messages[turn.messages.length - 1]?.id ?? null}
                 />
               );
             })}

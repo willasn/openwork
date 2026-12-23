@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ComponentType } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState, type ComponentType } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeft,
@@ -20,12 +20,14 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Save,
   Search,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Sun,
   Trash2,
+  Undo2,
   Upload,
 } from "lucide-react";
 import { AddModelDialog } from "./AddModelDialog";
@@ -35,6 +37,8 @@ import { RulesPanel } from "./RulesPanel";
 import { api } from "../lib/api";
 import { THINKING_EFFORT_OPTIONS, resolveModelConfig } from "../lib/modelConfig";
 import type {
+  ConfigFileName,
+  ConfigFilesView,
   GitSyncConfigView,
   HistoryStats,
   McpServerInput,
@@ -62,6 +66,16 @@ const API_TYPE_LABELS: Record<string, string> = {
   responses: "Responses API",
   anthropic_messages: "Anthropic Messages API",
 };
+
+const CodeEditor = lazy(() =>
+  import("./CodeEditor").then((module) => ({ default: module.CodeEditor })),
+);
+
+const CONFIG_FILES: { name: ConfigFileName; file: string; label: string }[] = [
+  { name: "models", file: "models.json", label: "模型" },
+  { name: "mcp", file: "mcp.json", label: "MCP" },
+  { name: "skills", file: "skills.json", label: "技能" },
+];
 
 const SECTION_GROUPS = [
   {
@@ -96,8 +110,8 @@ const SECTION_GROUPS = [
         keywords: "联网搜索 web exa tavily parallel firecrawl perplexity tinyfish 电脑控制 截屏 屏幕 鼠标 键盘 桌面 computer",
         icon: SlidersHorizontal,
       },
-      { id: "mcp", label: "MCP 服务", keywords: "外部服务 工具 server stdio http", icon: Plug },
-      { id: "skills", label: "技能", keywords: "skill skills 技能库 模板", icon: Sparkles },
+      { id: "mcp", label: "MCP连接器", keywords: "MCP 服务 连接器 外部服务 工具 server stdio http", icon: Plug },
+      { id: "skills", label: "skill技能", keywords: "skill skills 技能库 模板", icon: Sparkles },
     ],
   },
   {
@@ -108,6 +122,12 @@ const SECTION_GROUPS = [
         label: "Git 同步",
         keywords: "git 同步 sync 备份 仓库 分支 私有 token 令牌 gitlab gitea gitee github",
         icon: GitBranch,
+      },
+      {
+        id: "config",
+        label: "配置文件",
+        keywords: "配置文件 原始 json models mcp skills 编辑 查看 模型 服务 技能",
+        icon: FileJson,
       },
     ],
   },
@@ -167,6 +187,14 @@ const PERMISSION_GROUPS = [
     rows: [
       { key: "web_search", label: "联网搜索" },
       { key: "web_fetch", label: "网页读取" },
+    ],
+  },
+  {
+    title: "浏览器",
+    rows: [
+      { key: "browser_snapshot", label: "页面快照" },
+      { key: "browser_extract", label: "提取正文" },
+      { key: "browser_*", label: "浏览器交互（通配）" },
     ],
   },
   {
@@ -372,6 +400,7 @@ export function SettingsDialog() {
   const [runtimeEnvLoading, setRuntimeEnvLoading] = useState(false);
   const [runtimeEnvRefreshing, setRuntimeEnvRefreshing] = useState(false);
   const [runtimeEnvError, setRuntimeEnvError] = useState<string | null>(null);
+  const [runtimeInstallBusy, setRuntimeInstallBusy] = useState(false);
   const [historyStats, setHistoryStats] = useState<HistoryStats | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyClearing, setHistoryClearing] = useState(false);
@@ -386,7 +415,17 @@ export function SettingsDialog() {
   const [gitTested, setGitTested] = useState(false);
   const [gitTesting, setGitTesting] = useState(false);
   const [gitSyncing, setGitSyncing] = useState(false);
+  const [gitAutoSaving, setGitAutoSaving] = useState(false);
   const [gitMessage, setGitMessage] = useState<{
+    tone: "ok" | "error";
+    text: string;
+  } | null>(null);
+  const [configFiles, setConfigFiles] = useState<ConfigFilesView | null>(null);
+  const [configName, setConfigName] = useState<ConfigFileName>("models");
+  const [configDrafts, setConfigDrafts] = useState<Partial<Record<ConfigFileName, string>>>({});
+  const [configLoading, setConfigLoading] = useState(false);
+  const [configSaving, setConfigSaving] = useState(false);
+  const [configMessage, setConfigMessage] = useState<{
     tone: "ok" | "error";
     text: string;
   } | null>(null);
@@ -427,6 +466,20 @@ export function SettingsDialog() {
       setRuntimeEnvError(errorMessage(caught));
     } finally {
       setRuntimeEnvRefreshing(false);
+    }
+  };
+
+  const installOfficeLibraries = async () => {
+    if (runtimeInstallBusy) return;
+    setRuntimeInstallBusy(true);
+    setRuntimeEnvError(null);
+    try {
+      setRuntimeEnv(await api.installOfficeLibraries());
+      showToast("Office 库已安装", "info");
+    } catch (caught) {
+      showToast(errorMessage(caught), "error");
+    } finally {
+      setRuntimeInstallBusy(false);
     }
   };
 
@@ -488,6 +541,32 @@ export function SettingsDialog() {
   }, [setSkills]);
 
   useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    api
+      .listenGitConfigUpdated(() => {
+        api
+          .listMcpServers()
+          .then((servers) => {
+            if (!cancelled) {
+              setMcpServers(servers);
+              setMcpError(null);
+            }
+          })
+          .catch(() => {});
+      })
+      .then((stop) => {
+        if (cancelled) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
     if (activeSection !== "git" || gitConfig) return;
     let cancelled = false;
     setGitLoading(true);
@@ -512,6 +591,24 @@ export function SettingsDialog() {
       cancelled = true;
     };
   }, [activeSection, gitConfig]);
+
+  const loadConfigFiles = async () => {
+    setConfigLoading(true);
+    try {
+      setConfigFiles(await api.getConfigFiles());
+      setConfigMessage(null);
+    } catch (caught) {
+      setConfigMessage({ tone: "error", text: errorMessage(caught) });
+    } finally {
+      setConfigLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeSection !== "config" || configFiles) return;
+    void loadConfigFiles();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection, configFiles]);
 
   const resetGitTest = () => {
     setGitTested(false);
@@ -573,6 +670,19 @@ export function SettingsDialog() {
     }
   };
 
+  const toggleGitAutoSync = async (enabled: boolean) => {
+    if (!gitConfig || gitAutoSaving) return;
+    setGitAutoSaving(true);
+    try {
+      const view = await api.setGitAutoSync(enabled);
+      setGitConfig(view);
+    } catch (caught) {
+      showToast(errorMessage(caught), "error");
+    } finally {
+      setGitAutoSaving(false);
+    }
+  };
+
   const replaceMcpServer = (view: McpServerView) => {
     setMcpServers((prev) => {
       const index = prev.findIndex((item) => item.id === view.id);
@@ -628,6 +738,94 @@ export function SettingsDialog() {
       showToast(errorMessage(caught), "error");
     } finally {
       setSkillsLoading(false);
+    }
+  };
+
+  const configMeta = CONFIG_FILES.find((item) => item.name === configName) ?? CONFIG_FILES[0];
+  const configText = configFiles ? (configDrafts[configName] ?? configFiles[configName]) : "";
+  const configDirty = Boolean(
+    configFiles &&
+      configDrafts[configName] !== undefined &&
+      configDrafts[configName] !== configFiles[configName],
+  );
+  const configSyntaxError = useMemo(() => {
+    if (!configFiles) return null;
+    try {
+      JSON.parse(configText);
+      return null;
+    } catch (caught) {
+      return errorMessage(caught);
+    }
+  }, [configFiles, configText]);
+
+  const undoConfigDraft = () => {
+    setConfigDrafts((prev) => {
+      const next = { ...prev };
+      delete next[configName];
+      return next;
+    });
+    setConfigMessage(null);
+  };
+
+  const openConfigDir = async () => {
+    try {
+      await api.openConfigDir();
+    } catch (caught) {
+      showToast(errorMessage(caught), "error");
+    }
+  };
+
+  const formatConfigFile = () => {
+    try {
+      const formatted = `${JSON.stringify(JSON.parse(configText), null, 2)}\n`;
+      setConfigDrafts((prev) => ({ ...prev, [configName]: formatted }));
+      setConfigMessage(null);
+    } catch (caught) {
+      setConfigMessage({ tone: "error", text: `JSON 语法错误：${errorMessage(caught)}` });
+    }
+  };
+
+  const saveConfigFile = async () => {
+    if (!configFiles || configSaving || !configDirty) return;
+    const text = configText;
+    try {
+      JSON.parse(text);
+    } catch (caught) {
+      setConfigMessage({ tone: "error", text: `JSON 语法错误：${errorMessage(caught)}` });
+      return;
+    }
+    setConfigSaving(true);
+    setConfigMessage(null);
+    const name = configName;
+    try {
+      const settings = await api.saveConfigFile(name, text);
+      const bootstrap = useAppStore.getState().bootstrap;
+      if (bootstrap) {
+        useAppStore.setState({ bootstrap: { ...bootstrap, settings } });
+      }
+      const stored = `${text.trimEnd()}\n`;
+      setConfigFiles((prev) => (prev ? { ...prev, [name]: stored } : prev));
+      setConfigDrafts((prev) => {
+        const next = { ...prev };
+        delete next[name];
+        return next;
+      });
+      if (name === "models") {
+        await loadModelProviders();
+      } else {
+        if (name === "mcp") {
+          setMcpServers(await api.listMcpServers());
+        }
+        await refreshSkills();
+      }
+      setConfigMessage({
+        tone: "ok",
+        text: `${CONFIG_FILES.find((item) => item.name === name)?.file} 已保存`,
+      });
+    } catch (caught) {
+      setConfigMessage({ tone: "error", text: errorMessage(caught) });
+    } finally {
+      setConfigSaving(false);
     }
   };
 
@@ -1616,6 +1814,28 @@ export function SettingsDialog() {
                           使用访问令牌（Token）或密码访问仓库，仅保存于本机。
                         </span>
                       </label>
+                      <div className="col-span-2 flex items-center justify-between gap-3 border-t border-line/70 pt-3">
+                        <span className="text-[12px] font-medium text-ink">自动同步</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={Boolean(gitConfig?.autoSync)}
+                          aria-label="自动同步"
+                          disabled={gitAutoSaving}
+                          onClick={() => void toggleGitAutoSync(!gitConfig?.autoSync)}
+                          className={cn(
+                            "relative h-5 w-9 shrink-0 rounded-full transition disabled:cursor-default disabled:opacity-60",
+                            gitConfig?.autoSync ? "bg-brand" : "bg-line-strong",
+                          )}
+                        >
+                          <span
+                            className={cn(
+                              "absolute top-0.5 size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(15,23,42,0.25)] transition",
+                              gitConfig?.autoSync ? "left-[18px]" : "left-0.5",
+                            )}
+                          />
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -1634,6 +1854,156 @@ export function SettingsDialog() {
 
                   <p className="mt-2 px-1 text-[11.5px] leading-[1.65] text-muted">
                     同步内容：models.json、mcp.json、skills.json 与 skills/ 目录，建议使用私有仓库。
+                  </p>
+                </section>
+              )}
+
+              {activeSection === "config" && (
+                <section className="mt-7">
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-1 rounded-lg border border-line bg-surface p-0.5">
+                      {CONFIG_FILES.map((item) => (
+                        <button
+                          key={item.name}
+                          type="button"
+                          onClick={() => {
+                            setConfigName(item.name);
+                            setConfigMessage(null);
+                          }}
+                          aria-pressed={configName === item.name}
+                          className={cn(
+                            "rounded-md px-2.5 py-1 text-[12px] font-medium transition",
+                            configName === item.name
+                              ? "bg-brand text-white"
+                              : "text-muted hover:text-ink",
+                          )}
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void openConfigDir()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+                      >
+                        <FolderOpen className="size-3.5" strokeWidth={1.8} />
+                        打开目录
+                      </button>
+                      <button
+                        type="button"
+                        onClick={undoConfigDraft}
+                        disabled={!configDirty}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas disabled:cursor-default disabled:opacity-50"
+                      >
+                        <Undo2 className="size-3.5" strokeWidth={1.9} />
+                        撤销
+                      </button>
+                      <button
+                        type="button"
+                        onClick={formatConfigFile}
+                        disabled={!configFiles}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas disabled:cursor-default disabled:opacity-50"
+                      >
+                        格式化
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void saveConfigFile()}
+                        disabled={!configDirty || configSaving}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-2.5 py-1.5 text-[12px] font-semibold text-white shadow-[0_8px_20px_-10px_rgba(63,109,246,0.8)] transition hover:bg-brand-strong disabled:cursor-default disabled:opacity-45 disabled:shadow-none"
+                      >
+                        {configSaving ? (
+                          <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+                        ) : (
+                          <Save className="size-3.5" strokeWidth={1.9} />
+                        )}
+                        保存
+                      </button>
+                    </div>
+                  </div>
+
+                  {!configFiles ? (
+                    <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface px-4 py-5 text-[12.5px] text-muted">
+                      {configLoading ? (
+                        <>
+                          <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />
+                          正在载入…
+                        </>
+                      ) : (
+                        <>
+                          <span className="flex-1">未能读取配置文件</span>
+                          <button
+                            type="button"
+                            onClick={() => void loadConfigFiles()}
+                            className="rounded-lg border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+                          >
+                            重试
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="overflow-hidden rounded-2xl border border-line bg-surface">
+                      <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-2">
+                        <span className="font-mono text-[12px] font-semibold text-ink">
+                          {configMeta.file}
+                        </span>
+                        <span
+                          className={cn(
+                            "text-[11px]",
+                            configSyntaxError ? "text-danger" : "text-muted",
+                          )}
+                        >
+                          {configSyntaxError ? "语法错误" : configDirty ? "未保存" : "已保存"}
+                        </span>
+                      </div>
+                      <div className="flex h-[380px] min-h-0 flex-col">
+                        <Suspense
+                          fallback={
+                            <div className="flex flex-1 items-center justify-center gap-2 text-[12px] text-muted">
+                              <Loader2 className="size-4 animate-spin" />
+                              正在加载编辑器…
+                            </div>
+                          }
+                        >
+                          <CodeEditor
+                            key={configName}
+                            path={configMeta.file}
+                            value={configText}
+                            ariaLabel={`编辑 ${configMeta.file}`}
+                            onChange={(next) => {
+                              setConfigDrafts((prev) => ({ ...prev, [configName]: next }));
+                              if (configMessage?.tone === "error") setConfigMessage(null);
+                            }}
+                          />
+                        </Suspense>
+                      </div>
+                    </div>
+                  )}
+
+                  {configSyntaxError ? (
+                    <div className="mt-3 rounded-xl bg-danger-soft px-3 py-2 text-[12px] leading-[1.6] text-danger">
+                      JSON 语法错误：{configSyntaxError}
+                    </div>
+                  ) : (
+                    configMessage && (
+                      <div
+                        className={cn(
+                          "mt-3 rounded-xl px-3 py-2 text-[12px] leading-[1.6]",
+                          configMessage.tone === "ok"
+                            ? "bg-brand-soft text-brand"
+                            : "bg-danger-soft text-danger",
+                        )}
+                      >
+                        {configMessage.text}
+                      </div>
+                    )
+                  )}
+
+                  <p className="mt-2 px-1 text-[11.5px] leading-[1.65] text-muted">
+                    保存后立即生效；模型与 MCP 中的密钥以明文存储，请勿使用公开仓库同步。
                   </p>
                 </section>
               )}
@@ -1877,7 +2247,7 @@ export function SettingsDialog() {
                           {runtimeEnv.python && (runtimeEnv.python.libraries.length > 0 ||
                             runtimeEnv.python.missingLibraries.length > 0) && (
                             <EnvRow label="Office 库">
-                              <div className="flex flex-wrap gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                     {runtimeEnv.python.libraries.map((lib) => (
                                       <span
                                         key={lib}
@@ -1894,6 +2264,19 @@ export function SettingsDialog() {
                                         {lib} 未安装
                                       </span>
                                     ))}
+                                    {runtimeEnv.python.missingLibraries.length > 0 && (
+                                      <button
+                                        type="button"
+                                        disabled={runtimeInstallBusy}
+                                        onClick={() => void installOfficeLibraries()}
+                                        className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink-soft transition hover:border-brand/40 hover:text-brand disabled:cursor-default disabled:opacity-60"
+                                      >
+                                        {runtimeInstallBusy && (
+                                          <Loader2 className="size-3 animate-spin" strokeWidth={2.2} />
+                                        )}
+                                        一键安装
+                                      </button>
+                                    )}
                               </div>
                             </EnvRow>
                           )}

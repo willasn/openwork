@@ -19,6 +19,7 @@ import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { Toast } from "./components/Toast";
+import { SyncNotice } from "./components/SyncNotice";
 import { AutomationView } from "./components/AutomationView";
 
 function BootScreen() {
@@ -97,6 +98,8 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    let unlistenAutoSync: (() => void) | undefined;
+    let unlistenConfigUpdated: (() => void) | undefined;
     api
       .listenAgentEvents((event) => useAppStore.getState().handleEvent(event))
       .then((stop) => {
@@ -106,10 +109,34 @@ export default function App() {
       .catch((error) => {
         console.error("failed to subscribe to agent events", error);
       });
+    api
+      .listenGitAutoSync((event) => {
+        useAppStore.getState().showSyncNotice(event.message, event.ok ? "info" : "error");
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlistenAutoSync = stop;
+      })
+      .catch((error) => {
+        console.error("failed to subscribe to auto sync events", error);
+      });
+    api
+      .listenGitConfigUpdated(() => {
+        void useAppStore.getState().refreshAfterRemoteConfig();
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlistenConfigUpdated = stop;
+      })
+      .catch((error) => {
+        console.error("failed to subscribe to config update events", error);
+      });
     void useAppStore.getState().init();
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenAutoSync?.();
+      unlistenConfigUpdated?.();
     };
   }, []);
 
@@ -314,6 +341,7 @@ export default function App() {
       {workspaceDialogOpen && <CreateWorkspaceDialog />}
       <ApprovalDialog />
       <Toast />
+      <SyncNotice />
     </div>
   );
 }

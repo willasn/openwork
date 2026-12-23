@@ -15,6 +15,10 @@ pub fn install(app: &AppHandle) {
     }
 }
 
+pub fn app_handle() -> Option<AppHandle> {
+    APP.get().cloned()
+}
+
 fn focus_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();

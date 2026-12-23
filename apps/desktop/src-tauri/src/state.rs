@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -36,9 +36,13 @@ pub struct AppState {
     pub memory_root: PathBuf,
     pub snapshots_root: PathBuf,
     pub screenshots_root: PathBuf,
+    pub attachments_root: PathBuf,
     pub approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
     pub cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pub steers: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    pub unattended: Arc<Mutex<HashSet<String>>>,
+    pub aborts: Arc<Mutex<HashMap<String, String>>>,
+    pub automation_runs: Arc<Mutex<HashSet<String>>>,
     pub terminals: TerminalManager,
     pub processes: ProcessManager,
     pub permissions: PermissionStore,
@@ -105,6 +109,59 @@ impl AppState {
     pub fn clear_steers(&self, task_id: &str) {
         let mut guard = self.steers.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(task_id);
+    }
+
+    pub fn mark_unattended(&self, task_id: &str) {
+        self.unattended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task_id.to_string());
+    }
+
+    pub fn is_unattended(&self, task_id: &str) -> bool {
+        self.unattended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(task_id)
+    }
+
+    pub fn clear_unattended(&self, task_id: &str) {
+        self.unattended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+        self.aborts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+    }
+
+    pub fn abort_task(&self, task_id: &str, reason: String) {
+        self.aborts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task_id.to_string(), reason);
+    }
+
+    pub fn take_task_abort(&self, task_id: &str) -> Option<String> {
+        self.aborts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id)
+    }
+
+    pub fn try_begin_automation_run(&self, automation_id: &str) -> bool {
+        self.automation_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(automation_id.to_string())
+    }
+
+    pub fn finish_automation_run(&self, automation_id: &str) {
+        self.automation_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(automation_id);
     }
 
     pub fn respond_approval(

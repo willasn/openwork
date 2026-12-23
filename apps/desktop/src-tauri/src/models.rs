@@ -308,6 +308,30 @@ pub struct NewArtifact<'a> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PreviewSheet {
+    pub name: String,
+    pub rows: Vec<Vec<String>>,
+    pub total_rows: usize,
+    pub total_cols: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactPreview {
+    pub artifact: Artifact,
+    pub exists: bool,
+    pub kind: String,
+    pub text: Option<String>,
+    pub data_url: Option<String>,
+    pub sheets: Option<Vec<PreviewSheet>>,
+    pub truncated: bool,
+    pub size: i64,
+    pub modified_at: Option<String>,
+    pub can_revert: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AuditEntry {
     pub seq: i64,
     pub id: String,
@@ -341,6 +365,16 @@ pub struct SearchHit {
     pub session_id: String,
     pub session_title: String,
     pub message_id: String,
+    pub snippet: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub session_title: String,
+    pub message_id: String,
+    pub role: String,
     pub snippet: String,
     pub created_at: String,
 }
@@ -478,6 +512,12 @@ pub struct GitSyncConfig {
     pub repo: String,
     #[serde(default)]
     pub branch: String,
+    #[serde(default)]
+    pub auto_sync: bool,
+    #[serde(default)]
+    pub last_sync_commit: String,
+    #[serde(default)]
+    pub last_sync_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,6 +529,7 @@ pub struct GitSyncConfigView {
     pub branch: String,
     pub has_password: bool,
     pub password_hint: Option<String>,
+    pub auto_sync: bool,
 }
 
 impl GitSyncConfig {
@@ -505,6 +546,7 @@ impl GitSyncConfig {
             },
             has_password,
             password_hint: api_key_hint(&self.password),
+            auto_sync: self.auto_sync,
         }
     }
 }
@@ -522,6 +564,8 @@ pub struct GitSyncInput {
     pub repo: String,
     #[serde(default)]
     pub branch: String,
+    #[serde(default)]
+    pub auto_sync: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -540,6 +584,29 @@ pub struct GitSyncResult {
     pub branch: String,
     pub files: usize,
     pub commit: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitAutoSyncEvent {
+    pub ok: bool,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigFilesView {
+    pub models: String,
+    pub mcp: String,
+    pub skills: String,
 }
 
 pub fn api_key_hint(api_key: &str) -> Option<String> {

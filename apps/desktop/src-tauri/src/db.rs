@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::error::{AppError, AppResult};
 use crate::models::*;
@@ -348,6 +348,9 @@ impl Db {
                 "ALTER TABLE tasks ADD COLUMN first_token_ms INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        if !Self::has_column(&conn, "tasks", "user_seq")? {
+            conn.execute("ALTER TABLE tasks ADD COLUMN user_seq INTEGER", [])?;
         }
         let has_model_names_column = {
             let mut stmt = conn.prepare("PRAGMA table_info(model_providers)")?;
@@ -1015,9 +1018,59 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn get_automation(&self, id: &str) -> AppResult<Option<Automation>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations WHERE id=?1",
+            params![id],
+            Self::automation_from_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub fn mark_automation_run(&self, id: &str, next: &str, status: &str) -> AppResult<()> {
-        self.conn().execute("UPDATE automations SET last_run_at=?1,next_run_at=?2,last_status=?3,updated_at=?1 WHERE id=?4", params![now_iso(),next,status,id])?;
+        self.conn().execute(
+            "UPDATE automations SET last_run_at=?1,next_run_at=?2,last_status=?3,updated_at=?1 WHERE id=?4",
+            params![now_iso(), next, status, id],
+        )?;
         Ok(())
+    }
+
+    pub fn set_automation_status(&self, id: &str, status: &str) -> AppResult<()> {
+        self.conn().execute(
+            "UPDATE automations SET last_run_at=?1,last_status=?2,updated_at=?1 WHERE id=?3",
+            params![now_iso(), status, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_automation_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        next_run_at: Option<&str>,
+    ) -> AppResult<Automation> {
+        let conn = self.conn();
+        let changed = match next_run_at {
+            Some(next) => conn.execute(
+                "UPDATE automations SET enabled=?1,next_run_at=?2,updated_at=?3 WHERE id=?4",
+                params![enabled as i64, next, now_iso(), id],
+            )?,
+            None => conn.execute(
+                "UPDATE automations SET enabled=?1,updated_at=?2 WHERE id=?3",
+                params![enabled as i64, now_iso(), id],
+            )?,
+        };
+        if changed == 0 {
+            return Err(AppError::msg("自动化不存在"));
+        }
+        conn.query_row(
+            "SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations WHERE id=?1",
+            params![id],
+            Self::automation_from_row,
+        )
+        .map_err(Into::into)
     }
 
     // ---------- sessions ----------
@@ -1289,6 +1342,323 @@ impl Db {
         Ok(out)
     }
 
+    pub fn get_message(&self, id: &str) -> AppResult<Option<Message>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT seq, id, session_id, task_id, role, content, reasoning, tool_calls, tool_call_id, name, created_at, attachments
+             FROM messages WHERE id = ?1",
+            params![id],
+            Self::message_from_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn update_user_message(
+        &self,
+        id: &str,
+        content: &str,
+        attachments: &[MessageAttachment],
+    ) -> AppResult<()> {
+        let attachments_raw = if attachments.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(attachments)?)
+        };
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE messages SET content = ?1, attachments = ?2 WHERE id = ?3",
+            params![content, attachments_raw, id],
+        )?;
+        if changed == 0 {
+            return Err(AppError::msg("消息不存在"));
+        }
+        Ok(())
+    }
+
+    pub fn delete_messages_after(&self, session_id: &str, seq: i64) -> AppResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1 AND seq > ?2",
+            params![session_id, seq],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_session_context(&self, session_id: &str) -> AppResult<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE sessions SET context_summary = NULL, context_cutoff_seq = 0, updated_at = ?1 WHERE id = ?2",
+            params![now_iso(), session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn task_ids_for_user_seq_at_or_after(
+        &self,
+        session_id: &str,
+        seq: i64,
+    ) -> AppResult<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM tasks WHERE session_id = ?1 AND user_seq IS NOT NULL AND user_seq >= ?2",
+        )?;
+        let ids = stmt
+            .query_map(params![session_id, seq], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
+    }
+
+    pub fn delete_tasks(&self, session_id: &str, task_ids: &[String]) -> AppResult<()> {
+        if task_ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        for task_id in task_ids {
+            tx.execute(
+                "DELETE FROM artifacts WHERE session_id = ?1 AND task_id = ?2",
+                params![session_id, task_id],
+            )?;
+            tx.execute(
+                "DELETE FROM audit_log WHERE session_id = ?1 AND task_id = ?2",
+                params![session_id, task_id],
+            )?;
+            tx.execute(
+                "DELETE FROM tasks WHERE session_id = ?1 AND id = ?2",
+                params![session_id, task_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Copies messages (and their tasks, steps, todos, artifacts) up to `up_to_seq`
+    /// from `source_session_id` into `new_session_id`.
+    pub fn branch_session_copy(
+        &self,
+        source_session_id: &str,
+        new_session_id: &str,
+        up_to_seq: i64,
+    ) -> AppResult<()> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT seq, id, session_id, task_id, role, content, reasoning, tool_calls, tool_call_id, name, created_at, attachments
+             FROM messages WHERE session_id = ?1 AND seq <= ?2 ORDER BY seq ASC",
+        )?;
+        let source_messages = stmt
+            .query_map(params![source_session_id, up_to_seq], Self::message_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let mut task_map: HashMap<String, String> = HashMap::new();
+        for message in &source_messages {
+            if let Some(task_id) = &message.task_id
+                && !task_map.contains_key(task_id)
+            {
+                task_map.insert(task_id.clone(), new_id());
+            }
+        }
+        let mut seq_map: HashMap<i64, i64> = HashMap::new();
+        for message in &source_messages {
+            let tool_calls_raw = match &message.tool_calls {
+                Some(value) => Some(serde_json::to_string(value)?),
+                None => None,
+            };
+            let attachments_raw = match &message.attachments {
+                Some(items) if !items.is_empty() => Some(serde_json::to_string(items)?),
+                _ => None,
+            };
+            let mapped_task = message
+                .task_id
+                .as_ref()
+                .and_then(|id| task_map.get(id))
+                .cloned();
+            tx.execute(
+                "INSERT INTO messages(id, session_id, task_id, role, content, reasoning, tool_calls, tool_call_id, name, attachments, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    new_id(),
+                    new_session_id,
+                    mapped_task,
+                    message.role,
+                    message.content,
+                    message.reasoning,
+                    tool_calls_raw,
+                    message.tool_call_id,
+                    message.name,
+                    attachments_raw,
+                    message.created_at
+                ],
+            )?;
+            seq_map.insert(message.seq, tx.last_insert_rowid());
+        }
+
+        for (old_task_id, new_task_id) in &task_map {
+            let row = tx
+                .query_row(
+                    "SELECT title, status, error, model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, generation_ms, first_token_ms, created_at, finished_at, user_seq
+                     FROM tasks WHERE id = ?1 AND session_id = ?2",
+                    params![old_task_id, source_session_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, i64>(7)?,
+                            row.get::<_, i64>(8)?,
+                            row.get::<_, i64>(9)?,
+                            row.get::<_, String>(10)?,
+                            row.get::<_, Option<String>>(11)?,
+                            row.get::<_, Option<i64>>(12)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                title,
+                status,
+                error,
+                model,
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+                reasoning_tokens,
+                generation_ms,
+                first_token_ms,
+                created_at,
+                finished_at,
+                user_seq,
+            )) = row
+            else {
+                continue;
+            };
+            let mapped_user_seq = user_seq.and_then(|seq| seq_map.get(&seq).copied());
+            tx.execute(
+                "INSERT INTO tasks(id, session_id, title, status, error, model, input_tokens, output_tokens, cached_tokens, reasoning_tokens, generation_ms, first_token_ms, created_at, finished_at, user_seq)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    new_task_id,
+                    new_session_id,
+                    title,
+                    status,
+                    error,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens,
+                    reasoning_tokens,
+                    generation_ms,
+                    first_token_ms,
+                    created_at,
+                    finished_at,
+                    mapped_user_seq
+                ],
+            )?;
+            let mut step_stmt = tx.prepare(
+                "SELECT id, task_id, session_id, kind, name, status, detail, output, created_at
+                 FROM task_steps WHERE task_id = ?1 ORDER BY seq ASC",
+            )?;
+            let steps = step_stmt
+                .query_map(params![old_task_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, String>(8)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(step_stmt);
+            for (_, _, _, kind, name, status, detail, output, created_at) in steps {
+                tx.execute(
+                    "INSERT INTO task_steps(id, task_id, session_id, kind, name, status, detail, output, created_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        new_id(),
+                        new_task_id,
+                        new_session_id,
+                        kind,
+                        name,
+                        status,
+                        detail,
+                        output,
+                        created_at
+                    ],
+                )?;
+            }
+            let mut todo_stmt = tx.prepare(
+                "SELECT id, content, status, position, updated_at
+                 FROM task_todos WHERE task_id = ?1 ORDER BY position ASC",
+            )?;
+            let todos = todo_stmt
+                .query_map(params![old_task_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(todo_stmt);
+            for (id, content, status, position, updated_at) in todos {
+                tx.execute(
+                    "INSERT INTO task_todos(task_id, id, content, status, position, updated_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![new_task_id, id, content, status, position, updated_at],
+                )?;
+            }
+            let mut artifact_stmt = tx.prepare(
+                "SELECT name, path, relative_path, size, mime, created_at
+                 FROM artifacts WHERE task_id = ?1 AND session_id = ?2",
+            )?;
+            let artifacts = artifact_stmt
+                .query_map(params![old_task_id, source_session_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(artifact_stmt);
+            for (name, path, relative_path, size, mime, created_at) in artifacts {
+                tx.execute(
+                    "INSERT OR IGNORE INTO artifacts(id, session_id, task_id, name, path, relative_path, size, mime, created_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        new_id(),
+                        new_session_id,
+                        new_task_id,
+                        name,
+                        path,
+                        relative_path,
+                        size,
+                        mime,
+                        created_at
+                    ],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn snippet_around(content: &str, query: &str, max_chars: usize) -> String {
         let chars: Vec<char> = content.chars().collect();
         if chars.len() <= max_chars {
@@ -1380,9 +1750,119 @@ impl Db {
         Ok(out)
     }
 
+    /// Searches user/assistant messages across all sessions for the agent's session_search tool.
+    pub fn search_session_history(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> AppResult<Vec<SessionSearchHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 20) as i64;
+        let terms: Vec<String> = q
+            .split_whitespace()
+            .map(str::trim)
+            .filter(|term| !term.is_empty())
+            .map(str::to_string)
+            .collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut out = Vec::new();
+        if terms.iter().all(|term| term.chars().count() >= 3) {
+            let match_query = terms
+                .iter()
+                .map(|term| format!("\"{}\"", term.replace('"', " ")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut stmt = conn.prepare(
+                "SELECT m.session_id, s.title, m.id, m.role,
+                        snippet(messages_fts, 0, '', '', '…', 16),
+                        m.created_at
+                 FROM messages_fts
+                 JOIN messages m ON m.seq = messages_fts.rowid
+                 JOIN sessions s ON s.id = m.session_id
+                 WHERE messages_fts MATCH ?1 AND m.content <> ''
+                   AND m.role IN ('user', 'assistant')
+                 ORDER BY rank LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![match_query, limit], |row| {
+                Ok(SessionSearchHit {
+                    session_id: row.get(0)?,
+                    session_title: row.get(1)?,
+                    message_id: row.get(2)?,
+                    role: row.get(3)?,
+                    snippet: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut clauses = vec![
+                "m.content <> ''".to_string(),
+                "m.role IN ('user', 'assistant')".to_string(),
+            ];
+            let mut values: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Integer(limit)];
+            for term in &terms {
+                let escaped = term
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                values.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
+                clauses.push(format!("m.content LIKE ?{} ESCAPE '\\'", values.len()));
+            }
+            let sql = format!(
+                "SELECT m.session_id, s.title, m.id, m.role, m.content, m.created_at
+                 FROM messages m JOIN sessions s ON s.id = m.session_id
+                 WHERE {} ORDER BY m.seq DESC LIMIT ?1",
+                clauses.join(" AND ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(values), |row| {
+                let content: String = row.get(4)?;
+                Ok(SessionSearchHit {
+                    session_id: row.get(0)?,
+                    session_title: row.get(1)?,
+                    message_id: row.get(2)?,
+                    role: row.get(3)?,
+                    snippet: Self::snippet_around(&content, q, 120),
+                    created_at: row.get(5)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     // ---------- tasks & steps ----------
 
     pub fn create_task(&self, session_id: &str, title: &str) -> AppResult<Task> {
+        self.create_task_with_user_seq(session_id, title, None)
+    }
+
+    pub fn create_task_for_message(
+        &self,
+        session_id: &str,
+        title: &str,
+        user_seq: i64,
+    ) -> AppResult<Task> {
+        self.create_task_with_user_seq(session_id, title, Some(user_seq))
+    }
+
+    fn create_task_with_user_seq(
+        &self,
+        session_id: &str,
+        title: &str,
+        user_seq: Option<i64>,
+    ) -> AppResult<Task> {
         let task = Task {
             id: new_id(),
             session_id: session_id.to_string(),
@@ -1404,14 +1884,15 @@ impl Db {
         };
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO tasks(id, session_id, title, status, error, created_at, finished_at)
-             VALUES(?1, ?2, ?3, ?4, NULL, ?5, NULL)",
+            "INSERT INTO tasks(id, session_id, title, status, error, created_at, finished_at, user_seq)
+             VALUES(?1, ?2, ?3, ?4, NULL, ?5, NULL, ?6)",
             params![
                 task.id,
                 task.session_id,
                 task.title,
                 task.status,
-                task.created_at
+                task.created_at,
+                user_seq
             ],
         )?;
         Ok(task)
@@ -2189,5 +2670,36 @@ mod tests {
         assert_eq!(artifact.id, again.id);
         assert_eq!(again.size, 9);
         assert_eq!(db.list_artifacts(&session.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_session_history_finds_user_and_assistant_messages_only() {
+        let db = Db::open_in_memory().unwrap();
+        let session = db.create_session("方案评审", None).unwrap();
+        let insert = |role: &str, content: &str| {
+            db.insert_message(NewMessage {
+                session_id: &session.id,
+                task_id: None,
+                role,
+                content,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+            })
+            .unwrap()
+        };
+        insert("user", "上周那版方案定的是先做自动化调度");
+        insert("assistant", "好的，最终方案确定为分两期交付。");
+        insert("tool", "方案工具输出不应被搜到");
+        let hits = db.search_session_history("方案确定", 8).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].role, "assistant");
+        assert_eq!(hits[0].session_title, "方案评审");
+        let short = db.search_session_history("方案", 8).unwrap();
+        assert!(short.iter().all(|hit| hit.role != "tool"));
+        assert!(short.len() >= 2);
+        assert!(db.search_session_history("不存在的词", 8).unwrap().is_empty());
     }
 }

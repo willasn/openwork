@@ -37,6 +37,9 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "process_stop",
     "screen_capture",
     "window_list",
+    "session_search",
+    "session_read",
+    "render_preview",
 ];
 
 const FILE_WRITE_TOOLS: &[&str] = &[
@@ -348,6 +351,27 @@ impl PermissionStore {
             };
         }
         match tool {
+            tool if crate::browser::is_tool(tool) => match mode {
+                ApprovalMode::Ask => Decision::Ask {
+                    reason: "当前审批模式为每次询问".to_string(),
+                    rule_source: "mode:ask".to_string(),
+                },
+                ApprovalMode::Auto => {
+                    if crate::browser::is_read_tool(tool) {
+                        Decision::Allow {
+                            rule_source: "auto:browser_read".to_string(),
+                        }
+                    } else {
+                        Decision::Ask {
+                            reason: "浏览器交互操作默认需要确认（可在权限设置中改为 allow）".to_string(),
+                            rule_source: "auto:browser".to_string(),
+                        }
+                    }
+                }
+                ApprovalMode::Full => Decision::Allow {
+                    rule_source: "mode:full".to_string(),
+                },
+            },
             tool if crate::computer::is_input_tool(tool) => match mode {
                 ApprovalMode::Ask => Decision::Ask {
                     reason: "当前审批模式为每次询问".to_string(),
@@ -503,11 +527,10 @@ pub fn collect_secrets(db: &Db, config: &ConfigStore) -> Vec<String> {
             secrets.push(provider.api_key);
         }
     }
-    if let Ok(Some(key)) = db.get_setting("provider_api_key") {
-        secrets.push(key);
-    }
-    if let Ok(Some(key)) = db.get_setting(crate::models::KEY_WEB_SEARCH_API_KEY) {
-        secrets.push(key);
+    for key in ["provider_api_key", crate::models::KEY_WEB_SEARCH_API_KEY] {
+        if let Ok(Some(value)) = db.get_setting(key) {
+            secrets.push(crate::secrets::open_or_original(&value));
+        }
     }
     for spec in crate::websearch::PROVIDERS {
         secrets.push(crate::websearch::api_key_for(db, spec));

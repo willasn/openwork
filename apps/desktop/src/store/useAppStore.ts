@@ -11,6 +11,7 @@ import type {
   CreateWorkspaceInput,
   FileChange,
   Message,
+  MessageAttachment,
   ModelConfig,
   ModelProvider,
   ModelProviderInput,
@@ -28,7 +29,7 @@ import type {
 import { resolveModelConfig } from "../lib/modelConfig";
 import { errorMessage, isTaskActive } from "../lib/utils";
 
-export type RightPanelTab = "files" | "browser" | "terminal" | "processes";
+export type RightPanelTab = "files" | "artifacts" | "browser" | "terminal" | "processes";
 
 interface StreamingState {
   taskId: string;
@@ -79,6 +80,7 @@ interface AppStore {
   composerInsert: { id: number; text: string } | null;
   pendingUserMessage: { id: string } | null;
   toast: ToastState | null;
+  syncNotice: ToastState | null;
 
   init: () => Promise<void>;
   openSession: (sessionId: string, highlight?: string) => Promise<void>;
@@ -86,8 +88,20 @@ interface AppStore {
   startDraft: () => void;
   startDraftInWorkspace: (workspaceId: string) => Promise<void>;
   setDraftWorkspace: (workspaceId: string | null) => void;
-  sendMessage: (content: string, targetSessionId?: string) => Promise<void>;
-  enqueueMessage: (content: string) => void;
+  sendMessage: (
+    content: string,
+    targetSessionId?: string,
+    attachments?: MessageAttachment[],
+  ) => Promise<void>;
+  regenerateMessage: (sessionId: string) => Promise<boolean>;
+  editAndResend: (
+    sessionId: string,
+    messageId: string,
+    content: string,
+    attachments?: MessageAttachment[],
+  ) => Promise<boolean>;
+  branchFromMessage: (sessionId: string, messageId: string) => Promise<boolean>;
+  enqueueMessage: (content: string, attachments?: MessageAttachment[]) => void;
   removeQueuedMessage: (sessionId: string, id: string) => void;
   steerQueuedMessage: (sessionId: string, id: string) => Promise<void>;
   requestOpenWorkspaceFile: (path: string) => void;
@@ -146,6 +160,9 @@ interface AppStore {
   refreshManualRules: () => Promise<void>;
   showToast: (message: string, tone?: "info" | "error") => void;
   clearToast: () => void;
+  showSyncNotice: (message: string, tone?: "info" | "error") => void;
+  clearSyncNotice: () => void;
+  refreshAfterRemoteConfig: () => Promise<void>;
 }
 
 function sortSessions(sessions: Session[]): Session[] {
@@ -239,6 +256,7 @@ const EMPTY_VIEW = {
 };
 
 let toastCounter = 0;
+let syncNoticeCounter = 0;
 let optimisticCounter = 0;
 
 export const useAppStore = create<AppStore>((set, get) => ({
@@ -269,6 +287,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   composerInsert: null,
   pendingUserMessage: null,
   toast: null,
+  syncNotice: null,
 
   init: async () => {
     try {
@@ -419,10 +438,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     })();
   },
 
-  sendMessage: async (content, targetSessionId) => {
+  sendMessage: async (content, targetSessionId, attachments) => {
     const trimmed = content.trim();
+    const files = attachments ?? [];
     const before = get();
-    if (!trimmed || before.sending) return;
+    if ((!trimmed && files.length === 0) || before.sending) return;
     if (!before.bootstrap?.settings.configured) {
       before.openModelSettings();
       before.showToast("请先在设置中添加并启用一个模型", "info");
@@ -434,6 +454,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       sessionId: targetSessionId ?? before.activeSessionId ?? "",
       role: "user",
       content: trimmed,
+      attachments: files.length > 0 ? files : undefined,
       createdAt: new Date().toISOString(),
     };
     const showOptimistic = !targetSessionId || targetSessionId === before.activeSessionId;
@@ -465,7 +486,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (get().activeSessionId === sessionId) {
         set({ fileChanges: [] });
       }
-      const result = await api.sendMessage(sessionId, trimmed);
+      const result = await api.sendMessage(sessionId, trimmed, files);
       const current = get();
       const pendingId = current.pendingUserMessage?.id;
       const messages = pendingId
@@ -510,6 +531,70 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (message.includes("尚未配置模型")) get().openModelSettings();
     } finally {
       set({ sending: false, pendingUserMessage: null });
+    }
+  },
+
+  regenerateMessage: async (sessionId) => {
+    try {
+      const task = await api.regenerateMessage(sessionId);
+      const detail = await api.openSession(sessionId);
+      const current = get();
+      const sessions = upsertSession(current.sessions, detail.session);
+      if (current.activeSessionId === sessionId) {
+        set({
+          sessions,
+          messages: detail.messages,
+          tasks: detail.tasks,
+          artifacts: detail.artifacts,
+          audit: detail.audit,
+          fileChanges: detail.fileChanges ?? [],
+          runningTasks: { ...current.runningTasks, [sessionId]: task.id },
+        });
+      } else {
+        set({ sessions });
+      }
+      return true;
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+      return false;
+    }
+  },
+
+  editAndResend: async (sessionId, messageId, content, attachments) => {
+    try {
+      const task = await api.editMessage(sessionId, messageId, content, attachments);
+      const detail = await api.openSession(sessionId);
+      const current = get();
+      const sessions = upsertSession(current.sessions, detail.session);
+      if (current.activeSessionId === sessionId) {
+        set({
+          sessions,
+          messages: detail.messages,
+          tasks: detail.tasks,
+          artifacts: detail.artifacts,
+          audit: detail.audit,
+          fileChanges: detail.fileChanges ?? [],
+          runningTasks: { ...current.runningTasks, [sessionId]: task.id },
+        });
+      } else {
+        set({ sessions });
+      }
+      return true;
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+      return false;
+    }
+  },
+
+  branchFromMessage: async (sessionId, messageId) => {
+    try {
+      const session = await api.branchSession(sessionId, messageId);
+      await get().openSession(session.id);
+      get().showToast("已创建分支会话", "info");
+      return true;
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+      return false;
     }
   },
 
@@ -882,14 +967,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
       composerInsert: { id: (state.composerInsert?.id ?? 0) + 1, text },
     })),
 
-  enqueueMessage: (content) => {
+  enqueueMessage: (content, attachments) => {
     const trimmed = content.trim();
-    if (!trimmed) return;
+    const files = attachments ?? [];
+    if (!trimmed && files.length === 0) return;
     const sessionId = get().activeSessionId;
     if (!sessionId) return;
     const item: QueuedMessage = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       content: trimmed,
+      attachments: files.length > 0 ? files : undefined,
     };
     set((state) => ({
       queuedMessages: {
@@ -914,11 +1001,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (!item) return;
     if (!state.runningTasks[sessionId]) {
       get().removeQueuedMessage(sessionId, id);
-      await get().sendMessage(item.content, sessionId);
+      await get().sendMessage(item.content, sessionId, item.attachments);
       return;
     }
     try {
-      await api.steerMessage(sessionId, item.content);
+      const attachmentNote = item.attachments?.length
+        ? `\n\n[附件]\n${item.attachments
+            .map((file) => `- ${file.path.split(/[\\/]/).pop() || "附件"}：${file.path}`)
+            .join("\n")}`
+        : "";
+      await api.steerMessage(sessionId, `${item.content}${attachmentNote}`.trim());
       get().removeQueuedMessage(sessionId, id);
     } catch (error) {
       get().showToast(errorMessage(error), "error");
@@ -1116,7 +1208,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
             if (!next) return;
             if (!latest.bootstrap?.settings.configured) return;
             latest.removeQueuedMessage(event.sessionId, next.id);
-            void latest.sendMessage(next.content, event.sessionId);
+            void latest.sendMessage(next.content, event.sessionId, next.attachments);
           };
           window.setTimeout(sendNextQueued, 0);
         }
@@ -1173,6 +1265,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  refreshAfterRemoteConfig: async () => {
+    try {
+      const [bootstrap, modelProviders] = await Promise.all([
+        api.getBootstrap(),
+        api.listModelProviders(),
+      ]);
+      set({
+        bootstrap: { ...bootstrap, workspaces: sortWorkspaces(bootstrap.workspaces) },
+        modelProviders,
+      });
+    } catch {
+      // Remote config refresh is best-effort; the next action reloads state.
+    }
+  },
+
   setManualRules: (manualRules) => {
     const bootstrap = get().bootstrap;
     if (bootstrap) set({ bootstrap: { ...bootstrap, manualRules } });
@@ -1198,4 +1305,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }, 4200);
   },
   clearToast: () => set({ toast: null }),
+  showSyncNotice: (message, tone = "info") => {
+    const id = ++syncNoticeCounter;
+    set({ syncNotice: { id, message, tone } });
+    window.setTimeout(() => {
+      if (get().syncNotice?.id === id) set({ syncNotice: null });
+    }, 2000);
+  },
+  clearSyncNotice: () => set({ syncNotice: null }),
 }));

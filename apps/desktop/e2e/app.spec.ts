@@ -107,16 +107,15 @@ test("收起侧边栏后可直接进入自动化与新建任务", async ({ page 
 
   await rail.getByRole("button", { name: "新建任务" }).click();
   await expect(
-    page.getByRole("heading", { name: /早上好|下午好|晚上好|夜深了/ }),
+    page.getByRole("heading", { name: "Create with Openwork" }),
   ).toBeVisible();
 });
 
 test("新建任务并发送消息后收到流式回复", async ({ page }) => {
   await page.getByRole("button", { name: /新建任务/ }).click();
   await expect(
-    page.getByRole("heading", { name: /早上好|下午好|晚上好|夜深了/ }),
+    page.getByRole("heading", { name: "Create with Openwork" }),
   ).toBeVisible();
-  await expect(page.getByText("想做点什么？")).toBeVisible();
 
   await page.getByLabel("输入任务内容").fill("帮我整理本周的会议纪要");
   await page.getByRole("button", { name: "发送" }).click();
@@ -186,7 +185,7 @@ test("新建任务默认不指定工作区，可在输入框选择工作区", as
 test("最近任务可从标题栏新建临时任务", async ({ page }) => {
   await page.getByRole("button", { name: "新建临时任务" }).click();
   await expect(
-    page.getByRole("heading", { name: /早上好|下午好|晚上好|夜深了/ }),
+    page.getByRole("heading", { name: "Create with Openwork" }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "选择工作区", exact: true })).toBeVisible();
 
@@ -209,7 +208,7 @@ test("工作区新建会话先作为草稿，发送消息后才持久化", async
 
   await page.getByRole("button", { name: "新建会话" }).click();
   await expect(
-    page.getByRole("heading", { name: /早上好|下午好|晚上好|夜深了/ }),
+    page.getByRole("heading", { name: "Create with Openwork" }),
   ).toBeVisible();
   await expect(page.getByTitle("选择工作区")).toContainText("演示工作区");
   expect(
@@ -900,7 +899,7 @@ test("设置按四组导航，搜索可直接加载并保存权限", async ({ pa
   const groups = {
     基础设置: ["常规"],
     智能体: ["模型", "规则与记忆"],
-    工具与扩展: ["内置工具", "MCP 服务", "技能"],
+    工具与扩展: ["内置工具", "MCP连接器", "skill技能"],
     安全与系统: ["权限", "运行环境"],
   };
   await expect(dialog.getByRole("heading", { level: 2 })).toHaveText("常规");
@@ -1039,6 +1038,136 @@ test("设置中可测试 Git 仓库并同步配置，测试通过前禁用同步
   );
   expect(calls).toEqual(["test_git_sync", "sync_git_config"]);
 
+  const autoSyncSwitch = page.getByRole("switch", { name: "自动同步" });
+  await expect(autoSyncSwitch).toHaveAttribute("aria-checked", "false");
+  await autoSyncSwitch.click();
+  await expect(autoSyncSwitch).toHaveAttribute("aria-checked", "true");
+  const autoSyncCalls = await page.evaluate(() =>
+    (window as unknown as MockWindow).__openworkMock.state.calls
+      .filter((call) => call.command === "set_git_auto_sync")
+      .map((call) => call.args.enabled),
+  );
+  expect(autoSyncCalls).toEqual([true]);
+
+  await page.evaluate(() =>
+    (window as unknown as MockWindow).__openworkMock.emitGitAutoSync({
+      ok: true,
+      message: "已自动同步 4 个文件到 git.example.com/acme/openwork-config@sync",
+    }),
+  );
+  const autoSyncNotice = page.getByText(
+    "已自动同步 4 个文件到 git.example.com/acme/openwork-config@sync",
+  );
+  await expect(autoSyncNotice).toBeVisible();
+  await expect(autoSyncNotice).toBeHidden({ timeout: 3500 });
+
   await page.getByLabel("Git 仓库").fill("https://git.example.com/acme/other.git");
   await expect(syncButton).toBeDisabled();
+});
+
+test("设置中可查看并编辑模型、MCP 与技能配置文件", async ({ page }) => {
+  await page.getByRole("button", { name: /^设置/ }).click();
+  await page.getByRole("button", { name: "配置文件" }).click();
+  await expect(page.getByRole("heading", { name: "配置文件", exact: true })).toBeVisible();
+  await expect(page.getByText("models.json", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "MCP", exact: true }).click();
+  await expect(page.getByText("mcp.json", { exact: true })).toBeVisible();
+
+  const editor = page.getByLabel("编辑 mcp.json");
+  const saveButton = page.getByRole("button", { name: "保存", exact: true });
+  await expect(saveButton).toBeDisabled();
+
+  await editor.click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.insertText('{"version":1,"servers":[]}');
+  await expect(saveButton).toBeEnabled();
+  await saveButton.click();
+  await expect(page.getByText("mcp.json 已保存")).toBeVisible();
+
+  const calls = await page.evaluate(() =>
+    (window as unknown as MockWindow).__openworkMock.state.calls
+      .filter((call) => call.command === "get_config_files" || call.command === "save_config_file")
+      .map((call) => call.command),
+  );
+  expect(calls).toEqual(["get_config_files", "save_config_file"]);
+
+  await editor.click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.insertText("{bad");
+  await saveButton.click();
+  await expect(page.getByText(/JSON 语法错误/)).toBeVisible();
+  await expect(page.getByText("语法错误", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "撤销" }).click();
+  await expect(saveButton).toBeDisabled();
+  await expect(page.getByText(/JSON 语法错误/)).toBeHidden();
+
+  await page.getByRole("button", { name: "打开目录" }).click();
+  const openDirCalls = await page.evaluate(() =>
+    (window as unknown as MockWindow).__openworkMock.state.calls
+      .filter((call) => call.command === "open_config_dir")
+      .map((call) => call.command),
+  );
+  expect(openDirCalls).toEqual(["open_config_dir"]);
+});
+
+test("产物面板支持内置预览、表格查看与用系统程序打开", async ({ page }) => {
+  await page.getByRole("button", { name: "打开右侧栏" }).click();
+  const panel = page.getByRole("complementary", { name: "右侧栏" });
+  await panel.getByRole("button", { name: "打开产物" }).click();
+  await expect(panel.getByText("2 个产物")).toBeVisible();
+  await expect(panel.getByRole("button", { name: /工作区概要\.md/ })).toBeVisible();
+
+  await panel.getByRole("button", { name: /工作区概要\.md/ }).click();
+  await expect(panel.getByRole("heading", { name: "工作区概要" })).toBeVisible();
+  await expect(panel.getByText("项目：OpenWork 示例工作区")).toBeVisible();
+  await panel.getByRole("button", { name: "用系统程序打开" }).click();
+  const openCalls = await page.evaluate(() =>
+    (window as unknown as MockWindow).__openworkMock.state.calls
+      .filter((call) => call.command === "open_artifact")
+      .map((call) => call.args),
+  );
+  expect(openCalls).toEqual([{ artifactId: "a-1" }]);
+
+  await panel.getByRole("button", { name: "返回产物列表" }).click();
+  await panel.getByRole("button", { name: /sales\.csv/ }).click();
+  await expect(panel.getByRole("columnheader", { name: "产品" })).toBeVisible();
+  await expect(panel.getByRole("cell", { name: "键盘" })).toBeVisible();
+  await expect(panel.getByText("data/sales.csv")).toBeVisible();
+});
+
+test("会话可导出 Markdown、HTML 并复制 Markdown", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const exportButton = page.getByRole("button", { name: "导出会话" });
+
+  await exportButton.click();
+  await page.getByRole("menuitem", { name: "导出 Markdown" }).click();
+  await expect(page.getByText("已导出 Markdown")).toBeVisible();
+
+  await exportButton.click();
+  await page.getByRole("menuitem", { name: /导出 HTML/ }).click();
+  await expect(page.getByText("已导出 HTML")).toBeVisible();
+
+  await exportButton.click();
+  await page.getByRole("menuitem", { name: "复制为 Markdown" }).click();
+  await expect(page.getByText("已复制 Markdown")).toBeVisible();
+
+  const exports = await page.evaluate(
+    () => (window as unknown as MockWindow).__openworkMock.state.exports,
+  );
+  expect(exports).toHaveLength(2);
+  expect(exports[0].path).toBe("/Users/demo/Downloads/整理工作区资料.md");
+  expect(exports[0].content).toContain("# 整理工作区资料");
+  expect(exports[0].content).toContain("## 用户");
+  expect(exports[0].content).toContain("## 助手");
+  expect(exports[0].content).toContain("## 产物");
+  expect(exports[0].content).toContain("工作区概要.md（工作区概要.md）");
+  expect(exports[1].path).toBe("/Users/demo/Downloads/整理工作区资料.html");
+  expect(exports[1].content).toContain("<!doctype html>");
+  expect(exports[1].content).toContain("工作区概览");
+
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied).toContain("# 整理工作区资料");
+  expect(copied).toContain("## 用户");
 });

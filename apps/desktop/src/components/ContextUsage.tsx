@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Loader2 } from "lucide-react";
+import { cn } from "../lib/utils";
 
 export interface ContextUsageProps {
   usedTokens: number;
@@ -32,6 +33,8 @@ export function ContextUsage({
   const rawPercent = limitTokens > 0 ? (usedTokens / limitTokens) * 100 : 0;
   const percent = Math.min(100, Math.max(0, rawPercent));
   const percentLabel = percent > 0 && percent < 0.5 ? "<1%" : `${Math.round(percent)}%`;
+  const percentTone =
+    percent >= 80 ? "text-danger" : percent >= 50 ? "text-amber" : "text-faint";
 
   const cancelClose = () => {
     if (closeTimer.current !== null) {
@@ -102,15 +105,9 @@ export function ContextUsage({
         onMouseLeave={scheduleClose}
         onFocus={openPopover}
         onClick={openPopover}
-        className="inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-lg px-1 text-[11.5px] text-faint transition hover:bg-canvas hover:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/20"
+        className="inline-flex h-[26px] shrink-0 items-center rounded-lg px-1.5 text-[11.5px] text-faint transition hover:bg-canvas hover:text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/20"
       >
-        <span className="relative h-1.5 w-10 overflow-hidden rounded-full bg-line/80">
-          <span
-            className="absolute inset-y-0 left-0 rounded-full bg-brand transition-[width] duration-300"
-            style={{ width: `${percent}%` }}
-          />
-        </span>
-        <span className="tabular-nums">{percentLabel}</span>
+        <span className={cn("tabular-nums font-medium", percentTone)}>{percentLabel}</span>
       </button>
       {open &&
         position &&

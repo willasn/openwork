@@ -4,16 +4,19 @@ import { resolveModelConfig } from "./modelConfig";
 import type {
   AgentEvent,
   Artifact,
+  ArtifactPreview,
   AuditEntry,
   Bootstrap,
   CreateWorkspaceInput,
   FetchModelsInput,
   FileChange,
+  GitAutoSyncEvent,
   GitBranchInfo,
   GitSyncConfigView,
   GitSyncInput,
   HistoryStats,
   Message,
+  MessageAttachment,
   ModelConfig,
   ModelProvider,
   ModelProviderInput,
@@ -62,6 +65,7 @@ export interface MockState {
   dirs: string[];
   approvals: MockApproval[];
   gitBranches: Record<string, { current: string; branches: string[] }>;
+  exports: { path: string; content: string }[];
   calls: { command: string; args: Record<string, unknown> }[];
 }
 
@@ -70,6 +74,7 @@ declare global {
     __openworkMock?: {
       state: MockState;
       emitEvent: (event: AgentEvent) => Promise<void>;
+      emitGitAutoSync: (event: GitAutoSyncEvent) => Promise<void>;
       requestApproval: (request: Omit<MockApproval, "approved">) => Promise<void>;
     };
   }
@@ -379,6 +384,17 @@ function createInitialState(): MockState {
           mime: "text/markdown",
           createdAt: offsetIso(-3400),
         },
+        {
+          id: "a-2",
+          sessionId: "s-1",
+          taskId: "t-1",
+          name: "sales.csv",
+          path: `${WORKSPACE}/data/sales.csv`,
+          relativePath: "data/sales.csv",
+          size: 72,
+          mime: "text/csv",
+          createdAt: offsetIso(-3390),
+        },
       ],
       "s-2": [],
     },
@@ -407,6 +423,7 @@ function createInitialState(): MockState {
     gitBranches: {
       [WORKSPACE_ID]: { current: "master", branches: ["master", "feature/composer-ui"] },
     },
+    exports: [],
     calls: [],
   };
 }
@@ -464,6 +481,21 @@ export function installTauriMock(): void {
     branch: "main",
     hasPassword: false,
     passwordHint: null,
+    autoSync: false,
+  };
+  let rawConfigFiles: Record<"models" | "mcp" | "skills", string> = {
+    models: `${JSON.stringify(
+      {
+        version: 1,
+        activeProviderId: state.settings.activeProviderId ?? null,
+        activeModelId: state.settings.model || null,
+        providers: state.modelProviders,
+      },
+      null,
+      2,
+    )}\n`,
+    mcp: `${JSON.stringify({ version: 1, servers: [] }, null, 2)}\n`,
+    skills: `${JSON.stringify({ version: 1, disabledSkills: [] }, null, 2)}\n`,
   };
   const emitTerminalOutput = (id: string, data: string) =>
     window.setTimeout(() => {
@@ -490,6 +522,21 @@ export function installTauriMock(): void {
   };
 
   const emitAgentEvent = (event: AgentEvent) => emit("agent-event", event);
+  const emitGitAutoSync = (event: GitAutoSyncEvent) => emit("git-auto-sync", event);
+  const notifyGitAutoSync = () => {
+    if (!gitConfig.autoSync || !gitConfig.hasPassword) return;
+    window.setTimeout(() => {
+      const fullName = gitConfig.repo.replace(/^https:\/\//, "").replace(/\.git$/, "");
+      void emitGitAutoSync({
+        ok: true,
+        message: `已自动同步 4 个文件到 ${fullName}@${gitConfig.branch}`,
+        fullName,
+        branch: gitConfig.branch,
+        files: 4,
+        commit: "mock",
+      });
+    }, 200);
+  };
 
   const requestApproval = (request: Omit<MockApproval, "approved">) => {
     if (!state.approvals.some((item) => item.approvalId === request.approvalId)) {
@@ -633,6 +680,16 @@ export function installTauriMock(): void {
   };
 
   const str = (value: unknown): string => (typeof value === "string" ? value : "");
+
+  const guessMime = (name: string): string => {
+    const ext = name.split(".").pop()?.toLowerCase() ?? "";
+    if (["png", "jpg", "jpeg", "gif", "webp", "bmp"].includes(ext)) {
+      return ext === "jpg" ? "image/jpeg" : `image/${ext}`;
+    }
+    if (ext === "pdf") return "application/pdf";
+    if (ext === "txt" || ext === "md") return "text/plain";
+    return "application/octet-stream";
+  };
 
   const textBytes = (value: string) => new TextEncoder().encode(value).length;
   const historyStats = (): HistoryStats => {
@@ -783,9 +840,29 @@ export function installTauriMock(): void {
         saveSession(updated);
         return updated;
       }
+      case "save_chat_attachment": {
+        const filename = str(args.filename) || "附件";
+        const mime = str(args.mime) || guessMime(filename);
+        const safe = filename.replace(/[\\/]/g, "_");
+        return {
+          mime,
+          path: `/Users/demo/workspace-a/.openwork/attachments/${safe}`,
+        } satisfies MessageAttachment;
+      }
+      case "import_chat_attachments": {
+        const paths = Array.isArray(args.paths) ? args.paths.map(str) : [];
+        return paths.map(
+          (path) => ({ mime: guessMime(path), path }) satisfies MessageAttachment,
+        );
+      }
+      case "preview_attachment":
+        return null;
       case "send_message": {
         const sessionId = str(args.sessionId);
         const content = str(args.content);
+        const attachments = Array.isArray(args.attachments)
+          ? (args.attachments as MessageAttachment[])
+          : [];
         const session = requireSession(sessionId);
         const now = new Date().toISOString();
         const untitled =
@@ -804,6 +881,7 @@ export function installTauriMock(): void {
           sessionId,
           role: "user",
           content,
+          attachments: attachments.length > 0 ? attachments : undefined,
           createdAt: now,
         };
         messages.push(userMessage);
@@ -830,6 +908,112 @@ export function installTauriMock(): void {
 
         const result: SendMessageResult = { session: updatedSession, message: userMessage, task };
         return result;
+      }
+      case "regenerate_message": {
+        const sessionId = str(args.sessionId);
+        const session = requireSession(sessionId);
+        const messages = (state.messages[sessionId] ??= []);
+        let lastUserIndex = -1;
+        for (let index = messages.length - 1; index >= 0; index -= 1) {
+          if (messages[index].role === "user") {
+            lastUserIndex = index;
+            break;
+          }
+        }
+        if (lastUserIndex < 0) throw new Error("没有可重新生成的消息");
+        const userMessage = messages[lastUserIndex];
+        messages.splice(lastUserIndex + 1);
+        const now = new Date().toISOString();
+        const task: Task = {
+          id: nextId("t"),
+          sessionId,
+          title: userMessage.content.slice(0, 24),
+          status: "running",
+          error: null,
+          model: state.settings.modelDisplayName || state.settings.model || null,
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          reasoningTokens: 0,
+          generationMs: 0,
+          createdAt: now,
+          finishedAt: null,
+          steps: [],
+        };
+        saveTask(task);
+        void emitAgentEvent({ type: "taskUpdated", task });
+        scheduleReply(session, userMessage, task, nextId("m"));
+        return task;
+      }
+      case "edit_message": {
+        const sessionId = str(args.sessionId);
+        const messageId = str(args.messageId);
+        const content = str(args.content).trim();
+        const session = requireSession(sessionId);
+        const messages = (state.messages[sessionId] ??= []);
+        const index = messages.findIndex(
+          (message) => message.id === messageId && message.role === "user",
+        );
+        if (index < 0) throw new Error("消息不存在或已被删除");
+        const target = messages[index];
+        const attachments = Array.isArray(args.attachments)
+          ? (args.attachments as MessageAttachment[])
+          : target.attachments;
+        const updated: Message = {
+          ...target,
+          content,
+          attachments: attachments && attachments.length > 0 ? attachments : undefined,
+        };
+        messages.splice(index, 1, updated);
+        messages.splice(index + 1);
+        const now = new Date().toISOString();
+        const task: Task = {
+          id: nextId("t"),
+          sessionId,
+          title: content.slice(0, 24),
+          status: "running",
+          error: null,
+          model: state.settings.modelDisplayName || state.settings.model || null,
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          reasoningTokens: 0,
+          generationMs: 0,
+          createdAt: now,
+          finishedAt: null,
+          steps: [],
+        };
+        saveTask(task);
+        void emitAgentEvent({ type: "taskUpdated", task });
+        scheduleReply(session, updated, task, nextId("m"));
+        return task;
+      }
+      case "branch_session": {
+        const sessionId = str(args.sessionId);
+        const messageId = str(args.messageId);
+        const source = requireSession(sessionId);
+        const messages = state.messages[sessionId] ?? [];
+        const target = messages.find((message) => message.id === messageId);
+        if (!target) throw new Error("消息不存在或已被删除");
+        const now = new Date().toISOString();
+        const created: Session = {
+          ...source,
+          id: nextId("s"),
+          title: `${source.title || "新对话"} · 分支`,
+          createdAt: now,
+          updatedAt: now,
+        };
+        saveSession(created);
+        state.messages[created.id] = messages
+          .filter((message) => message.seq <= target.seq)
+          .map((message, index) => ({
+            ...message,
+            seq: index + 1,
+            id: nextId("m"),
+            sessionId: created.id,
+          }));
+        void emitAgentEvent({ type: "sessionUpdated", session: created });
+        return created;
       }
       case "steer_message": {
         const sessionId = str(args.sessionId);
@@ -993,7 +1177,7 @@ export function installTauriMock(): void {
         const input = (args.input ?? {}) as Record<string, unknown>;
         const now = new Date().toISOString();
         const transport = str(input.transport) || "stdio";
-        return {
+        const server = {
           id: str(input.id) || nextId("mcp"),
           name: str(input.name),
           transport,
@@ -1013,8 +1197,11 @@ export function installTauriMock(): void {
           lastError: null,
           tools: [],
         };
+        notifyGitAutoSync();
+        return server;
       }
       case "delete_mcp_server":
+        notifyGitAutoSync();
         return null;
       case "reconnect_mcp_server":
         throw new Error("MCP 服务不存在或已被删除");
@@ -1023,6 +1210,7 @@ export function installTauriMock(): void {
       case "list_skills":
         return [];
       case "set_skill_enabled":
+        notifyGitAutoSync();
         return [];
       case "open_skills_dir":
         return null;
@@ -1142,7 +1330,9 @@ export function installTauriMock(): void {
             modelConfigs,
             updatedAt: now,
           };
-          return syncActiveModelSettings();
+          const result = syncActiveModelSettings();
+          notifyGitAutoSync();
+          return result;
         }
         const provider: ModelProvider = {
           id: nextId("mp"),
@@ -1163,14 +1353,18 @@ export function installTauriMock(): void {
           activeProviderId: provider.id,
           model: modelIds[0],
         };
-        return syncActiveModelSettings();
+        const result = syncActiveModelSettings();
+        notifyGitAutoSync();
+        return result;
       }
       case "delete_model_provider": {
         const providerId = str(args.providerId);
         state.modelProviders = state.modelProviders.filter(
           (provider) => provider.id !== providerId,
         );
-        return syncActiveModelSettings();
+        const result = syncActiveModelSettings();
+        notifyGitAutoSync();
+        return result;
       }
       case "set_active_model": {
         const providerId = str(args.providerId);
@@ -1179,7 +1373,52 @@ export function installTauriMock(): void {
         if (!provider) throw new Error("模型配置不存在或已被删除");
         if (!provider.modelIds.includes(modelId)) throw new Error("该 Model ID 不在当前配置中");
         state.settings = { ...state.settings, activeProviderId: providerId, model: modelId };
-        return syncActiveModelSettings();
+        const result = syncActiveModelSettings();
+        notifyGitAutoSync();
+        return result;
+      }
+      case "get_config_files":
+        return { ...rawConfigFiles };
+      case "open_config_dir":
+        return null;
+      case "save_config_file": {
+        const name = str(args.name);
+        const content = str(args.content);
+        if (name !== "models" && name !== "mcp" && name !== "skills") {
+          throw new Error("未知的配置文件");
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(content);
+        } catch {
+          throw new Error(`${name}.json 解析失败：请检查 JSON 格式`);
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error(`${name}.json 解析失败：需要 JSON 对象`);
+        }
+        rawConfigFiles = { ...rawConfigFiles, [name]: `${content.trimEnd()}\n` };
+        notifyGitAutoSync();
+        if (name === "models") {
+          const providers = (parsed as { providers?: unknown }).providers;
+          if (Array.isArray(providers)) {
+            const now = new Date().toISOString();
+            state.modelProviders = (providers as Partial<ModelProvider>[]).map((provider) => ({
+              id: str(provider.id),
+              name: str(provider.name),
+              apiType: (str(provider.apiType) || "chat_completions") as ModelProvider["apiType"],
+              baseUrl: str(provider.baseUrl),
+              hasApiKey: false,
+              apiKeyHint: null,
+              modelIds: Array.isArray(provider.modelIds) ? provider.modelIds : [],
+              modelNames: provider.modelNames ?? {},
+              modelConfigs: provider.modelConfigs ?? {},
+              createdAt: str(provider.createdAt) || now,
+              updatedAt: str(provider.updatedAt) || now,
+            }));
+          }
+          return syncActiveModelSettings();
+        }
+        return { ...state.settings };
       }
       case "get_git_sync_config":
         return { ...gitConfig };
@@ -1204,6 +1443,7 @@ export function installTauriMock(): void {
         const branch = str(input.branch).trim() || "main";
         const tail = (password || gitConfig.passwordHint || "••••xxxx").slice(-4);
         gitConfig = {
+          ...gitConfig,
           username,
           email,
           repo: remoteUrl,
@@ -1217,6 +1457,14 @@ export function installTauriMock(): void {
           branch,
           defaultBranch: branch,
         };
+      }
+      case "set_git_auto_sync": {
+        const enabled = Boolean(args.enabled);
+        if (enabled && !gitConfig.hasPassword) {
+          throw new Error("请先完成仓库配置并测试通过后再开启自动同步");
+        }
+        gitConfig = { ...gitConfig, autoSync: enabled };
+        return { ...gitConfig };
       }
       case "sync_git_config": {
         if (!gitConfig.hasPassword) throw new Error("请先完成测试");
@@ -1365,6 +1613,43 @@ export function installTauriMock(): void {
       }
       case "list_artifacts":
         return state.artifacts[str(args.sessionId)] ?? [];
+      case "preview_artifact": {
+        const artifactId = str(args.artifactId);
+        const artifact = Object.values(state.artifacts)
+          .flat()
+          .find((item) => item.id === artifactId);
+        if (!artifact) throw new Error("产物记录不存在");
+        const content = state.files[artifact.relativePath];
+        const ext = artifact.name.includes(".")
+          ? artifact.name.slice(artifact.name.lastIndexOf(".") + 1).toLowerCase()
+          : "";
+        const kind =
+          ext === "md" || ext === "markdown"
+            ? "markdown"
+            : ext === "csv" || ext === "tsv"
+              ? "csv"
+              : "text";
+        const preview: ArtifactPreview = {
+          artifact,
+          exists: content !== undefined,
+          kind,
+          text: content ?? null,
+          dataUrl: null,
+          sheets: null,
+          truncated: false,
+          size: content?.length ?? artifact.size,
+          modifiedAt: artifact.createdAt,
+          canRevert: false,
+        };
+        return preview;
+      }
+      case "write_export_file": {
+        const path = str(args.path);
+        const content = str(args.content);
+        if (!path.trim()) throw new Error("导出路径不能为空");
+        state.exports.push({ path, content });
+        return path;
+      }
       case "list_tasks":
         return state.tasks[str(args.sessionId)] ?? [];
       case "list_agent_processes":
@@ -1382,6 +1667,20 @@ export function installTauriMock(): void {
             version: "Python 3.12.4",
             libraries: ["python-docx", "openpyxl", "python-pptx"],
             missingLibraries: ["pymupdf"],
+          },
+          git: "git version 2.51.0",
+        };
+      case "install_office_libraries":
+        return {
+          os: "macos",
+          arch: "aarch64",
+          shell: "/bin/zsh",
+          node: "v24.22.1",
+          python: {
+            program: "python3",
+            version: "Python 3.12.4",
+            libraries: ["python-docx", "openpyxl", "python-pptx", "pymupdf"],
+            missingLibraries: [],
           },
           git: "git version 2.51.0",
         };
@@ -1562,6 +1861,8 @@ export function installTauriMock(): void {
       case "browser_history":
       case "browser_close":
         return null;
+      case "browser_state":
+        return null;
       case "terminal_create": {
         const workspaceId = str(args.workspaceId) || state.activeWorkspaceId;
         const workspace =
@@ -1623,6 +1924,10 @@ export function installTauriMock(): void {
         }
         return null;
       }
+      case "plugin:dialog|save": {
+        const options = (args.options ?? args) as { defaultPath?: string };
+        return options.defaultPath ? `/Users/demo/Downloads/${options.defaultPath}` : "/Users/demo/Downloads/export";
+      }
       default:
         throw new Error(`未模拟的 Tauri 命令：${cmd}`);
     }
@@ -1637,5 +1942,10 @@ export function installTauriMock(): void {
     { shouldMockEvents: true },
   );
 
-  window.__openworkMock = { state, emitEvent: emitAgentEvent, requestApproval };
+  window.__openworkMock = {
+    state,
+    emitEvent: emitAgentEvent,
+    emitGitAutoSync,
+    requestApproval,
+  };
 }

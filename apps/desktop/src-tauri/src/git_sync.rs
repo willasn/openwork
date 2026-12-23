@@ -1,12 +1,30 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{GitSyncConfig, GitSyncInput, GitSyncResult};
 
 const SYNC_DIR: &str = "openwork";
+static SYNC_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn next_sync_generation() -> u64 {
+    SYNC_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub fn current_sync_generation() -> u64 {
+    SYNC_GENERATION.load(Ordering::SeqCst)
+}
+
+/// 串行化手动与自动同步，避免并发 push 互相覆盖。
+pub fn sync_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 pub struct RepoInfo {
     pub full_name: String,
@@ -127,12 +145,25 @@ pub fn resolve_input(input: &GitSyncInput, existing: &GitSyncConfig) -> AppResul
         .ok_or_else(|| AppError::msg("请填写密码或访问令牌"))?;
     let repo = normalize_repo(&input.repo)?;
     let branch = normalize_branch(&input.branch)?;
+    let same_target =
+        existing.repo.eq_ignore_ascii_case(&repo) && existing.branch == branch;
     Ok(GitSyncConfig {
         username,
         password,
         email,
         repo,
         branch,
+        auto_sync: input.auto_sync.unwrap_or(existing.auto_sync),
+        last_sync_commit: if same_target {
+            existing.last_sync_commit.clone()
+        } else {
+            String::new()
+        },
+        last_sync_digest: if same_target {
+            existing.last_sync_digest.clone()
+        } else {
+            String::new()
+        },
     })
 }
 
@@ -143,8 +174,28 @@ pub fn validate_saved_config(config: &GitSyncConfig) -> AppResult<GitSyncConfig>
         email: config.email.clone(),
         repo: config.repo.clone(),
         branch: config.branch.clone(),
+        auto_sync: Some(config.auto_sync),
     };
     resolve_input(&input, config)
+}
+
+pub fn sync_digest(files: &[(String, Vec<u8>)]) -> String {
+    let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for (path, bytes) in sorted {
+        feed(path.as_bytes());
+        feed(&[0]);
+        feed(bytes);
+        feed(&[0xff]);
+    }
+    format!("{hash:016x}")
 }
 
 struct TempDir(PathBuf);
@@ -231,6 +282,7 @@ async fn run_git(cmd: &mut Command, context: &str) -> AppResult<String> {
 struct RemoteInfo {
     default_branch: Option<String>,
     heads: Vec<String>,
+    branch_shas: Vec<(String, String)>,
 }
 
 async fn list_remote(config: &GitSyncConfig) -> AppResult<RemoteInfo> {
@@ -247,6 +299,7 @@ async fn list_remote(config: &GitSyncConfig) -> AppResult<RemoteInfo> {
     let mut info = RemoteInfo {
         default_branch: None,
         heads: Vec::new(),
+        branch_shas: Vec::new(),
     };
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("ref: ") {
@@ -257,9 +310,11 @@ async fn list_remote(config: &GitSyncConfig) -> AppResult<RemoteInfo> {
             {
                 info.default_branch = Some(branch.to_string());
             }
-        } else if let Some((_, name)) = line.split_once('\t') {
+        } else if let Some((sha, name)) = line.split_once('\t') {
             if let Some(branch) = name.trim().strip_prefix("refs/heads/") {
                 info.heads.push(branch.to_string());
+                info.branch_shas
+                    .push((branch.to_string(), sha.trim().to_string()));
             }
         }
     }
@@ -307,6 +362,7 @@ fn write_sync_files(root: &Path, files: &[(String, Vec<u8>)]) -> AppResult<()> {
 pub async fn sync_to_repo(
     config: &GitSyncConfig,
     files: &[(String, Vec<u8>)],
+    expected_base: Option<&str>,
 ) -> AppResult<GitSyncResult> {
     let remote = list_remote(config).await?;
     let workdir = TempDir(std::env::temp_dir().join(format!(
@@ -364,6 +420,14 @@ pub async fn sync_to_repo(
             run_git(&mut symbolic, "初始化分支").await?;
         }
     }
+    if let Some(expected) = expected_base {
+        let mut rev_parse = Command::new("git");
+        rev_parse.args(["rev-parse", "HEAD"]).current_dir(dir);
+        let current = run_git(&mut rev_parse, "读取远端提交").await?;
+        if current.trim() != expected {
+            return Err(AppError::msg("远端有更新，需要重新合并"));
+        }
+    }
 
     write_sync_files(dir, files)?;
 
@@ -411,6 +475,126 @@ pub async fn sync_to_repo(
     })
 }
 
+pub struct RemoteSnapshot {
+    pub commit: String,
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+pub async fn remote_branch_head(config: &GitSyncConfig) -> AppResult<Option<String>> {
+    let remote = list_remote(config).await?;
+    Ok(remote
+        .branch_shas
+        .into_iter()
+        .find(|(name, _)| name == &config.branch)
+        .map(|(_, sha)| sha))
+}
+
+pub async fn fetch_remote_snapshot(config: &GitSyncConfig) -> AppResult<RemoteSnapshot> {
+    let remote = list_remote(config).await?;
+    let Some((branch, _)) = remote
+        .branch_shas
+        .iter()
+        .find(|(name, _)| name == &config.branch)
+        .cloned()
+    else {
+        return Err(AppError::msg("远端分支不存在"));
+    };
+    let workdir = TempDir(std::env::temp_dir().join(format!(
+        "openwork-git-pull-{}",
+        crate::models::new_id()
+    )));
+    std::fs::create_dir_all(&workdir.0)?;
+    let dir = workdir.0.as_path();
+
+    let mut init = Command::new("git");
+    init.args(["init", "-q"]).current_dir(dir);
+    run_git(&mut init, "初始化本地仓库").await?;
+
+    let mut add_remote = Command::new("git");
+    add_remote
+        .args(["remote", "add", "origin", &config.repo])
+        .current_dir(dir);
+    run_git(&mut add_remote, "配置远程仓库").await?;
+
+    let mut fetch = Command::new("git");
+    fetch
+        .args([
+            "fetch",
+            "-q",
+            "--depth=1",
+            "origin",
+            &format!("refs/heads/{branch}"),
+        ])
+        .current_dir(dir);
+    apply_auth(&mut fetch, config);
+    run_git(&mut fetch, "读取远端分支").await?;
+
+    let mut checkout = Command::new("git");
+    checkout
+        .args(["checkout", "-q", "--detach", "FETCH_HEAD"])
+        .current_dir(dir);
+    run_git(&mut checkout, "检出远端内容").await?;
+
+    let mut rev_parse = Command::new("git");
+    rev_parse.args(["rev-parse", "HEAD"]).current_dir(dir);
+    let commit = run_git(&mut rev_parse, "读取提交标识").await?.trim().to_string();
+
+    let sync_root = dir.join(SYNC_DIR);
+    let mut files = Vec::new();
+    if sync_root.is_dir() {
+        for name in ["models.json", "mcp.json", "skills.json"] {
+            let path = sync_root.join(name);
+            if path.is_file() {
+                files.push((name.to_string(), std::fs::read(&path)?));
+            }
+        }
+        files.extend(collect_skill_files(&sync_root.join("skills"))?);
+    }
+    Ok(RemoteSnapshot { commit, files })
+}
+
+pub fn apply_skill_files(skills_root: &Path, files: &[(String, Vec<u8>)]) -> AppResult<()> {
+    std::fs::create_dir_all(skills_root)?;
+    if let Ok(entries) = std::fs::read_dir(skills_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+    }
+    for (relative, bytes) in files {
+        let Some(rest) = relative.strip_prefix("skills/") else {
+            continue;
+        };
+        let mut path = skills_root.to_path_buf();
+        let mut valid = true;
+        for component in Path::new(rest).components() {
+            match component {
+                Component::Normal(part) => path.push(part),
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, bytes)?;
+    }
+    Ok(())
+}
+
 pub fn collect_skill_files(skills_root: &Path) -> AppResult<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     if !skills_root.is_dir() {
@@ -446,6 +630,115 @@ fn collect_dir(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> App
                 .collect::<Vec<_>>()
                 .join("/");
             out.push((format!("skills/{rel}"), std::fs::read(&path)?));
+        }
+    }
+    Ok(())
+}
+
+const BASELINE_DIR: &str = ".sync-baseline";
+const BASELINE_META: &str = ".meta.json";
+
+#[derive(Serialize, Deserialize)]
+struct BaselineMeta {
+    repo: String,
+    branch: String,
+    commit: String,
+}
+
+pub fn save_sync_baseline(
+    config_dir: &Path,
+    config: &GitSyncConfig,
+    commit: &str,
+    files: &[(String, Vec<u8>)],
+) -> AppResult<()> {
+    let target = config_dir.join(BASELINE_DIR);
+    let tmp = config_dir.join(format!(".sync-baseline-tmp-{}", crate::models::new_id()));
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    std::fs::create_dir_all(&tmp)?;
+    for (relative, bytes) in files {
+        let mut path = tmp.clone();
+        let mut valid = true;
+        for component in Path::new(relative.trim_start_matches('/')).components() {
+            match component {
+                Component::Normal(part) if !part.to_string_lossy().starts_with('.') => path.push(part),
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, bytes)?;
+    }
+    let meta = BaselineMeta {
+        repo: config.repo.clone(),
+        branch: config.branch.clone(),
+        commit: commit.to_string(),
+    };
+    std::fs::write(tmp.join(BASELINE_META), serde_json::to_vec(&meta)?)?;
+    if target.exists() {
+        std::fs::remove_dir_all(&target)?;
+    }
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+pub fn load_sync_baseline(
+    config_dir: &Path,
+    config: &GitSyncConfig,
+    expected_commit: &str,
+) -> Option<Vec<(String, Vec<u8>)>> {
+    if expected_commit.is_empty() {
+        return None;
+    }
+    let root = config_dir.join(BASELINE_DIR);
+    if !root.is_dir() {
+        return None;
+    }
+    let meta: BaselineMeta = serde_json::from_slice(&std::fs::read(root.join(BASELINE_META)).ok()?).ok()?;
+    if meta.repo != config.repo || meta.branch != config.branch || meta.commit != expected_commit {
+        return None;
+    }
+    let mut out = Vec::new();
+    collect_baseline_files(&root, &root, &mut out).ok()?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(out)
+}
+
+fn collect_baseline_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> AppResult<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(|entry| entry.ok()).collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_baseline_files(root, &path, out)?;
+        } else if file_type.is_file() {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let rel = rel
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel, std::fs::read(&path)?));
         }
     }
     Ok(())
@@ -505,6 +798,9 @@ mod tests {
             email: "old@example.com".to_string(),
             repo: "https://github.com/old/repo".to_string(),
             branch: "main".to_string(),
+            auto_sync: true,
+            last_sync_commit: "abc".to_string(),
+            last_sync_digest: "digest".to_string(),
         };
         let input = GitSyncInput {
             username: "acme".to_string(),
@@ -512,17 +808,22 @@ mod tests {
             email: "acme@example.com".to_string(),
             repo: "https://git.example.com/acme/cfg.git".to_string(),
             branch: "sync".to_string(),
+            auto_sync: None,
         };
         let config = resolve_input(&input, &existing).unwrap();
         assert_eq!(config.password, "saved_token");
         assert_eq!(config.repo, "https://git.example.com/acme/cfg.git");
         assert_eq!(config.branch, "sync");
+        assert!(config.auto_sync);
+        assert!(config.last_sync_commit.is_empty());
+        assert!(config.last_sync_digest.is_empty());
         let missing = GitSyncInput {
             username: "acme".to_string(),
             password: Some("  ".to_string()),
             email: "acme@example.com".to_string(),
             repo: "acme/cfg".to_string(),
             branch: "main".to_string(),
+            auto_sync: None,
         };
         let existing = GitSyncConfig::default();
         assert!(resolve_input(&missing, &existing).is_err());
@@ -546,5 +847,45 @@ mod tests {
             vec!["skills/weekly/SKILL.md", "skills/weekly/references/a.md"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digest_is_stable_across_order_and_detects_changes() {
+        let a = vec![
+            ("models.json".to_string(), b"one".to_vec()),
+            ("skills/x/SKILL.md".to_string(), b"two".to_vec()),
+        ];
+        let b = vec![
+            ("skills/x/SKILL.md".to_string(), b"two".to_vec()),
+            ("models.json".to_string(), b"one".to_vec()),
+        ];
+        assert_eq!(sync_digest(&a), sync_digest(&b));
+        let mut changed = a.clone();
+        changed[0].1 = b"other".to_vec();
+        assert_ne!(sync_digest(&a), sync_digest(&changed));
+    }
+
+    #[test]
+    fn apply_skill_files_mirrors_remote_skills_and_keeps_hidden() {
+        let root = std::env::temp_dir().join(format!(
+            "openwork-git-apply-skills-{}",
+            crate::models::new_id()
+        ));
+        std::fs::create_dir_all(root.join("old-skill")).unwrap();
+        std::fs::write(root.join("old-skill").join("SKILL.md"), "old").unwrap();
+        std::fs::create_dir_all(root.join(".local")).unwrap();
+        std::fs::write(root.join(".local").join("keep"), "keep").unwrap();
+        let files = vec![
+            ("skills/weekly/SKILL.md".to_string(), b"weekly".to_vec()),
+            ("models.json".to_string(), b"{}".to_vec()),
+        ];
+        apply_skill_files(&root, &files).unwrap();
+        assert!(!root.join("old-skill").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("weekly").join("SKILL.md")).unwrap(),
+            "weekly"
+        );
+        assert!(root.join(".local").join("keep").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

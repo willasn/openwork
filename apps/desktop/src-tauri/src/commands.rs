@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::agent;
 use crate::computer;
@@ -18,6 +18,7 @@ use crate::llm;
 use crate::mcp::{self, WorkspaceDirs};
 use crate::mcp_manager::{self, McpManager};
 use crate::models::*;
+use crate::preview;
 use crate::rules;
 use crate::skills::{self, SkillRegistry};
 use crate::snapshots;
@@ -423,6 +424,7 @@ pub async fn list_mcp_servers(state: State<'_, AppState>) -> AppResult<Vec<McpSe
 
 #[tauri::command]
 pub async fn save_mcp_server(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: McpServerInput,
 ) -> AppResult<McpServerView> {
@@ -453,16 +455,23 @@ pub async fn save_mcp_server(
             || old.headers != server.headers
     });
     state.config.save_mcp_server(&server)?;
-    state
+    let view = state
         .mcp_servers
         .apply_config(&state.config, &server, reconnect)
-        .await
+        .await?;
+    schedule_git_auto_sync(&app, state.inner());
+    Ok(view)
 }
 
 #[tauri::command]
-pub async fn delete_mcp_server(state: State<'_, AppState>, id: String) -> AppResult<()> {
+pub async fn delete_mcp_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<()> {
     state.config.delete_mcp_server(&id)?;
     state.mcp_servers.remove(&id).await;
+    schedule_git_auto_sync(&app, state.inner());
     Ok(())
 }
 
@@ -484,12 +493,15 @@ pub async fn list_skills(state: State<'_, AppState>) -> AppResult<Vec<SkillInfo>
 
 #[tauri::command]
 pub async fn set_skill_enabled(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     enabled: bool,
 ) -> AppResult<Vec<SkillInfo>> {
     skills::set_skill_enabled(&state.config, id.trim(), enabled)?;
-    Ok(load_skill_registry(&state).await.infos())
+    let skills = load_skill_registry(&state).await.infos();
+    schedule_git_auto_sync(&app, state.inner());
+    Ok(skills)
 }
 
 #[tauri::command]
@@ -500,33 +512,15 @@ pub fn open_skills_dir(state: State<'_, AppState>) -> AppResult<()> {
 
 #[tauri::command]
 pub fn import_skills(
+    app: AppHandle,
     state: State<'_, AppState>,
     paths: Vec<String>,
 ) -> AppResult<SkillImportResult> {
-    skills::import_skill_folders(&state.skills_root, &paths)
-}
-
-fn automation_next_run(kind: &str, value: &str) -> AppResult<String> {
-    let now = chrono::Utc::now();
-    let next = match kind {
-        "once" => chrono::DateTime::parse_from_rfc3339(value)
-            .map_err(|_| AppError::msg("一次性计划时间格式无效"))?
-            .with_timezone(&chrono::Utc),
-        "interval" => {
-            let seconds = value.parse::<i64>().map_err(|_| AppError::msg("间隔秒数无效"))?;
-            if seconds < 60 { return Err(AppError::msg("执行间隔至少为 60 秒")); }
-            now + chrono::Duration::seconds(seconds)
-        }
-        "daily" | "weekly" => {
-            let time = chrono::NaiveTime::parse_from_str(value, "%H:%M").map_err(|_| AppError::msg("执行时间格式应为 HH:MM"))?;
-            let today = now.date_naive().and_time(time).and_utc();
-            let mut next = if today > now { today } else { today + chrono::Duration::days(1) };
-            if kind == "weekly" { next += chrono::Duration::days(6); }
-            next
-        }
-        _ => return Err(AppError::msg("不支持的执行周期")),
-    };
-    Ok(next.to_rfc3339())
+    let result = skills::import_skill_folders(&state.skills_root, &paths)?;
+    if !result.imported.is_empty() {
+        schedule_git_auto_sync(&app, state.inner());
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -535,7 +529,11 @@ pub fn list_automations(state: State<'_, AppState>) -> AppResult<Vec<Automation>
 }
 
 #[tauri::command]
-pub fn save_automation(state: State<'_, AppState>, input: AutomationInput) -> AppResult<Automation> {
+pub fn save_automation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: AutomationInput,
+) -> AppResult<Automation> {
     if input.name.trim().is_empty() || input.prompt.trim().is_empty() {
         return Err(AppError::msg("请填写自动化名称和任务内容"));
     }
@@ -546,14 +544,85 @@ pub fn save_automation(state: State<'_, AppState>, input: AutomationInput) -> Ap
     if input.workspace_id.as_deref() != active_id.as_deref() {
         return Err(AppError::msg("自动化目前只能使用当前活动工作区；请先切换到目标工作区再保存"));
     }
-    if input.timezone.trim().is_empty() { return Err(AppError::msg("请选择时区")); }
-    let next = automation_next_run(&input.schedule_kind, &input.schedule_value)?;
-    state.db.save_automation(&input, &next)
+    let now = chrono::Utc::now();
+    let next = crate::automations::next_run_after(
+        &input.schedule_kind,
+        &input.schedule_value,
+        &input.timezone,
+        now,
+    )?;
+    if input.schedule_kind == "once" && input.enabled && next <= now {
+        return Err(AppError::msg("一次性计划时间已过"));
+    }
+    let saved = state
+        .db
+        .save_automation(&input, &crate::automations::to_iso(next))?;
+    crate::automations::emit_updated(&app);
+    Ok(saved)
 }
 
 #[tauri::command]
-pub fn delete_automation(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    state.db.delete_automation(&id)
+pub fn set_automation_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> AppResult<Automation> {
+    let current = state
+        .db
+        .get_automation(&id)?
+        .ok_or_else(|| AppError::msg("自动化不存在"))?;
+    let next = if enabled {
+        let now = chrono::Utc::now();
+        let next_time = crate::automations::next_run_after(
+            &current.schedule_kind,
+            &current.schedule_value,
+            &current.timezone,
+            now,
+        )?;
+        if current.schedule_kind == "once" && next_time <= now {
+            return Err(AppError::msg("一次性计划时间已过，请编辑后重新设置"));
+        }
+        Some(crate::automations::to_iso(next_time))
+    } else {
+        None
+    };
+    let updated = state
+        .db
+        .set_automation_enabled(&id, enabled, next.as_deref())?;
+    crate::automations::emit_updated(&app);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn run_automation_now(app: AppHandle, state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let automation = state
+        .db
+        .get_automation(&id)?
+        .ok_or_else(|| AppError::msg("自动化不存在"))?;
+    agent::provider_config(&state.config, &state.db)?;
+    if !state.try_begin_automation_run(&id) {
+        return Err(AppError::msg("该自动化正在运行"));
+    }
+    let _ = state.db.set_automation_status(&id, "运行中");
+    crate::automations::emit_updated(&app);
+    let run_app = app.clone();
+    let run_state = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        crate::automations::run_claimed(&run_app, &run_state, automation).await;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_automation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<()> {
+    state.db.delete_automation(&id)?;
+    crate::automations::emit_updated(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -791,80 +860,152 @@ pub async fn compress_session(
     Ok(updated)
 }
 
+/// Persists the user message and creates a task for the session, emitting UI events.
+/// Callers are responsible for spawning `agent::run_task`.
+pub(crate) fn prepare_session_run(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: &str,
+    content: &str,
+    attachments: &[MessageAttachment],
+) -> AppResult<SendMessageResult> {
+    let content = content.trim();
+    agent::provider_config(&state.config, &state.db)?;
+    if state.db.running_task_id(session_id)?.is_some() {
+        return Err(AppError::msg(
+            "当前会话还有任务正在运行，请等待完成或处理审批",
+        ));
+    }
+    crate::attachments::validate_for_message(attachments)?;
+    let existing = state
+        .db
+        .get_session(session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    agent::session_workspace_roots(&state.db, &existing)?;
+    let user_message = state.db.insert_message(NewMessage {
+        session_id,
+        task_id: None,
+        role: "user",
+        content,
+        reasoning: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        attachments: if attachments.is_empty() {
+            None
+        } else {
+            Some(attachments)
+        },
+    })?;
+    let title_source = if content.is_empty() {
+        attachment_display_name(attachments.first())
+            .unwrap_or_else(|| "附件".to_string())
+    } else {
+        content.to_string()
+    };
+    let task = state.db.create_task_for_message(
+        session_id,
+        &title_from_content(&title_source, 48),
+        user_message.seq,
+    )?;
+    let session = if existing.title.trim().is_empty() || existing.title == "新对话" {
+        let title = title_from_content(&title_source, 40);
+        state.db.rename_session(session_id, &title)?
+    } else {
+        state.db.touch_session(session_id)?;
+        state
+            .db
+            .get_session(session_id)?
+            .ok_or_else(|| AppError::msg("会话不存在"))?
+    };
+
+    emit_event(
+        app,
+        AgentEvent::MessageCreated {
+            message: user_message.clone(),
+        },
+    );
+    emit_event(
+        app,
+        AgentEvent::SessionUpdated {
+            session: session.clone(),
+        },
+    );
+    emit_event(app, AgentEvent::TaskUpdated { task: task.clone() });
+
+    Ok(SendMessageResult {
+        session,
+        message: user_message,
+        task,
+    })
+}
+
+fn attachment_display_name(attachment: Option<&MessageAttachment>) -> Option<String> {
+    let path = Path::new(attachment?.path.trim());
+    path.file_name()
+        .and_then(|value| value.to_str())
+        .map(str::to_string)
+        .filter(|value| !value.trim().is_empty())
+}
+
+#[tauri::command]
+pub fn import_chat_attachments(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+    paths: Vec<String>,
+) -> AppResult<Vec<MessageAttachment>> {
+    crate::attachments::import_paths(
+        &state.db,
+        &state.attachments_root,
+        workspace_id.as_deref(),
+        &paths,
+    )
+}
+
+#[tauri::command]
+pub fn save_chat_attachment(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+    filename: String,
+    data_base64: String,
+    mime: Option<String>,
+) -> AppResult<MessageAttachment> {
+    crate::attachments::save_base64(
+        &state.db,
+        &state.attachments_root,
+        workspace_id.as_deref(),
+        &filename,
+        &data_base64,
+        mime.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn preview_attachment(path: String) -> AppResult<Option<String>> {
+    crate::attachments::preview_data_url(&path)
+}
+
 #[tauri::command]
 pub async fn send_message(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     content: String,
+    attachments: Option<Vec<MessageAttachment>>,
 ) -> AppResult<SendMessageResult> {
     let content = content.trim().to_string();
-    if content.is_empty() {
+    let attachments = attachments.unwrap_or_default();
+    if content.is_empty() && attachments.is_empty() {
         return Err(AppError::msg("消息内容不能为空"));
     }
     if content.chars().count() > 30_000 {
         return Err(AppError::msg("消息过长（上限 30000 字符）"));
     }
-    // Fail fast before persisting anything when the model is not configured.
-    agent::provider_config(&state.config, &state.db)?;
-    if state.db.running_task_id(&session_id)?.is_some() {
-        return Err(AppError::msg(
-            "当前会话还有任务正在运行，请等待完成或处理审批",
-        ));
-    }
-    let existing = state
-        .db
-        .get_session(&session_id)?
-        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
-    agent::session_workspace_roots(&state.db, &existing)?;
-    let user_message = state.db.insert_message(NewMessage {
-        session_id: &session_id,
-        task_id: None,
-        role: "user",
-        content: &content,
-        reasoning: None,
-        tool_calls: None,
-        tool_call_id: None,
-        name: None,
-        attachments: None,
-    })?;
-    let task = state
-        .db
-        .create_task(&session_id, &title_from_content(&content, 48))?;
-    let session = if existing.title.trim().is_empty() || existing.title == "新对话" {
-        let title = title_from_content(&content, 40);
-        state.db.rename_session(&session_id, &title)?
-    } else {
-        state.db.touch_session(&session_id)?;
-        state
-            .db
-            .get_session(&session_id)?
-            .ok_or_else(|| AppError::msg("会话不存在"))?
-    };
-
-    emit_event(
-        &app,
-        AgentEvent::MessageCreated {
-            message: user_message.clone(),
-        },
-    );
-    emit_event(
-        &app,
-        AgentEvent::SessionUpdated {
-            session: session.clone(),
-        },
-    );
-    emit_event(&app, AgentEvent::TaskUpdated { task: task.clone() });
-
+    let result = prepare_session_run(&app, state.inner(), &session_id, &content, &attachments)?;
     let run_state = state.inner().clone();
     let run_sink = agent::tauri_sink(app.clone());
     let run_session = session_id.clone();
-    let run_task_id = task.id.clone();
-    let result = SendMessageResult {
-        session,
-        message: user_message,
-        task,
-    };
+    let run_task_id = result.task.id.clone();
     tauri::async_runtime::spawn(agent::run_task(
         run_sink,
         run_state,
@@ -872,6 +1013,259 @@ pub async fn send_message(
         run_task_id,
     ));
     Ok(result)
+}
+
+fn spawn_agent_task(app: &AppHandle, state: &AppState, session_id: &str, task_id: &str) {
+    let run_state = state.clone();
+    let run_sink = agent::tauri_sink(app.clone());
+    let run_session = session_id.to_string();
+    let run_task_id = task_id.to_string();
+    tauri::async_runtime::spawn(agent::run_task(
+        run_sink,
+        run_state,
+        run_session,
+        run_task_id,
+    ));
+}
+
+fn touch_and_emit_session(app: &AppHandle, state: &AppState, session_id: &str) -> AppResult<Session> {
+    state.db.touch_session(session_id)?;
+    let session = state
+        .db
+        .get_session(session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    emit_event(
+        app,
+        AgentEvent::SessionUpdated {
+            session: session.clone(),
+        },
+    );
+    Ok(session)
+}
+
+fn message_title_source(message: &Message) -> String {
+    let trimmed = message.content.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    message
+        .attachments
+        .as_deref()
+        .and_then(|items| items.first())
+        .and_then(|attachment| attachment_display_name(Some(attachment)))
+        .unwrap_or_else(|| "附件".to_string())
+}
+
+fn cleanup_removed_turn_tasks(
+    state: &AppState,
+    session_id: &str,
+    cutoff_seq: i64,
+    cutoff_created_at: &str,
+    removed_messages: &[Message],
+    keep_messages: &[Message],
+) -> AppResult<()> {
+    let mut remove: Vec<String> = Vec::new();
+    let add = |id: String, remove: &mut Vec<String>| {
+        if !remove.contains(&id) {
+            remove.push(id);
+        }
+    };
+    for id in state.db.task_ids_for_user_seq_at_or_after(session_id, cutoff_seq)? {
+        add(id, &mut remove);
+    }
+    for message in removed_messages {
+        if let Some(id) = &message.task_id {
+            add(id.clone(), &mut remove);
+        }
+    }
+    let keep_ids: std::collections::HashSet<String> = keep_messages
+        .iter()
+        .filter_map(|message| message.task_id.clone())
+        .collect();
+    for task in state.db.list_tasks(session_id)? {
+        if remove.contains(&task.id) || keep_ids.contains(&task.id) {
+            continue;
+        }
+        // Legacy tasks without user_seq: anything created at or after the cutoff turn belongs to the removed tail.
+        if task.created_at.as_str() >= cutoff_created_at {
+            add(task.id, &mut remove);
+        }
+    }
+    if !remove.is_empty() {
+        state.db.delete_tasks(session_id, &remove)?;
+        snapshots::remove_task_snapshots(&state.snapshots_root, &remove);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn regenerate_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<Task> {
+    agent::provider_config(&state.config, &state.db)?;
+    if state.db.running_task_id(&session_id)?.is_some() {
+        return Err(AppError::msg("当前会话还有任务正在运行，请等待完成或停止后再试"));
+    }
+    let session = state
+        .db
+        .get_session(&session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    agent::session_workspace_roots(&state.db, &session)?;
+    let messages = state.db.list_messages(&session_id)?;
+    let user_message = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .cloned()
+        .ok_or_else(|| AppError::msg("没有可重新生成的消息"))?;
+    let removed: Vec<Message> = messages
+        .iter()
+        .filter(|message| message.seq > user_message.seq)
+        .cloned()
+        .collect();
+    state.db.delete_messages_after(&session_id, user_message.seq)?;
+    let keep = state.db.list_messages(&session_id)?;
+    cleanup_removed_turn_tasks(
+        state.inner(),
+        &session_id,
+        user_message.seq,
+        &user_message.created_at,
+        &removed,
+        &keep,
+    )?;
+    if session.context_cutoff_seq >= user_message.seq {
+        state.db.reset_session_context(&session_id)?;
+    }
+    let title_source = message_title_source(&user_message);
+    let task = state.db.create_task_for_message(
+        &session_id,
+        &title_from_content(&title_source, 48),
+        user_message.seq,
+    )?;
+    touch_and_emit_session(&app, state.inner(), &session_id)?;
+    emit_event(&app, AgentEvent::TaskUpdated { task: task.clone() });
+    spawn_agent_task(&app, state.inner(), &session_id, &task.id);
+    Ok(task)
+}
+
+#[tauri::command]
+pub async fn edit_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    message_id: String,
+    content: String,
+    attachments: Option<Vec<MessageAttachment>>,
+) -> AppResult<Task> {
+    let content = content.trim().to_string();
+    let message = state
+        .db
+        .get_message(&message_id)?
+        .filter(|message| message.session_id == session_id)
+        .ok_or_else(|| AppError::msg("消息不存在或已被删除"))?;
+    if message.role != "user" {
+        return Err(AppError::msg("只能编辑用户消息"));
+    }
+    let attachments =
+        attachments.unwrap_or_else(|| message.attachments.clone().unwrap_or_default());
+    if content.is_empty() && attachments.is_empty() {
+        return Err(AppError::msg("消息内容不能为空"));
+    }
+    if content.chars().count() > 30_000 {
+        return Err(AppError::msg("消息过长（上限 30000 字符）"));
+    }
+    crate::attachments::validate_for_message(&attachments)?;
+    agent::provider_config(&state.config, &state.db)?;
+    if state.db.running_task_id(&session_id)?.is_some() {
+        return Err(AppError::msg("当前会话还有任务正在运行，请等待完成或停止后再编辑"));
+    }
+    let session = state
+        .db
+        .get_session(&session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    agent::session_workspace_roots(&state.db, &session)?;
+    let messages = state.db.list_messages(&session_id)?;
+    let removed: Vec<Message> = messages
+        .iter()
+        .filter(|item| item.seq > message.seq)
+        .cloned()
+        .collect();
+    state.db.delete_messages_after(&session_id, message.seq)?;
+    state
+        .db
+        .update_user_message(&message.id, &content, &attachments)?;
+    let keep = state.db.list_messages(&session_id)?;
+    cleanup_removed_turn_tasks(
+        state.inner(),
+        &session_id,
+        message.seq,
+        &message.created_at,
+        &removed,
+        &keep,
+    )?;
+    if session.context_cutoff_seq >= message.seq {
+        state.db.reset_session_context(&session_id)?;
+    }
+    let title_source = if content.is_empty() {
+        attachment_display_name(attachments.first()).unwrap_or_else(|| "附件".to_string())
+    } else {
+        content.clone()
+    };
+    let task = state.db.create_task_for_message(
+        &session_id,
+        &title_from_content(&title_source, 48),
+        message.seq,
+    )?;
+    touch_and_emit_session(&app, state.inner(), &session_id)?;
+    emit_event(&app, AgentEvent::TaskUpdated { task: task.clone() });
+    spawn_agent_task(&app, state.inner(), &session_id, &task.id);
+    Ok(task)
+}
+
+#[tauri::command]
+pub fn branch_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    message_id: String,
+) -> AppResult<Session> {
+    let source = state
+        .db
+        .get_session(&session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let message = state
+        .db
+        .get_message(&message_id)?
+        .filter(|message| message.session_id == session_id)
+        .ok_or_else(|| AppError::msg("消息不存在或已被删除"))?;
+    if state.db.running_task_id(&session_id)?.is_some() {
+        return Err(AppError::msg("当前会话还有任务正在运行，请先停止或等待完成后再分支"));
+    }
+    let base_title = if source.title.trim().is_empty() {
+        "新对话".to_string()
+    } else {
+        source.title.trim().to_string()
+    };
+    let title = format!("{} · 分支", truncate_chars(&base_title, 48));
+    let created = state
+        .db
+        .create_session(&title, source.workspace_id.as_deref())?;
+    if let Err(error) = state
+        .db
+        .branch_session_copy(&session_id, &created.id, message.seq)
+    {
+        let _ = state.db.delete_session(&created.id);
+        return Err(error);
+    }
+    emit_event(
+        &app,
+        AgentEvent::SessionUpdated {
+            session: created.clone(),
+        },
+    );
+    Ok(created)
 }
 
 #[tauri::command]
@@ -1240,6 +1634,7 @@ pub fn list_model_providers(state: State<'_, AppState>) -> AppResult<Vec<PublicM
 
 #[tauri::command]
 pub fn save_model_provider(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: ModelProviderInput,
 ) -> AppResult<PublicSettings> {
@@ -1304,21 +1699,25 @@ pub fn save_model_provider(
         }
     }
     state.config.reconcile_active_model()?;
+    schedule_git_auto_sync(&app, state.inner());
     public_settings(&state.db, &state.config)
 }
 
 #[tauri::command]
 pub fn delete_model_provider(
+    app: AppHandle,
     state: State<'_, AppState>,
     provider_id: String,
 ) -> AppResult<PublicSettings> {
     state.config.delete_model_provider(&provider_id)?;
     state.config.reconcile_active_model()?;
+    schedule_git_auto_sync(&app, state.inner());
     public_settings(&state.db, &state.config)
 }
 
 #[tauri::command]
 pub fn set_active_model(
+    app: AppHandle,
     state: State<'_, AppState>,
     provider_id: String,
     model_id: String,
@@ -1331,6 +1730,7 @@ pub fn set_active_model(
         return Err(AppError::msg("该 Model ID 不在当前配置中"));
     }
     state.config.set_active_model(&provider_id, &model_id)?;
+    schedule_git_auto_sync(&app, state.inner());
     public_settings(&state.db, &state.config)
 }
 
@@ -1580,7 +1980,7 @@ pub fn save_settings(
         }
         state
             .db
-            .set_setting(&websearch::key_setting(provider.id), key)?;
+            .set_setting(&websearch::key_setting(provider.id), &crate::secrets::seal(key)?)?;
     }
     public_settings(&state.db, &state.config)
 }
@@ -1599,6 +1999,70 @@ pub fn set_approval_mode(state: State<'_, AppState>, mode: String) -> AppResult<
 #[tauri::command]
 pub fn get_git_sync_config(state: State<'_, AppState>) -> AppResult<GitSyncConfigView> {
     Ok(state.config.git_sync_config()?.view())
+}
+
+#[tauri::command]
+pub fn set_git_auto_sync(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<GitSyncConfigView> {
+    let mut config = state.config.git_sync_config()?;
+    if enabled && git_sync::validate_saved_config(&config).is_err() {
+        return Err(AppError::msg("请先完成仓库配置并测试通过后再开启自动同步"));
+    }
+    config.auto_sync = enabled;
+    state.config.save_git_sync_config(&config)?;
+    if !enabled {
+        git_sync::next_sync_generation();
+    }
+    Ok(config.view())
+}
+
+const AUTO_SYNC_DEBOUNCE_MS: u64 = 800;
+
+/// 配置发生新增、修改或删除时，若已开启自动同步则在后台完成一次同步。
+pub fn schedule_git_auto_sync(app: &AppHandle, state: &AppState) {
+    let Ok(saved) = state.config.git_sync_config() else {
+        return;
+    };
+    if !saved.auto_sync || git_sync::validate_saved_config(&saved).is_err() {
+        return;
+    }
+    let generation = git_sync::next_sync_generation();
+    let app = app.clone();
+    let state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(AUTO_SYNC_DEBOUNCE_MS)).await;
+        if generation != git_sync::current_sync_generation() {
+            return;
+        }
+        let _guard = git_sync::sync_lock().lock().await;
+        if generation != git_sync::current_sync_generation() {
+            return;
+        }
+        let Ok(latest) = state.config.git_sync_config() else {
+            return;
+        };
+        if !latest.auto_sync {
+            return;
+        }
+        let Ok(config) = git_sync::validate_saved_config(&latest) else {
+            return;
+        };
+        match reconcile_git_sync(Some(&app), &state, &config, false).await {
+            Ok(outcome) => emit_sync_outcome(&app, &config, &outcome),
+            Err(error) => emit_sync_error(&app, &error),
+        }
+    });
+}
+
+fn collect_sync_files(
+    config: &ConfigStore,
+    skills_root: &Path,
+) -> AppResult<Vec<(String, Vec<u8>)>> {
+    let mut files = config.export_sync_files()?;
+    files.extend(git_sync::collect_skill_files(skills_root)?);
+    Ok(files)
 }
 
 #[tauri::command]
@@ -1622,9 +2086,417 @@ pub async fn test_git_sync(
 pub async fn sync_git_config(state: State<'_, AppState>) -> AppResult<GitSyncResult> {
     let saved = state.config.git_sync_config()?;
     let config = git_sync::validate_saved_config(&saved)?;
-    let mut files = state.config.export_sync_files()?;
-    files.extend(git_sync::collect_skill_files(&state.skills_root)?);
-    git_sync::sync_to_repo(&config, &files).await
+    git_sync::next_sync_generation();
+    let _guard = git_sync::sync_lock().lock().await;
+    let outcome = reconcile_git_sync(None, &state, &config, true).await?;
+    if outcome.pushed && outcome.applied {
+        state.config.reconcile_active_model()?;
+    }
+    Ok(GitSyncResult {
+        full_name: git_sync::repo_display(&config.repo),
+        branch: config.branch.clone(),
+        files: outcome.files,
+        commit: outcome.commit,
+    })
+}
+
+const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const LOCAL_SYNC_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const SYNC_RETRY_DELAY: Duration = Duration::from_millis(300);
+const CONFIG_BACKUP_KEEP: usize = 5;
+
+fn local_config_is_empty(files: &[(String, Vec<u8>)]) -> bool {
+    files.iter().all(|(path, bytes)| match path.as_str() {
+        "models.json" => serde_json::from_slice::<crate::config::ModelsFile>(bytes)
+            .map(|file| file.providers.is_empty())
+            .unwrap_or(false),
+        "mcp.json" => serde_json::from_slice::<crate::config::McpFile>(bytes)
+            .map(|file| file.servers.is_empty())
+            .unwrap_or(false),
+        "skills.json" => serde_json::from_slice::<crate::config::SkillsFile>(bytes)
+            .map(|file| file.disabled_skills.is_empty())
+            .unwrap_or(false),
+        path if path.starts_with("skills/") => false,
+        _ => true,
+    })
+}
+
+fn copy_dir_entries(src: &Path, dest: &Path) -> AppResult<()> {
+    std::fs::create_dir_all(dest)?;
+    if !src.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_entries(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn backup_config_before_pull(state: &AppState) -> AppResult<()> {
+    let root = state.config.dir().join("backups");
+    std::fs::create_dir_all(&root)?;
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+    let dir = root.join(stamp);
+    std::fs::create_dir_all(&dir)?;
+    for name in ["models.json", "mcp.json", "skills.json"] {
+        let src = state.config.dir().join(name);
+        if src.is_file() {
+            std::fs::copy(&src, dir.join(name))?;
+        }
+    }
+    copy_dir_entries(&state.skills_root, &dir.join("skills"))?;
+    let mut backups: Vec<PathBuf> = std::fs::read_dir(&root)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    backups.sort();
+    while backups.len() > CONFIG_BACKUP_KEEP {
+        if let Some(oldest) = backups.first() {
+            let _ = std::fs::remove_dir_all(oldest);
+        }
+        backups.remove(0);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct SyncOutcome {
+    pushed: bool,
+    applied: bool,
+    commit: String,
+    files: usize,
+    conflicts: usize,
+}
+
+fn emit_sync_outcome(app: &AppHandle, config: &GitSyncConfig, outcome: &SyncOutcome) {
+    if !outcome.pushed && !outcome.applied {
+        return;
+    }
+    let short = outcome.commit.chars().take(7).collect::<String>();
+    let base_message = match (outcome.pushed, outcome.applied) {
+        (true, true) => format!("已自动合并并同步配置（{}@{}）", config.branch, short),
+        (true, false) => format!(
+            "已自动同步 {} 个文件到 {}@{}",
+            outcome.files,
+            git_sync::repo_display(&config.repo),
+            config.branch
+        ),
+        (false, true) => format!("已从仓库同步配置更新（{}@{}）", config.branch, short),
+        _ => return,
+    };
+    let message = if outcome.conflicts > 0 {
+        format!("{base_message}，自动处理 {} 处冲突", outcome.conflicts)
+    } else {
+        base_message
+    };
+    let _ = app.emit(
+        "git-auto-sync",
+        GitAutoSyncEvent {
+            ok: true,
+            message,
+            full_name: Some(git_sync::repo_display(&config.repo)),
+            branch: Some(config.branch.clone()),
+            files: Some(outcome.files),
+            commit: Some(outcome.commit.clone()),
+        },
+    );
+}
+
+fn emit_sync_error(app: &AppHandle, error: &AppError) {
+    let _ = app.emit(
+        "git-auto-sync",
+        GitAutoSyncEvent {
+            ok: false,
+            message: format!("自动同步失败：{error}"),
+            full_name: None,
+            branch: None,
+            files: None,
+            commit: None,
+        },
+    );
+}
+
+async fn reconcile_git_sync(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    config: &GitSyncConfig,
+    force_local: bool,
+) -> AppResult<SyncOutcome> {
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match reconcile_git_sync_once(app, state, config, force_local).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => {
+                let retryable = error.to_string().contains("远端有更新");
+                last_error = Some(error);
+                if !retryable || attempt == 2 {
+                    break;
+                }
+                tokio::time::sleep(SYNC_RETRY_DELAY).await;
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| AppError::msg("同步失败")))
+}
+
+async fn reconcile_git_sync_once(
+    app: Option<&AppHandle>,
+    state: &AppState,
+    config: &GitSyncConfig,
+    force_local: bool,
+) -> AppResult<SyncOutcome> {
+    let saved = state.config.git_sync_config()?;
+    let local_files = collect_sync_files(&state.config, &state.skills_root)?;
+    let local_digest = git_sync::sync_digest(&local_files);
+    let Some(remote_head) = git_sync::remote_branch_head(config).await? else {
+        let result = git_sync::sync_to_repo(config, &local_files, None).await?;
+        let _ = git_sync::save_sync_baseline(
+            state.config.dir(),
+            config,
+            &result.commit,
+            &local_files,
+        );
+        state
+            .config
+            .update_git_sync_state(&result.commit, &local_digest)?;
+        return Ok(SyncOutcome {
+            pushed: true,
+            applied: false,
+            commit: result.commit,
+            files: result.files,
+            conflicts: 0,
+        });
+    };
+    let no_baseline = saved.last_sync_commit.is_empty();
+    let remote_moved = !no_baseline && saved.last_sync_commit != remote_head;
+    let local_unchanged =
+        !saved.last_sync_digest.is_empty() && local_digest == saved.last_sync_digest;
+    if !no_baseline && !remote_moved && local_unchanged {
+        if git_sync::load_sync_baseline(state.config.dir(), config, &saved.last_sync_commit)
+            .is_none()
+        {
+            let _ = git_sync::save_sync_baseline(
+                state.config.dir(),
+                config,
+                &saved.last_sync_commit,
+                &local_files,
+            );
+        }
+        return Ok(SyncOutcome {
+            commit: remote_head,
+            files: local_files.len(),
+            ..Default::default()
+        });
+    }
+    let snapshot = git_sync::fetch_remote_snapshot(config).await?;
+    let remote_digest = git_sync::sync_digest(&snapshot.files);
+    if local_digest == remote_digest {
+        let _ = git_sync::save_sync_baseline(
+            state.config.dir(),
+            config,
+            &snapshot.commit,
+            &snapshot.files,
+        );
+        state
+            .config
+            .update_git_sync_state(&snapshot.commit, &remote_digest)?;
+        return Ok(SyncOutcome {
+            commit: snapshot.commit,
+            files: snapshot.files.len(),
+            ..Default::default()
+        });
+    }
+    let has_remote_config = snapshot.files.iter().any(|(path, _)| {
+        matches!(path.as_str(), "models.json" | "mcp.json" | "skills.json")
+            || path.starts_with("skills/")
+    });
+    let local_empty = local_config_is_empty(&local_files);
+    if !has_remote_config && local_empty {
+        let _ = git_sync::save_sync_baseline(
+            state.config.dir(),
+            config,
+            &snapshot.commit,
+            &local_files,
+        );
+        state
+            .config
+            .update_git_sync_state(&snapshot.commit, &local_digest)?;
+        return Ok(SyncOutcome {
+            commit: snapshot.commit,
+            files: local_files.len(),
+            ..Default::default()
+        });
+    }
+    let mut conflicts = 0;
+    let merged_files = if !has_remote_config {
+        local_files.clone()
+    } else if let Some(base) =
+        git_sync::load_sync_baseline(state.config.dir(), config, &saved.last_sync_commit)
+    {
+        let (files, stats) =
+            crate::sync_merge::merge_sync_files(&base, &local_files, &snapshot.files)?;
+        conflicts = stats.conflicts;
+        files
+    } else if local_unchanged {
+        snapshot.files.clone()
+    } else if no_baseline && local_empty {
+        snapshot.files.clone()
+    } else if !no_baseline && !remote_moved {
+        local_files.clone()
+    } else if force_local {
+        local_files.clone()
+    } else {
+        if let Some(app) = app {
+            let _ = app.emit(
+                "git-auto-sync",
+                GitAutoSyncEvent {
+                    ok: false,
+                    message: "本地配置与仓库不一致，已保留本地配置".to_string(),
+                    full_name: None,
+                    branch: None,
+                    files: None,
+                    commit: None,
+                },
+            );
+        }
+        return Ok(SyncOutcome {
+            commit: remote_head,
+            files: local_files.len(),
+            ..Default::default()
+        });
+    };
+    let merged_digest = git_sync::sync_digest(&merged_files);
+    let needs_push = merged_digest != remote_digest;
+    let needs_apply = merged_digest != local_digest;
+    let mut final_commit = snapshot.commit.clone();
+    if needs_push {
+        let result = git_sync::sync_to_repo(config, &merged_files, Some(&remote_head)).await?;
+        final_commit = result.commit;
+    }
+    if needs_apply {
+        backup_config_before_pull(state)?;
+        state.config.apply_sync_config_files(&merged_files)?;
+        git_sync::apply_skill_files(&state.skills_root, &merged_files)?;
+        let _ = state.config.reconcile_active_model();
+        state
+            .mcp_servers
+            .clone()
+            .connect_all(state.config.clone());
+        if let Some(app) = app {
+            let _ = app.emit("git-config-updated", ());
+        }
+    }
+    let _ = git_sync::save_sync_baseline(state.config.dir(), config, &final_commit, &merged_files);
+    state
+        .config
+        .update_git_sync_state(&final_commit, &merged_digest)?;
+    Ok(SyncOutcome {
+        pushed: needs_push,
+        applied: needs_apply,
+        commit: final_commit,
+        files: merged_files.len(),
+        conflicts,
+    })
+}
+
+async fn check_background_sync(
+    app: &AppHandle,
+    state: &AppState,
+    last_attempt: &mut Option<tokio::time::Instant>,
+) {
+    let Ok(saved) = state.config.git_sync_config() else {
+        return;
+    };
+    if !saved.auto_sync {
+        return;
+    }
+    let Ok(files) = collect_sync_files(&state.config, &state.skills_root) else {
+        return;
+    };
+    let local_digest = git_sync::sync_digest(&files);
+    let local_changed = saved.last_sync_digest.is_empty() || local_digest != saved.last_sync_digest;
+    let remote_due = match last_attempt {
+        None => true,
+        Some(t) => t.elapsed() >= REMOTE_CHECK_INTERVAL,
+    };
+    if !local_changed && !remote_due {
+        return;
+    }
+    let retry_due = match last_attempt {
+        None => true,
+        Some(t) => t.elapsed() >= LOCAL_SYNC_POLL_INTERVAL,
+    };
+    if !remote_due && !retry_due {
+        return;
+    }
+    let _guard = git_sync::sync_lock().lock().await;
+    let Ok(saved) = state.config.git_sync_config() else {
+        return;
+    };
+    if !saved.auto_sync {
+        return;
+    }
+    let Ok(config) = git_sync::validate_saved_config(&saved) else {
+        return;
+    };
+    *last_attempt = Some(tokio::time::Instant::now());
+    if let Ok(outcome) = reconcile_git_sync(Some(app), state, &config, false).await {
+        emit_sync_outcome(app, &config, &outcome);
+    }
+}
+
+pub fn spawn_remote_check_loop(app: AppHandle, state: AppState) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut last_attempt = None;
+        loop {
+            check_background_sync(&app, &state, &mut last_attempt).await;
+            tokio::time::sleep(LOCAL_SYNC_POLL_INTERVAL).await;
+        }
+    });
+}
+
+#[tauri::command]
+pub fn get_config_files(state: State<'_, AppState>) -> AppResult<ConfigFilesView> {
+    state.config.raw_config_files()
+}
+
+#[tauri::command]
+pub fn open_config_dir(state: State<'_, AppState>) -> AppResult<()> {
+    open_with_system(state.config.dir(), false)
+}
+
+#[tauri::command]
+pub async fn save_config_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    content: String,
+) -> AppResult<PublicSettings> {
+    let name = name.trim();
+    state.config.write_raw_config_file(name, &content)?;
+    match name {
+        "models" => {
+            state.config.reconcile_active_model()?;
+        }
+        "mcp" => {
+            state.mcp_servers.clone().connect_all(state.config.clone());
+        }
+        _ => {}
+    }
+    schedule_git_auto_sync(&app, state.inner());
+    public_settings(&state.db, &state.config)
 }
 
 #[tauri::command]
@@ -1973,6 +2845,15 @@ fn open_in_terminal(dir: &Path) -> AppResult<()> {
 }
 
 #[tauri::command]
+pub fn set_window_theme(app: AppHandle, theme: String) -> AppResult<()> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    crate::apply_window_theme(&window, theme == "dark");
+    Ok(())
+}
+
+#[tauri::command]
 pub fn open_external(url: String) -> AppResult<()> {
     let parsed = reqwest::Url::parse(url.trim()).map_err(|_| AppError::msg("链接格式不正确"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -2019,6 +2900,78 @@ pub fn reveal_artifact(state: State<'_, AppState>, artifact_id: String) -> AppRe
         return Err(AppError::msg("文件已不存在，可能已被移动或删除"));
     }
     open_with_system(&path, true)
+}
+
+#[tauri::command]
+pub fn preview_artifact(
+    state: State<'_, AppState>,
+    artifact_id: String,
+) -> AppResult<ArtifactPreview> {
+    let artifact = state
+        .db
+        .get_artifact(&artifact_id)?
+        .ok_or_else(|| AppError::msg("产物记录不存在"))?;
+    let path = PathBuf::from(&artifact.path);
+    let can_revert = match artifact.task_id.as_deref() {
+        Some(task_id) => state
+            .db
+            .file_change_records(task_id)?
+            .iter()
+            .any(|record| record.reversible() && record.path == artifact.relative_path),
+        None => false,
+    };
+    let kind = preview::kind_for(&artifact.name);
+    if !path.is_file() {
+        return Ok(ArtifactPreview {
+            artifact,
+            exists: false,
+            kind,
+            text: None,
+            data_url: None,
+            sheets: None,
+            truncated: false,
+            size: 0,
+            modified_at: None,
+            can_revert,
+        });
+    }
+    let metadata = std::fs::metadata(&path)?;
+    let modified_at = metadata.modified().ok().map(|time| {
+        let time: chrono::DateTime<chrono::Utc> = time.into();
+        time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    });
+    let content = preview::build(&path, &artifact.name).map_err(AppError::msg)?;
+    Ok(ArtifactPreview {
+        artifact,
+        exists: true,
+        kind: content.kind,
+        text: content.text,
+        data_url: content.data_url,
+        sheets: content.sheets,
+        truncated: content.truncated,
+        size: metadata.len() as i64,
+        modified_at,
+        can_revert,
+    })
+}
+
+#[tauri::command]
+pub fn write_export_file(path: String, content: String) -> AppResult<String> {
+    let target = PathBuf::from(path.trim());
+    if target.as_os_str().is_empty() {
+        return Err(AppError::msg("导出路径不能为空"));
+    }
+    if content.len() > 20 * 1024 * 1024 {
+        return Err(AppError::msg("导出内容过大"));
+    }
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Err(AppError::msg("目标目录不存在"));
+    }
+    snapshots::atomic_write(&target, content.as_bytes())?;
+    Ok(target.to_string_lossy().to_string())
 }
 
 fn list_dir_impl(workspace: &WorkspaceDirs, raw: &str) -> AppResult<WorkspaceListing> {

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Activity, Check, FolderOpen, Globe, Maximize2, Minimize2, PanelRight, Plus, SquareTerminal, X,
+  Activity, Check, FolderOpen, Globe, Maximize2, Minimize2, PackageOpen, PanelRight, Plus, SquareTerminal, X,
 } from "lucide-react";
 import { cn } from "../lib/utils";
 import { useAppStore, type RightPanelTab } from "../store/useAppStore";
+import { ArtifactsPanel } from "./ArtifactsPanel";
 import { BrowserPanel } from "./BrowserPanel";
 import { FilesPanel, type FilesPanelHandle } from "./FilesPanel";
 import { ProcessPanel } from "./ProcessPanel";
@@ -12,6 +13,7 @@ import { TerminalPanel } from "./TerminalPanel";
 const mac = navigator.platform.startsWith("Mac");
 const tools = {
   files: { label: "工作区文件", icon: FolderOpen, shortcut: mac ? "⌘ ⌥ E" : "Ctrl Alt E" },
+  artifacts: { label: "产物", icon: PackageOpen, shortcut: "" },
   browser: { label: "浏览器", icon: Globe, shortcut: mac ? "⌘ T" : "Ctrl T" },
   terminal: { label: "终端", icon: SquareTerminal, shortcut: mac ? "⌘ ⇧ J" : "Ctrl Shift J" },
   processes: { label: "Agent 进程", icon: Activity, shortcut: "" },
@@ -234,6 +236,11 @@ export function RightSidebar({
         {tabs.includes("files") && (
           <div className={cn("absolute inset-0", tab !== "files" && "hidden")}>
             <FilesPanel active={open && tab === "files"} ref={files} />
+          </div>
+        )}
+        {tabs.includes("artifacts") && (
+          <div className={cn("absolute inset-0", tab !== "artifacts" && "hidden")}>
+            <ArtifactsPanel active={open && tab === "artifacts"} />
           </div>
         )}
         {tabs.includes("browser") && (

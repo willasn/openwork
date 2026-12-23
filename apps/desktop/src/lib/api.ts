@@ -7,12 +7,17 @@ import type {
   AutomationInput,
   ApprovalMode,
   Artifact,
+  ArtifactPreview,
   AuditEntry,
   Bootstrap,
   BrowserBounds,
+  BrowserState,
+  ConfigFileName,
+  ConfigFilesView,
   CreateWorkspaceInput,
   FetchModelsInput,
   FileChange,
+  GitAutoSyncEvent,
   GitBranchInfo,
   GitSyncConfigView,
   GitSyncInput,
@@ -21,6 +26,7 @@ import type {
   HistoryStats,
   McpServerInput,
   McpServerView,
+  MessageAttachment,
   ModelProvider,
   ModelProviderInput,
   PermissionConfig,
@@ -55,7 +61,12 @@ import type {
 export const api = {
   listAutomations: () => invoke<Automation[]>("list_automations"),
   saveAutomation: (input: AutomationInput) => invoke<Automation>("save_automation", { input }),
+  setAutomationEnabled: (id: string, enabled: boolean) =>
+    invoke<Automation>("set_automation_enabled", { id, enabled }),
+  runAutomationNow: (id: string) => invoke<void>("run_automation_now", { id }),
   deleteAutomation: (id: string) => invoke<void>("delete_automation", { id }),
+  listenAutomationUpdated: (handler: () => void): Promise<UnlistenFn> =>
+    listen("automation-updated", () => handler()),
   getBootstrap: () => invoke<Bootstrap>("get_bootstrap"),
   listSessions: () => invoke<Session[]>("list_sessions"),
   createSession: (title?: string, workspaceId?: string | null) =>
@@ -79,8 +90,44 @@ export const api = {
     invoke<FileChange[]>("revert_task_files", { taskId, paths: paths ?? null }),
   revertFileChange: (taskId: string, path: string) =>
     invoke<FileChange[]>("revert_file_change", { taskId, path }),
-  sendMessage: (sessionId: string, content: string) =>
-    invoke<SendMessageResult>("send_message", { sessionId, content }),
+  sendMessage: (sessionId: string, content: string, attachments?: MessageAttachment[]) =>
+    invoke<SendMessageResult>("send_message", {
+      sessionId,
+      content,
+      attachments: attachments && attachments.length > 0 ? attachments : null,
+    }),
+  regenerateMessage: (sessionId: string) =>
+    invoke<Task>("regenerate_message", { sessionId }),
+  editMessage: (
+    sessionId: string,
+    messageId: string,
+    content: string,
+    attachments?: MessageAttachment[],
+  ) =>
+    invoke<Task>("edit_message", {
+      sessionId,
+      messageId,
+      content,
+      attachments: attachments && attachments.length > 0 ? attachments : null,
+    }),
+  branchSession: (sessionId: string, messageId: string) =>
+    invoke<Session>("branch_session", { sessionId, messageId }),
+  importChatAttachments: (workspaceId: string | null, paths: string[]) =>
+    invoke<MessageAttachment[]>("import_chat_attachments", { workspaceId, paths }),
+  saveChatAttachment: (
+    workspaceId: string | null,
+    filename: string,
+    dataBase64: string,
+    mime: string | null,
+  ) =>
+    invoke<MessageAttachment>("save_chat_attachment", {
+      workspaceId,
+      filename,
+      dataBase64,
+      mime,
+    }),
+  previewAttachment: (path: string) =>
+    invoke<string | null>("preview_attachment", { path }),
   steerMessage: (sessionId: string, content: string) =>
     invoke<boolean>("steer_message", { sessionId, content }),
   cancelTask: (taskId: string) => invoke<boolean>("cancel_task", { taskId }),
@@ -99,8 +146,12 @@ export const api = {
     invoke<PermissionConfig>("save_permissions", { config }),
   saveSettings: (input: SettingsInput) =>
     invoke<PublicSettings>("save_settings", { input }),
+  setWindowTheme: (theme: "dark" | "light") =>
+    invoke<void>("set_window_theme", { theme }),
   getRuntimeEnvironment: (refresh = false) =>
     invoke<RuntimeEnvironment>("get_runtime_environment", { refresh }),
+  installOfficeLibraries: () =>
+    invoke<RuntimeEnvironment>("install_office_libraries"),
   listMcpServers: () => invoke<McpServerView[]>("list_mcp_servers"),
   saveMcpServer: (input: McpServerInput) =>
     invoke<McpServerView>("save_mcp_server", { input }),
@@ -151,10 +202,20 @@ export const api = {
     invoke<ApprovalMode>("set_approval_mode", { mode }),
   getGitSyncConfig: () =>
     invoke<GitSyncConfigView>("get_git_sync_config"),
+  setGitAutoSync: (enabled: boolean) =>
+    invoke<GitSyncConfigView>("set_git_auto_sync", { enabled }),
   testGitSync: (input: GitSyncInput) =>
     invoke<GitSyncTestResult>("test_git_sync", { input }),
   syncGitConfig: () =>
     invoke<GitSyncResult>("sync_git_config"),
+  listenGitAutoSync: (handler: (event: GitAutoSyncEvent) => void): Promise<UnlistenFn> =>
+    listen<GitAutoSyncEvent>("git-auto-sync", (event) => handler(event.payload)),
+  listenGitConfigUpdated: (handler: () => void): Promise<UnlistenFn> =>
+    listen("git-config-updated", () => handler()),
+  getConfigFiles: () => invoke<ConfigFilesView>("get_config_files"),
+  saveConfigFile: (name: ConfigFileName, content: string) =>
+    invoke<PublicSettings>("save_config_file", { name, content }),
+  openConfigDir: () => invoke<void>("open_config_dir"),
   createWorkspace: (input: CreateWorkspaceInput) =>
     invoke<Workspace>("create_workspace", { input }),
   updateWorkspace: (input: UpdateWorkspaceInput) =>
@@ -175,6 +236,10 @@ export const api = {
     invoke<void>("open_artifact", { artifactId }),
   revealArtifact: (artifactId: string) =>
     invoke<void>("reveal_artifact", { artifactId }),
+  previewArtifact: (artifactId: string) =>
+    invoke<ArtifactPreview>("preview_artifact", { artifactId }),
+  writeExportFile: (path: string, content: string) =>
+    invoke<string>("write_export_file", { path, content }),
   openExternal: (url: string) => invoke<void>("open_external", { url }),
   listArtifacts: (sessionId: string) =>
     invoke<Artifact[]>("list_artifacts", { sessionId }),
@@ -229,6 +294,7 @@ export const api = {
   browserHistory: (action: "back" | "forward" | "reload") =>
     invoke<void>("browser_history", { action }),
   browserClose: () => invoke<void>("browser_close"),
+  browserState: () => invoke<BrowserState | null>("browser_state"),
   listenBrowserNavigated: (handler: (url: string) => void): Promise<UnlistenFn> =>
     listen<string>("browser-navigated", (event) => handler(event.payload)),
   listenBrowserNewWindow: (handler: (url: string) => void): Promise<UnlistenFn> =>
