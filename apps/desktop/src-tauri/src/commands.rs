@@ -3123,7 +3123,7 @@ pub fn schedule_git_auto_sync(app: &AppHandle, state: &AppState) {
         let Ok(config) = git_sync::validate_saved_config(&latest) else {
             return;
         };
-        match reconcile_git_sync(Some(&app), &state, &config, false).await {
+        match reconcile_git_sync(Some(&app), &state, &config).await {
             Ok(outcome) => emit_sync_outcome(&app, &config, &outcome),
             Err(error) => emit_sync_error(&app, &error),
         }
@@ -3135,9 +3135,11 @@ fn collect_sync_files(state: &AppState) -> AppResult<Vec<(String, Vec<u8>)>> {
     files.extend(git_sync::collect_skill_files(&state.skills_root)?);
     files.extend(git_sync::collect_rule_files(&state.rules_root)?);
     let bots = crate::bots::collect_bots_sync(&state.db)?;
+    let bots_json = serde_json::to_value(&bots)
+        .map_err(|error| AppError::msg(format!("bots.json 序列化失败：{error}")))?;
     files.push((
         crate::config::BOTS_SYNC_FILE.to_string(),
-        crate::config::pretty_json_text(&bots)?.into_bytes(),
+        crate::config::pretty_json_text(&bots_json)?.into_bytes(),
     ));
     Ok(files)
 }
@@ -3168,7 +3170,7 @@ pub async fn sync_git_config(
     let config = git_sync::validate_saved_config(&saved)?;
     git_sync::next_sync_generation();
     let _guard = git_sync::sync_lock().lock().await;
-    let outcome = reconcile_git_sync(Some(&app), &state, &config, true).await?;
+    let outcome = reconcile_git_sync(Some(&app), &state, &config).await?;
     if outcome.pushed && outcome.applied {
         state.config.reconcile_active_model()?;
     }
@@ -3319,11 +3321,10 @@ async fn reconcile_git_sync(
     app: Option<&AppHandle>,
     state: &AppState,
     config: &GitSyncConfig,
-    force_local: bool,
 ) -> AppResult<SyncOutcome> {
     let mut last_error = None;
     for attempt in 0..3 {
-        match reconcile_git_sync_once(app, state, config, force_local).await {
+        match reconcile_git_sync_once(app, state, config).await {
             Ok(outcome) => return Ok(outcome),
             Err(error) => {
                 let retryable = error.to_string().contains("远端有更新");
@@ -3342,7 +3343,6 @@ async fn reconcile_git_sync_once(
     app: Option<&AppHandle>,
     state: &AppState,
     config: &GitSyncConfig,
-    force_local: bool,
 ) -> AppResult<SyncOutcome> {
     let saved = state.config.git_sync_config()?;
     let local_files = collect_sync_files(state)?;
@@ -3443,27 +3443,12 @@ async fn reconcile_git_sync_once(
         snapshot.files.clone()
     } else if !no_baseline && !remote_moved {
         local_files.clone()
-    } else if force_local {
-        local_files.clone()
     } else {
-        if let Some(app) = app {
-            let _ = app.emit(
-                "git-auto-sync",
-                GitAutoSyncEvent {
-                    ok: false,
-                    message: "本地配置与仓库不一致，已保留本地配置".to_string(),
-                    full_name: None,
-                    branch: None,
-                    files: None,
-                    commit: None,
-                },
-            );
-        }
-        return Ok(SyncOutcome {
-            commit: remote_head,
-            files: local_files.len(),
-            ..Default::default()
-        });
+        // 缺少共同基线时按空基线合并，保留两侧各自新增的内容，避免任一侧整包覆盖
+        let (files, stats) =
+            crate::sync_merge::merge_sync_files(&[], &local_files, &snapshot.files)?;
+        conflicts = stats.conflicts;
+        files
     };
     let merged_digest = git_sync::sync_digest(&merged_files);
     let needs_push = merged_digest != remote_digest;
@@ -3526,7 +3511,7 @@ async fn check_remote_sync(app: &AppHandle, state: &AppState) {
     let Ok(config) = git_sync::validate_saved_config(&saved) else {
         return;
     };
-    if let Ok(outcome) = reconcile_git_sync(Some(app), state, &config, false).await {
+    if let Ok(outcome) = reconcile_git_sync(Some(app), state, &config).await {
         emit_sync_outcome(app, &config, &outcome);
     }
 }

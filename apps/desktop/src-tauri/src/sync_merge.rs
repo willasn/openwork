@@ -86,17 +86,6 @@ fn merge_generic(
     }
 }
 
-fn parse_present<T: serde::de::DeserializeOwned>(
-    base: Option<&[u8]>,
-    local: Option<&[u8]>,
-    remote: Option<&[u8]>,
-) -> Option<(T, T, T)> {
-    let base = serde_json::from_slice(base?).ok()?;
-    let local = serde_json::from_slice(local?).ok()?;
-    let remote = serde_json::from_slice(remote?).ok()?;
-    Some((base, local, remote))
-}
-
 fn parse_with_empty_base<T: serde::de::DeserializeOwned + Default>(
     base: Option<&[u8]>,
     local: Option<&[u8]>,
@@ -231,7 +220,7 @@ fn merge_models(
     remote: Option<&[u8]>,
     stats: &mut MergeStats,
 ) -> Option<Vec<u8>> {
-    let (base, local, remote) = parse_present::<ModelsFile>(base, local, remote)?;
+    let (base, local, remote) = parse_with_empty_base::<ModelsFile>(base, local, remote)?;
     let providers = merge_keyed(
         &base.providers,
         &local.providers,
@@ -292,7 +281,7 @@ fn merge_mcp(
     remote: Option<&[u8]>,
     stats: &mut MergeStats,
 ) -> Option<Vec<u8>> {
-    let (base, local, remote) = parse_present::<McpFile>(base, local, remote)?;
+    let (base, local, remote) = parse_with_empty_base::<McpFile>(base, local, remote)?;
     let servers = merge_keyed(
         &base.servers,
         &local.servers,
@@ -350,7 +339,7 @@ fn merge_skills(
     remote: Option<&[u8]>,
     _stats: &mut MergeStats,
 ) -> Option<Vec<u8>> {
-    let (base, local, remote) = parse_present::<SkillsFile>(base, local, remote)?;
+    let (base, local, remote) = parse_with_empty_base::<SkillsFile>(base, local, remote)?;
     let merged = SkillsFile {
         version: local.version.max(remote.version),
         disabled_skills: merge_disabled_set(
@@ -498,6 +487,48 @@ mod tests {
             media_providers: Vec::new(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn merges_without_baseline_keeps_items_from_both_sides() {
+        let memo = |id: &str, text: &str| {
+            encode(&MemoFile {
+                version: 1,
+                items: vec![crate::models::MemoItem {
+                    id: id.to_string(),
+                    text: text.to_string(),
+                    done: false,
+                }],
+            })
+            .unwrap()
+        };
+        let disabled = |id: &str| {
+            encode(&SkillsFile {
+                version: 1,
+                disabled_skills: vec![id.to_string()],
+            })
+            .unwrap()
+        };
+        let local = vec![
+            ("models.json".to_string(), models_bytes(vec![provider("l", "Local", "2")], "l")),
+            ("skills.json".to_string(), disabled("l")),
+            ("memo.json".to_string(), memo("m1", "one")),
+        ];
+        let remote = vec![
+            ("models.json".to_string(), models_bytes(vec![provider("r", "Remote", "2")], "r")),
+            ("skills.json".to_string(), disabled("r")),
+            ("memo.json".to_string(), memo("m2", "two")),
+        ];
+        let (files, _) = merge_sync_files(&[], &local, &remote).unwrap();
+        let map: BTreeMap<_, _> = files.into_iter().collect();
+        let merged_models: ModelsFile = serde_json::from_slice(map.get("models.json").unwrap()).unwrap();
+        let provider_ids: Vec<&str> = merged_models.providers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(provider_ids, vec!["l", "r"]);
+        let merged_skills: SkillsFile = serde_json::from_slice(map.get("skills.json").unwrap()).unwrap();
+        assert_eq!(merged_skills.disabled_skills, vec!["l", "r"]);
+        let merged_memo: MemoFile = serde_json::from_slice(map.get("memo.json").unwrap()).unwrap();
+        let memo_ids: Vec<&str> = merged_memo.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(memo_ids, vec!["m1", "m2"]);
     }
 
     #[test]
