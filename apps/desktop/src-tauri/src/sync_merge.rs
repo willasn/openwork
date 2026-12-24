@@ -202,6 +202,42 @@ fn merge_keyed<T: Clone + Serialize>(
     out
 }
 
+fn pick_usable_secret<'a>(merged: &'a str, candidates: [Option<&'a str>; 2]) -> &'a str {
+    if !crate::secrets::is_foreign_sealed(merged) {
+        return merged;
+    }
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|candidate| {
+            !candidate.trim().is_empty() && !crate::secrets::is_foreign_sealed(candidate)
+        })
+        .unwrap_or(merged)
+}
+
+fn reconcile_secret_map(
+    merged: &mut BTreeMap<String, String>,
+    local: Option<&BTreeMap<String, String>>,
+    remote: Option<&BTreeMap<String, String>>,
+) {
+    for (key, value) in merged.iter_mut() {
+        if !crate::secrets::is_foreign_sealed(value) {
+            continue;
+        }
+        let better = [local, remote]
+            .into_iter()
+            .flatten()
+            .filter_map(|map| map.get(key))
+            .find(|candidate| {
+                !candidate.trim().is_empty() && !crate::secrets::is_foreign_sealed(candidate)
+            })
+            .cloned();
+        if let Some(candidate) = better {
+            *value = candidate;
+        }
+    }
+}
+
 fn provider_newer(local: &ModelProvider, remote: &ModelProvider) -> bool {
     local.updated_at >= remote.updated_at
 }
@@ -221,7 +257,7 @@ fn merge_models(
     stats: &mut MergeStats,
 ) -> Option<Vec<u8>> {
     let (base, local, remote) = parse_with_empty_base::<ModelsFile>(base, local, remote)?;
-    let providers = merge_keyed(
+    let mut providers = merge_keyed(
         &base.providers,
         &local.providers,
         &remote.providers,
@@ -229,7 +265,21 @@ fn merge_models(
         provider_newer,
         stats,
     );
-    let media_providers = merge_keyed(
+    for provider in &mut providers {
+        let local_key = local
+            .providers
+            .iter()
+            .find(|item| item.id == provider.id)
+            .map(|item| item.api_key.as_str());
+        let remote_key = remote
+            .providers
+            .iter()
+            .find(|item| item.id == provider.id)
+            .map(|item| item.api_key.as_str());
+        let api_key = pick_usable_secret(&provider.api_key, [local_key, remote_key]).to_string();
+        provider.api_key = api_key;
+    }
+    let mut media_providers = merge_keyed(
         &base.media_providers,
         &local.media_providers,
         &remote.media_providers,
@@ -237,6 +287,20 @@ fn merge_models(
         media_provider_newer,
         stats,
     );
+    for provider in &mut media_providers {
+        let local_key = local
+            .media_providers
+            .iter()
+            .find(|item| item.id == provider.id)
+            .map(|item| item.api_key.as_str());
+        let remote_key = remote
+            .media_providers
+            .iter()
+            .find(|item| item.id == provider.id)
+            .map(|item| item.api_key.as_str());
+        let api_key = pick_usable_secret(&provider.api_key, [local_key, remote_key]).to_string();
+        provider.api_key = api_key;
+    }
     let merged = ModelsFile {
         version: local.version.max(remote.version),
         active_provider_id: merge_pref(
@@ -282,7 +346,7 @@ fn merge_mcp(
     stats: &mut MergeStats,
 ) -> Option<Vec<u8>> {
     let (base, local, remote) = parse_with_empty_base::<McpFile>(base, local, remote)?;
-    let servers = merge_keyed(
+    let mut servers = merge_keyed(
         &base.servers,
         &local.servers,
         &remote.servers,
@@ -290,6 +354,20 @@ fn merge_mcp(
         mcp_newer,
         stats,
     );
+    for server in &mut servers {
+        let local_server = local.servers.iter().find(|item| item.id == server.id);
+        let remote_server = remote.servers.iter().find(|item| item.id == server.id);
+        reconcile_secret_map(
+            &mut server.env,
+            local_server.map(|item| &item.env),
+            remote_server.map(|item| &item.env),
+        );
+        reconcile_secret_map(
+            &mut server.headers,
+            local_server.map(|item| &item.headers),
+            remote_server.map(|item| &item.headers),
+        );
+    }
     let merged = McpFile {
         version: local.version.max(remote.version),
         servers,
@@ -541,6 +619,62 @@ mod tests {
         let ids: Vec<&str> = merged.providers.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["base", "l", "r"]);
         assert_eq!(stats.conflicts, 0);
+    }
+
+    #[test]
+    fn keeps_decryptable_secret_over_foreign_ciphertext() {
+        let foreign = if cfg!(windows) {
+            "owsec:v1:keychain:foreign-account"
+        } else {
+            "owsec:v1:dpapi:AQIDBA=="
+        };
+        let sync_secret = "owsec:v1:sync:AQIDBA==";
+        let mut local_provider = provider("p1", "Demo", "2");
+        local_provider.api_key = foreign.to_string();
+        let mut remote_provider = provider("p1", "Demo", "1");
+        remote_provider.api_key = sync_secret.to_string();
+        let local = vec![(
+            "models.json".to_string(),
+            models_bytes(vec![local_provider], "p1"),
+        )];
+        let remote = vec![(
+            "models.json".to_string(),
+            models_bytes(vec![remote_provider], "p1"),
+        )];
+        let (files, _) = merge_sync_files(&[], &local, &remote).unwrap();
+        let merged: ModelsFile = serde_json::from_slice(&files[0].1).unwrap();
+        assert_eq!(merged.providers[0].api_key, sync_secret);
+
+        let server = |token: &str, updated_at: &str| crate::models::McpServer {
+            id: "s1".to_string(),
+            name: "demo".to_string(),
+            transport: crate::models::MCP_TRANSPORT_HTTP.to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::from([("TOKEN".to_string(), token.to_string())]),
+            url: "https://example.com/mcp".to_string(),
+            headers: BTreeMap::new(),
+            enabled: true,
+            approval_policy: crate::models::MCP_APPROVAL_ASK.to_string(),
+            disabled_tools: Vec::new(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: updated_at.to_string(),
+        };
+        let mcp = |server: crate::models::McpServer| {
+            vec![(
+                "mcp.json".to_string(),
+                encode(&McpFile {
+                    version: 1,
+                    servers: vec![server],
+                })
+                .unwrap(),
+            )]
+        };
+        let (files, _) =
+            merge_sync_files(&[], &mcp(server(foreign, "2")), &mcp(server(sync_secret, "1")))
+                .unwrap();
+        let merged: McpFile = serde_json::from_slice(&files[0].1).unwrap();
+        assert_eq!(merged.servers[0].env["TOKEN"], sync_secret);
     }
 
     #[test]

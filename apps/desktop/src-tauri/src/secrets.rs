@@ -9,12 +9,28 @@ const SYNC_AAD: &[u8] = b"openwork-sync-secret-v1";
 const SYNC_SALT: &[u8] = b"openwork-git-sync-key-v1";
 const SYNC_ITERATIONS: u32 = 100_000;
 
+#[cfg(windows)]
+const LOCAL_SEAL_PREFIX: &str = "owsec:v1:dpapi:";
+#[cfg(target_os = "macos")]
+const LOCAL_SEAL_PREFIX: &str = "owsec:v1:keychain:";
+#[cfg(not(any(windows, target_os = "macos")))]
+const LOCAL_SEAL_PREFIX: &str = "";
+
 pub fn is_sealed(value: &str) -> bool {
     value.starts_with(PREFIX)
 }
 
 pub fn is_sync_sealed(value: &str) -> bool {
     value.starts_with(SYNC_PREFIX)
+}
+
+pub fn is_local_sealed(value: &str) -> bool {
+    !LOCAL_SEAL_PREFIX.is_empty() && value.starts_with(LOCAL_SEAL_PREFIX)
+}
+
+/// 其它平台的本地凭据密文，当前系统无法解密。
+pub fn is_foreign_sealed(value: &str) -> bool {
+    is_sealed(value) && !is_sync_sealed(value) && !is_local_sealed(value)
 }
 
 fn derive_sync_key(passphrase: &str) -> [u8; 32] {
@@ -150,11 +166,13 @@ pub fn export_sync_value(file: &str, value: &mut Value, sync_key: &str) -> AppRe
                 Ok(plain) => plain,
                 Err(_) => return Ok(()),
             }
-        } else if is_sealed(text) {
+        } else if is_local_sealed(text) {
             match open(text) {
                 Ok(plain) => plain,
                 Err(_) => return Ok(()),
             }
+        } else if is_foreign_sealed(text) {
+            return Ok(());
         } else {
             text.to_string()
         };
@@ -180,7 +198,13 @@ pub fn apply_sync_value(file: &str, value: &mut Value, sync_key: &str) -> AppRes
             };
             let plain = sync_open(text, key)?;
             *slot = Value::String(seal(&plain)?);
-        } else if !text.trim().is_empty() && !is_sealed(text) {
+        } else if is_foreign_sealed(text) {
+            return Err(AppError::msg(
+                "同步内容中的密钥由其它系统加密，当前系统无法解密，请重新填写密钥",
+            ));
+        } else if is_local_sealed(text) || text.trim().is_empty() {
+            // 已是本机密文或为空，保持不变
+        } else {
             *slot = Value::String(seal(text)?);
         }
         Ok(())
@@ -574,6 +598,38 @@ mod tests {
             open_or_original(mcp["servers"][0]["headers"]["Authorization"].as_str().unwrap()),
             "Bearer abc"
         );
+    }
+
+    fn sample_foreign_credential() -> &'static str {
+        if cfg!(windows) {
+            "owsec:v1:keychain:foreign-account"
+        } else {
+            "owsec:v1:dpapi:AQIDBA=="
+        }
+    }
+
+    #[test]
+    fn foreign_platform_ciphertext_is_not_accepted() {
+        let foreign = sample_foreign_credential();
+        assert!(is_foreign_sealed(foreign));
+        assert!(!is_foreign_sealed("sk-plain"));
+        let local_example = if cfg!(windows) {
+            "owsec:v1:dpapi:AQIDBA=="
+        } else if cfg!(target_os = "macos") {
+            "owsec:v1:keychain:local-account"
+        } else {
+            "owsec:v1:sync:AQIDBA=="
+        };
+        assert!(!is_foreign_sealed(local_example));
+
+        let mut models = json!({"providers": [{"id": "p1", "apiKey": foreign}]});
+        assert!(apply_sync_value("models.json", &mut models, "shared-key").is_err());
+        export_sync_value("models.json", &mut models, "shared-key").unwrap();
+        assert_eq!(models["providers"][0]["apiKey"], foreign);
+
+        let mut mcp =
+            json!({"servers": [{"id": "s1", "env": {"TOKEN": foreign}, "headers": {}}]});
+        assert!(apply_sync_value("mcp.json", &mut mcp, "shared-key").is_err());
     }
 
     #[test]
