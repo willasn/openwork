@@ -148,13 +148,22 @@ pub fn resolve_input(input: &GitSyncInput, existing: &GitSyncConfig) -> AppResul
             }
         })
         .ok_or_else(|| AppError::msg("请填写密码或访问令牌"))?;
+    let sync_key = input
+        .sync_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| existing.sync_key.trim().to_string());
     let repo = normalize_repo(&input.repo)?;
     let branch = normalize_branch(&input.branch)?;
-    let same_target =
-        existing.repo.eq_ignore_ascii_case(&repo) && existing.branch == branch;
+    let same_target = existing.repo.eq_ignore_ascii_case(&repo)
+        && existing.branch == branch
+        && existing.sync_key.trim() == sync_key;
     Ok(GitSyncConfig {
         username,
         password,
+        sync_key,
         email,
         repo,
         branch,
@@ -176,6 +185,7 @@ pub fn validate_saved_config(config: &GitSyncConfig) -> AppResult<GitSyncConfig>
     let input = GitSyncInput {
         username: config.username.clone(),
         password: Some(config.password.clone()),
+        sync_key: Some(config.sync_key.clone()),
         email: config.email.clone(),
         repo: config.repo.clone(),
         branch: config.branch.clone(),
@@ -838,6 +848,7 @@ mod tests {
         let existing = GitSyncConfig {
             username: "old".to_string(),
             password: "saved_token".to_string(),
+            sync_key: "saved_sync_key".to_string(),
             email: "old@example.com".to_string(),
             repo: "https://github.com/old/repo".to_string(),
             branch: "main".to_string(),
@@ -848,6 +859,7 @@ mod tests {
         let input = GitSyncInput {
             username: "acme".to_string(),
             password: None,
+            sync_key: None,
             email: "acme@example.com".to_string(),
             repo: "https://git.example.com/acme/cfg.git".to_string(),
             branch: "sync".to_string(),
@@ -855,6 +867,7 @@ mod tests {
         };
         let config = resolve_input(&input, &existing).unwrap();
         assert_eq!(config.password, "saved_token");
+        assert_eq!(config.sync_key, "saved_sync_key");
         assert_eq!(config.repo, "https://git.example.com/acme/cfg.git");
         assert_eq!(config.branch, "sync");
         assert!(config.auto_sync);
@@ -863,6 +876,7 @@ mod tests {
         let missing = GitSyncInput {
             username: "acme".to_string(),
             password: Some("  ".to_string()),
+            sync_key: None,
             email: "acme@example.com".to_string(),
             repo: "acme/cfg".to_string(),
             branch: "main".to_string(),

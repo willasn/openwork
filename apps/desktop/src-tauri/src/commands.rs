@@ -3130,8 +3130,8 @@ pub fn schedule_git_auto_sync(app: &AppHandle, state: &AppState) {
     });
 }
 
-fn collect_sync_files(state: &AppState) -> AppResult<Vec<(String, Vec<u8>)>> {
-    let mut files = state.config.export_sync_files()?;
+fn collect_sync_files(state: &AppState, sync_key: &str) -> AppResult<Vec<(String, Vec<u8>)>> {
+    let mut files = state.config.export_sync_files(sync_key)?;
     files.extend(git_sync::collect_skill_files(&state.skills_root)?);
     files.extend(git_sync::collect_rule_files(&state.rules_root)?);
     let bots = crate::bots::collect_bots_sync(&state.db)?;
@@ -3345,7 +3345,7 @@ async fn reconcile_git_sync_once(
     config: &GitSyncConfig,
 ) -> AppResult<SyncOutcome> {
     let saved = state.config.git_sync_config()?;
-    let local_files = collect_sync_files(state)?;
+    let local_files = collect_sync_files(state, &saved.sync_key)?;
     let local_digest = git_sync::sync_digest(&local_files);
     let Some(remote_head) = git_sync::remote_branch_head(config).await? else {
         let result = git_sync::sync_to_repo(config, &local_files, None).await?;
@@ -3460,7 +3460,9 @@ async fn reconcile_git_sync_once(
     }
     if needs_apply {
         backup_config_before_pull(state)?;
-        state.config.apply_sync_config_files(&merged_files)?;
+        state
+            .config
+            .apply_sync_config_files(&merged_files, &saved.sync_key)?;
         git_sync::apply_skill_files(&state.skills_root, &merged_files)?;
         git_sync::apply_rule_files(&state.rules_root, &merged_files)?;
         if let Some((_, bytes)) = merged_files

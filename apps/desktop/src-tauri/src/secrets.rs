@@ -1,11 +1,190 @@
+use base64::Engine;
 use serde_json::Value;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 const PREFIX: &str = "owsec:v1:";
+const SYNC_PREFIX: &str = "owsec:v1:sync:";
+const SYNC_AAD: &[u8] = b"openwork-sync-secret-v1";
+const SYNC_SALT: &[u8] = b"openwork-git-sync-key-v1";
+const SYNC_ITERATIONS: u32 = 100_000;
 
 pub fn is_sealed(value: &str) -> bool {
     value.starts_with(PREFIX)
+}
+
+pub fn is_sync_sealed(value: &str) -> bool {
+    value.starts_with(SYNC_PREFIX)
+}
+
+fn derive_sync_key(passphrase: &str) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    let iterations = std::num::NonZeroU32::new(SYNC_ITERATIONS).expect("non-zero iterations");
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        SYNC_SALT,
+        passphrase.as_bytes(),
+        &mut key,
+    );
+    key
+}
+
+fn sync_nonce(key: &[u8], plain: &[u8]) -> [u8; 12] {
+    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut ctx = ring::hmac::Context::with_key(&hmac_key);
+    ctx.update(SYNC_AAD);
+    ctx.update(plain);
+    let tag = ctx.sign();
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&tag.as_ref()[..12]);
+    nonce
+}
+
+/// 用同步口令派生密钥做确定性 AES-256-GCM 加密，同一明文在任意设备得到相同密文。
+pub fn sync_seal(plain: &str, key: &[u8; 32]) -> AppResult<String> {
+    if plain.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let nonce_bytes = sync_nonce(key, plain.as_bytes());
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key)
+        .map_err(|_| AppError::msg("加解密密钥初始化失败"))?;
+    let sealing = ring::aead::LessSafeKey::new(unbound);
+    let mut in_out = plain.as_bytes().to_vec();
+    sealing
+        .seal_in_place_append_tag(
+            ring::aead::Nonce::assume_unique_for_key(nonce_bytes),
+            ring::aead::Aad::from(SYNC_AAD),
+            &mut in_out,
+        )
+        .map_err(|_| AppError::msg("加密同步密钥失败"))?;
+    let mut payload = Vec::with_capacity(12 + in_out.len());
+    payload.extend_from_slice(&nonce_bytes);
+    payload.extend_from_slice(&in_out);
+    Ok(format!(
+        "{SYNC_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(payload)
+    ))
+}
+
+pub fn sync_open(value: &str, key: &[u8; 32]) -> AppResult<String> {
+    let body = value
+        .strip_prefix(SYNC_PREFIX)
+        .ok_or_else(|| AppError::msg("同步密钥格式不正确"))?;
+    let payload = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .map_err(|_| AppError::msg("同步密钥内容损坏"))?;
+    if payload.len() < 12 {
+        return Err(AppError::msg("同步密钥内容损坏"));
+    }
+    let (nonce_bytes, ciphertext) = payload.split_at(12);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(nonce_bytes);
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key)
+        .map_err(|_| AppError::msg("加解密密钥初始化失败"))?;
+    let opening = ring::aead::LessSafeKey::new(unbound);
+    let mut in_out = ciphertext.to_vec();
+    let plain = opening
+        .open_in_place(
+            ring::aead::Nonce::assume_unique_for_key(nonce),
+            ring::aead::Aad::from(SYNC_AAD),
+            &mut in_out,
+        )
+        .map_err(|_| AppError::msg("加解密密钥不正确，无法解密同步的密钥"))?;
+    String::from_utf8(plain.to_vec()).map_err(|_| AppError::msg("同步密钥解码失败"))
+}
+
+fn visit_secret_slots(
+    file: &str,
+    value: &mut Value,
+    visit: &mut impl FnMut(&mut Value) -> AppResult<()>,
+) -> AppResult<()> {
+    match file {
+        "models.json" => {
+            for key in ["providers", "mediaProviders"] {
+                let Some(providers) = value.get_mut(key).and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                for provider in providers {
+                    if let Some(slot) = provider.get_mut("apiKey") {
+                        visit(slot)?;
+                    }
+                }
+            }
+        }
+        "mcp.json" => {
+            let Some(servers) = value.get_mut("servers").and_then(Value::as_array_mut) else {
+                return Ok(());
+            };
+            for server in servers {
+                for key in ["env", "headers"] {
+                    let Some(map) = server.get_mut(key).and_then(Value::as_object_mut) else {
+                        continue;
+                    };
+                    for (_, slot) in map.iter_mut() {
+                        visit(slot)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 上传前把本机密文转成用加解密密钥加密的同步密文。
+pub fn export_sync_value(file: &str, value: &mut Value, sync_key: &str) -> AppResult<()> {
+    if sync_key.trim().is_empty() {
+        return Ok(());
+    }
+    let key = derive_sync_key(sync_key);
+    visit_secret_slots(file, value, &mut |slot| {
+        let Some(text) = slot.as_str() else {
+            return Ok(());
+        };
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        let plain = if is_sync_sealed(text) {
+            match sync_open(text, &key) {
+                Ok(plain) => plain,
+                Err(_) => return Ok(()),
+            }
+        } else if is_sealed(text) {
+            match open(text) {
+                Ok(plain) => plain,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            text.to_string()
+        };
+        *slot = Value::String(sync_seal(&plain, &key)?);
+        Ok(())
+    })
+}
+
+/// 拉取后把同步密文解回明文并重新用本机凭据加密。
+pub fn apply_sync_value(file: &str, value: &mut Value, sync_key: &str) -> AppResult<()> {
+    let key = if sync_key.trim().is_empty() {
+        None
+    } else {
+        Some(derive_sync_key(sync_key))
+    };
+    visit_secret_slots(file, value, &mut |slot| {
+        let Some(text) = slot.as_str() else {
+            return Ok(());
+        };
+        if is_sync_sealed(text) {
+            let Some(key) = key.as_ref() else {
+                return Err(AppError::msg("同步内容中的密钥已加密，请先填写加解密密钥"));
+            };
+            let plain = sync_open(text, key)?;
+            *slot = Value::String(seal(&plain)?);
+        } else if !text.trim().is_empty() && !is_sealed(text) {
+            *slot = Value::String(seal(text)?);
+        }
+        Ok(())
+    })
 }
 
 pub fn seal(plain: &str) -> AppResult<String> {
@@ -121,8 +300,10 @@ pub fn transform_config_value(file: &str, value: &mut Value, seal_mode: bool) {
         "git_sync.json" | "github_sync.json" => {
             if seal_mode {
                 seal_field(value, "password");
+                seal_field(value, "syncKey");
             } else {
                 open_field(value, "password");
+                open_field(value, "syncKey");
             }
         }
         _ => {}
@@ -347,6 +528,51 @@ mod tests {
         assert_eq!(
             value["mediaProviders"][0]["apiKey"].as_str().unwrap(),
             "sk-media-123456"
+        );
+    }
+
+    #[test]
+    fn sync_secret_roundtrip_is_deterministic_and_key_bound() {
+        let key = derive_sync_key("shared-pass-123");
+        let sealed = sync_seal("sk-sync-secret", &key).unwrap();
+        assert!(is_sync_sealed(&sealed));
+        assert!(!sealed.contains("sk-sync-secret"));
+        assert_eq!(sync_seal("sk-sync-secret", &key).unwrap(), sealed);
+        assert_eq!(sync_open(&sealed, &key).unwrap(), "sk-sync-secret");
+        let other = derive_sync_key("other-pass-456");
+        assert_ne!(sync_seal("sk-sync-secret", &other).unwrap(), sealed);
+        assert!(sync_open(&sealed, &other).is_err());
+        assert_eq!(sync_seal("", &key).unwrap(), "");
+    }
+
+    #[test]
+    fn export_and_apply_sync_values_reencrypt_across_devices() {
+        let mut local = json!({
+            "providers": [{"id": "p1", "apiKey": "sk-local-123"}],
+            "mediaProviders": []
+        });
+        export_sync_value("models.json", &mut local, "shared-key").unwrap();
+        let exported = local["providers"][0]["apiKey"].as_str().unwrap().to_string();
+        assert!(is_sync_sealed(&exported));
+        assert!(!exported.contains("sk-local-123"));
+
+        let mut remote = local.clone();
+        assert!(apply_sync_value("models.json", &mut remote, "wrong-key").is_err());
+        assert!(apply_sync_value("models.json", &mut remote, "").is_err());
+        apply_sync_value("models.json", &mut remote, "shared-key").unwrap();
+        let stored = remote["providers"][0]["apiKey"].as_str().unwrap().to_string();
+        assert_ne!(stored, exported);
+        assert_eq!(open_or_original(&stored), "sk-local-123");
+
+        let mut mcp = json!({
+            "servers": [{"id": "s1", "env": {"TOKEN": "tok-1"}, "headers": {"Authorization": "Bearer abc"}}]
+        });
+        export_sync_value("mcp.json", &mut mcp, "shared-key").unwrap();
+        assert!(is_sync_sealed(mcp["servers"][0]["env"]["TOKEN"].as_str().unwrap()));
+        apply_sync_value("mcp.json", &mut mcp, "shared-key").unwrap();
+        assert_eq!(
+            open_or_original(mcp["servers"][0]["headers"]["Authorization"].as_str().unwrap()),
+            "Bearer abc"
         );
     }
 

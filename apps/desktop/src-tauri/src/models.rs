@@ -676,6 +676,8 @@ pub struct GitSyncConfig {
     #[serde(default)]
     pub password: String,
     #[serde(default)]
+    pub sync_key: String,
+    #[serde(default)]
     pub email: String,
     #[serde(default)]
     pub repo: String,
@@ -698,12 +700,15 @@ pub struct GitSyncConfigView {
     pub branch: String,
     pub has_password: bool,
     pub password_hint: Option<String>,
+    pub has_sync_key: bool,
+    pub sync_key_hint: Option<String>,
     pub auto_sync: bool,
 }
 
 impl GitSyncConfig {
     pub fn view(&self) -> GitSyncConfigView {
         let has_password = !self.password.trim().is_empty();
+        let has_sync_key = !self.sync_key.trim().is_empty();
         GitSyncConfigView {
             username: self.username.clone(),
             email: self.email.clone(),
@@ -715,6 +720,8 @@ impl GitSyncConfig {
             },
             has_password,
             password_hint: api_key_hint(&self.password),
+            has_sync_key,
+            sync_key_hint: api_key_hint(&self.sync_key),
             auto_sync: self.auto_sync,
         }
     }
@@ -727,6 +734,8 @@ pub struct GitSyncInput {
     pub username: String,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
+    pub sync_key: Option<String>,
     #[serde(default)]
     pub email: String,
     #[serde(default)]

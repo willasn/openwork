@@ -236,6 +236,8 @@ pub struct GitSyncFile {
     #[serde(default)]
     pub password: String,
     #[serde(default)]
+    pub sync_key: String,
+    #[serde(default)]
     pub email: String,
     #[serde(default)]
     pub repo: String,
@@ -255,6 +257,7 @@ impl Default for GitSyncFile {
             version: CONFIG_VERSION,
             username: String::new(),
             password: String::new(),
+            sync_key: String::new(),
             email: String::new(),
             repo: String::new(),
             branch: default_sync_branch(),
@@ -1046,6 +1049,7 @@ impl ConfigStore {
         Ok(GitSyncConfig {
             username: file.username,
             password: file.password,
+            sync_key: file.sync_key,
             email: file.email,
             repo: file.repo,
             branch: if file.branch.trim().is_empty() {
@@ -1065,6 +1069,7 @@ impl ConfigStore {
                 version: CONFIG_VERSION,
                 username: config.username.clone(),
                 password: config.password.clone(),
+                sync_key: config.sync_key.clone(),
                 email: config.email.clone(),
                 repo: config.repo.clone(),
                 branch: if config.branch.trim().is_empty() {
@@ -1090,9 +1095,9 @@ impl ConfigStore {
     }
 
     /// Serializes the local config files for Git sync.
-    pub fn export_sync_files(&self) -> AppResult<Vec<(String, Vec<u8>)>> {
-        let models = self.sealed_file_bytes(MODELS_FILE, &ModelsFile::default())?;
-        let mcp = self.sealed_file_bytes(MCP_FILE, &McpFile::default())?;
+    pub fn export_sync_files(&self, sync_key: &str) -> AppResult<Vec<(String, Vec<u8>)>> {
+        let models = self.sync_file_bytes(MODELS_FILE, &ModelsFile::default(), sync_key)?;
+        let mcp = self.sync_file_bytes(MCP_FILE, &McpFile::default(), sync_key)?;
         let skills = self.sealed_file_bytes(SKILLS_FILE, &SkillsFile::default())?;
         let rules = self.sealed_file_bytes(RULES_FILE, &RulesFile::default())?;
         let memo = self.sealed_file_bytes(MEMO_FILE, &MemoFile::default())?;
@@ -1161,8 +1166,30 @@ impl ConfigStore {
         Ok(pretty_json_text(fallback)?.into_bytes())
     }
 
+    fn sync_file_bytes<T: Serialize + Default>(
+        &self,
+        file: &str,
+        fallback: &T,
+        sync_key: &str,
+    ) -> AppResult<Vec<u8>> {
+        let raw = self.sealed_file_bytes(file, fallback)?;
+        if sync_key.trim().is_empty() {
+            return Ok(raw);
+        }
+        let raw = String::from_utf8(raw)
+            .map_err(|_| AppError::msg(format!("{file} 不是有效的 UTF-8 文本")))?;
+        let mut value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|error| AppError::msg(format!("{file} 解析失败：{error}")))?;
+        crate::secrets::export_sync_value(file, &mut value, sync_key)?;
+        Ok(pretty_json_text(&value)?.into_bytes())
+    }
+
     /// Validates and writes the config JSON files contained in a remote sync snapshot.
-    pub fn apply_sync_config_files(&self, files: &[(String, Vec<u8>)]) -> AppResult<()> {
+    pub fn apply_sync_config_files(
+        &self,
+        files: &[(String, Vec<u8>)],
+        sync_key: &str,
+    ) -> AppResult<()> {
         let mut pending: Vec<(&'static str, String)> = Vec::new();
         for (remote_name, file_name) in [
             ("models.json", MODELS_FILE),
@@ -1202,7 +1229,7 @@ impl ConfigStore {
                 validate_mcp_file(&parsed)?;
             }
             let before = value.clone();
-            crate::secrets::transform_config_value(file_name, &mut value, true);
+            crate::secrets::apply_sync_value(file_name, &mut value, sync_key)?;
             // 内容无需改动时原样写回，保持与合并结果字节一致，避免摘要变化反复触发同步
             let output = if value == before {
                 text
@@ -1544,6 +1571,7 @@ mod tests {
         let config = GitSyncConfig {
             username: "acme".to_string(),
             password: "ghp_secret".to_string(),
+            sync_key: "sync-secret-key".to_string(),
             email: "acme@example.com".to_string(),
             repo: "https://git.example.com/acme/config.git".to_string(),
             branch: "sync".to_string(),
@@ -1554,11 +1582,14 @@ mod tests {
         store.save_git_sync_config(&config).unwrap();
         let loaded = store.git_sync_config().unwrap();
         assert_eq!(loaded.password, "ghp_secret");
+        assert_eq!(loaded.sync_key, "sync-secret-key");
         assert_eq!(loaded.repo, "https://git.example.com/acme/config.git");
         let view = loaded.view();
         assert!(view.has_password);
         assert_eq!(view.password_hint.as_deref(), Some("••••cret"));
-        let files = store.export_sync_files().unwrap();
+        assert!(view.has_sync_key);
+        assert!(view.sync_key_hint.is_some());
+        let files = store.export_sync_files("").unwrap();
         let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,
@@ -1585,15 +1616,48 @@ mod tests {
                 br#"{"version":1,"items":[{"id":"m1","text":"milk","done":false}]}"#.to_vec(),
             ),
         ];
-        store.apply_sync_config_files(&remote).unwrap();
+        store.apply_sync_config_files(&remote, "").unwrap();
         assert!(store.list_model_providers().unwrap().is_empty());
         assert!(store.disabled_skill_ids().unwrap().contains("a"));
         assert!(store.disabled_rule_ids().unwrap().contains("rule:global:x.md"));
         assert_eq!(store.memory_enabled().unwrap(), (false, true));
         assert_eq!(store.memo_board().unwrap()[0].text, "milk");
         let invalid = vec![("models.json".to_string(), b"not json".to_vec())];
-        assert!(store.apply_sync_config_files(&invalid).is_err());
+        assert!(store.apply_sync_config_files(&invalid, "").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_export_and_apply_roundtrip_with_shared_key() {
+        let (store, dir) = temp_store("sync-key");
+        let model_ids = vec!["m1".to_string()];
+        store
+            .insert_model_provider(
+                "Demo",
+                API_TYPE_CHAT,
+                "https://example.com/v1",
+                "sk-shared-123",
+                &model_ids,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        let files = store.export_sync_files("shared-key").unwrap();
+        let models = files
+            .iter()
+            .find(|(name, _)| name == "models.json")
+            .unwrap();
+        let text = String::from_utf8(models.1.clone()).unwrap();
+        assert!(text.contains("owsec:v1:sync:"));
+        assert!(!text.contains("sk-shared-123"));
+
+        let (other, other_dir) = temp_store("sync-key-other");
+        assert!(other.apply_sync_config_files(&files, "wrong-key").is_err());
+        other.apply_sync_config_files(&files, "shared-key").unwrap();
+        let providers = other.list_model_providers().unwrap();
+        assert_eq!(providers[0].api_key, "sk-shared-123");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
     }
 
     #[test]

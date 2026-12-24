@@ -650,6 +650,8 @@ export function installTauriMock(): void {
     branch: "main",
     hasPassword: false,
     passwordHint: null,
+    hasSyncKey: false,
+    syncKeyHint: null,
     autoSync: false,
   };
   let rawConfigFiles: Record<"models" | "mcp" | "skills", string> = {
@@ -2314,6 +2316,7 @@ export function installTauriMock(): void {
           throw new Error("请填写 HTTPS 仓库地址");
         }
         const branch = str(input.branch).trim() || "main";
+        const syncKey = str(input.syncKey).trim();
         const tail = (password || gitConfig.passwordHint || "••••xxxx").slice(-4);
         gitConfig = {
           ...gitConfig,
@@ -2323,6 +2326,10 @@ export function installTauriMock(): void {
           branch,
           hasPassword: true,
           passwordHint: `••••${tail}`,
+          hasSyncKey: gitConfig.hasSyncKey || Boolean(syncKey),
+          syncKeyHint: syncKey
+            ? `••••${syncKey.slice(-4)}`
+            : gitConfig.syncKeyHint,
         };
         return {
           config: { ...gitConfig },

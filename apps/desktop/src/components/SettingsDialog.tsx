@@ -459,6 +459,7 @@ export function SettingsDialog() {
   const [gitLoading, setGitLoading] = useState(false);
   const [gitUsername, setGitUsername] = useState("");
   const [gitPassword, setGitPassword] = useState("");
+  const [gitSyncKey, setGitSyncKey] = useState("");
   const [gitEmail, setGitEmail] = useState("");
   const [gitRepo, setGitRepo] = useState("");
   const [gitBranch, setGitBranch] = useState("main");
@@ -629,6 +630,7 @@ export function SettingsDialog() {
         setGitEmail(view.email);
         setGitRepo(view.repo);
         setGitBranch(view.branch || "main");
+        setGitSyncKey("");
         setGitMessage(null);
       })
       .catch((caught) => {
@@ -679,6 +681,7 @@ export function SettingsDialog() {
       const result = await api.testGitSync({
         username: gitUsername.trim(),
         password: gitPassword.trim() || undefined,
+        syncKey: gitSyncKey.trim() || undefined,
         email: gitEmail.trim(),
         repo: gitRepo.trim(),
         branch: gitBranch.trim(),
@@ -689,6 +692,7 @@ export function SettingsDialog() {
       setGitRepo(result.config.repo);
       setGitBranch(result.config.branch);
       setGitPassword("");
+      setGitSyncKey("");
       setGitTested(true);
       setGitMessage({
         tone: "ok",
@@ -2026,6 +2030,28 @@ export function SettingsDialog() {
                           使用访问令牌（Token）或密码访问仓库，仅保存于本机。
                         </span>
                       </label>
+                      <label className="col-span-2 flex min-w-0 flex-col gap-1.5">
+                        <span className="text-[11.5px] font-medium text-muted">加解密密钥</span>
+                        <input
+                          value={gitSyncKey}
+                          type="password"
+                          autoComplete="off"
+                          placeholder={
+                            gitConfig?.hasSyncKey
+                              ? `已保存 ${gitConfig.syncKeyHint ?? ""}，留空保持不变`
+                              : "用于加密和解密仓库中的 API Key"
+                          }
+                          aria-label="加解密密钥"
+                          onChange={(event) => {
+                            setGitSyncKey(event.target.value);
+                            resetGitTest();
+                          }}
+                          className="w-full rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                        />
+                        <span className="text-[10.5px] leading-[1.5] text-faint">
+                          仅保存在本机，不会同步到仓库；各设备填写同一密钥即可解密模型与 MCP 密钥。
+                        </span>
+                      </label>
                       <div className="col-span-2 flex items-center justify-between gap-3 border-t border-line/70 pt-3">
                         <span className="text-[12px] font-medium text-ink">自动同步</span>
                         <button
@@ -2215,7 +2241,7 @@ export function SettingsDialog() {
                   )}
 
                   <p className="mt-2 px-1 text-[11.5px] leading-[1.65] text-muted">
-                    保存后立即生效；模型与 MCP 中的密钥以明文存储，请勿使用公开仓库同步。
+                    保存后立即生效；模型与 MCP 中的密钥加密存储。
                   </p>
                 </section>
               )}

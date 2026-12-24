@@ -432,12 +432,15 @@ export interface GitSyncConfigView {
   branch: string;
   hasPassword: boolean;
   passwordHint?: string | null;
+  hasSyncKey: boolean;
+  syncKeyHint?: string | null;
   autoSync: boolean;
 }
 
 export interface GitSyncInput {
   username: string;
   password?: string;
+  syncKey?: string;
   email: string;
   repo: string;
   branch: string;
