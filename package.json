@@ -5,11 +5,11 @@
   "packageManager": "pnpm@12.29.0",
   "scripts": {
     "clean:rust": "node scripts/prune-rust-target.mjs",
-    "desktop:dev": "node scripts/prune-rust-target.mjs && pnpm --filter openwork-desktop tauri dev",
-    "desktop:dev:headless": "node scripts/prune-rust-target.mjs && pnpm --filter openwork-desktop dev:headless",
-    "desktop:dev:nowatch": "node scripts/prune-rust-target.mjs && pnpm --filter openwork-desktop dev:nowatch",
-    "desktop:dev:backend": "node scripts/prune-rust-target.mjs && pnpm --filter openwork-desktop dev:backend",
-    "desktop:build": "node scripts/prune-rust-target.mjs && pnpm --filter openwork-desktop tauri build",
+    "desktop:dev": "pnpm --filter openwork-desktop tauri dev",
+    "desktop:dev:headless": "pnpm --filter openwork-desktop dev:headless",
+    "desktop:dev:nowatch": "pnpm --filter openwork-desktop dev:nowatch",
+    "desktop:dev:backend": "pnpm --filter openwork-desktop dev:backend",
+    "desktop:build": "pnpm --filter openwork-desktop tauri build",
     "desktop:check": "pnpm --filter openwork-desktop build",
     "desktop:test": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
     "desktop:test:e2e": "pnpm --filter openwork-desktop test:e2e"
