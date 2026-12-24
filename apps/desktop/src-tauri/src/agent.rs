@@ -1044,6 +1044,70 @@ fn expand_bot_mentions(bots: &[Bot], memory_root: &Path, messages: &mut [Value])
     }
 }
 
+fn collect_mentioned_bots(messages: &[Message], cutoff_seq: i64, bots: &[Bot]) -> Vec<Bot> {
+    let mut found: Vec<Bot> = Vec::new();
+    for message in messages
+        .iter()
+        .filter(|message| message.role == "user" && message.seq > cutoff_seq)
+    {
+        for bot in extract_bot_mentions(&message.content, bots) {
+            if !found.iter().any(|item| item.id == bot.id) {
+                found.push(bot);
+            }
+        }
+    }
+    found
+}
+
+fn merge_bot_abilities(base: &BotAbilities, mentioned: &[Bot]) -> BotAbilities {
+    let mut merged = base.clone();
+    for bot in mentioned {
+        let abilities = &bot.abilities;
+        merged.image |= abilities.image;
+        merged.video |= abilities.video;
+        merged.web |= abilities.web;
+        merged.browser |= abilities.browser;
+        merged.computer |= abilities.computer;
+        for id in &abilities.skills {
+            if !merged.skills.contains(id) {
+                merged.skills.push(id.clone());
+            }
+        }
+        for id in &abilities.connectors {
+            if !merged.connectors.contains(id) {
+                merged.connectors.push(id.clone());
+            }
+        }
+    }
+    merged
+}
+
+fn collect_media_models(
+    session: Option<&ModelRef>,
+    mentioned: &[Bot],
+    allows: impl Fn(&BotAbilities) -> bool,
+    pick: impl Fn(&Bot) -> Option<&ModelRef>,
+) -> Vec<ModelRef> {
+    let mut models: Vec<ModelRef> = Vec::new();
+    let mut push = |model: &ModelRef| {
+        if !models
+            .iter()
+            .any(|item| item.provider_id == model.provider_id && item.model_id == model.model_id)
+        {
+            models.push(model.clone());
+        }
+    };
+    if let Some(model) = session {
+        push(model);
+    }
+    for bot in mentioned.iter().filter(|bot| allows(&bot.abilities)) {
+        if let Some(model) = pick(bot) {
+            push(model);
+        }
+    }
+    models
+}
+
 const MAX_INLINE_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
 fn tool_message_content(tool_message: &Message) -> Value {
@@ -1782,6 +1846,8 @@ struct TaskTools {
     background: Arc<Mutex<HashMap<String, BackgroundTaskState>>>,
     bot_id: Option<String>,
     bot_abilities: Option<BotAbilities>,
+    image_models: Vec<ModelRef>,
+    video_models: Vec<ModelRef>,
 }
 
 impl TaskTools {
@@ -2470,7 +2536,7 @@ fn generate_image_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "generate_image",
-            "description": "使用已配置的默认生图模型生成图片（文生图/参考图编辑）。可用于配图、海报、封面等。生成结果会保存到工作区 generated/ 目录并登记为产物，返回文件路径；支持视觉的模型会直接收到生成的图片。需要用户审批，可能产生费用，未明确需要时不要批量生成。",
+            "description": "使用已配置的生图模型生成图片（文生图/参考图编辑），当前会话或被 @ 的机器人绑定模型优先，否则用全局默认。可用于配图、海报、封面等。有工作区时结果保存到工作区 generated/ 目录并登记为产物，无工作区时保存到临时目录；返回文件路径；支持视觉的模型会直接收到生成的图片。需要用户审批，可能产生费用，未明确需要时不要批量生成。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2478,7 +2544,7 @@ fn generate_image_tool_definition() -> Value {
                     "images": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "可选，参考图或待编辑图片的工作区相对路径（如 assets/ref.png），最多 10 张"
+                        "description": "可选，参考图或待编辑图片路径（工作区相对路径；无工作区时可用绝对路径），最多 10 张"
                     },
                     "size": {"type": "string", "description": "可选，输出尺寸，如 1024x1024 或服务商档位 2K；与 aspect_ratio 二选一即可"},
                     "aspect_ratio": {"type": "string", "description": "可选，宽高比，如 1:1、16:9、9:16、4:3"},
@@ -2496,12 +2562,12 @@ fn generate_video_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "generate_video",
-            "description": "使用已配置的默认生视频模型生成短视频（文生视频或以工作区图片为首帧的图生视频）。生成通常需要 1-5 分钟，结果会保存到工作区 generated/ 目录并登记为产物，可在右侧「产物」面板播放。需要用户审批，按条计费，未明确需要时不要调用。",
+            "description": "使用已配置的生视频模型生成短视频（文生视频或以图片为首帧的图生视频），当前会话或被 @ 的机器人绑定模型优先，否则用全局默认。生成通常需要 1-5 分钟；有工作区时结果保存到工作区 generated/ 目录并登记为产物，可在右侧「产物」面板播放，无工作区时保存到临时目录。需要用户审批，按条计费，未明确需要时不要调用。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string", "description": "视频画面与动作描述"},
-                    "image": {"type": "string", "description": "可选，首帧图片的工作区相对路径（图生视频）"},
+                    "image": {"type": "string", "description": "可选，首帧图片路径（工作区相对路径；无工作区时可用绝对路径）"},
                     "aspect_ratio": {"type": "string", "description": "可选，宽高比，如 16:9、9:16、1:1"},
                     "duration": {"type": "integer", "description": "可选，时长（秒），以所选模型支持范围为准，常见 5 或 10"},
                     "resolution": {"type": "string", "description": "可选，分辨率档位，如 480P、720P、1080P"},
@@ -3809,6 +3875,19 @@ fn allow_by_bot_ability(
     decision
 }
 
+fn resolve_generation_media_model(
+    state: &AppState,
+    kind: &str,
+    bounds: &[ModelRef],
+) -> AppResult<Option<(MediaProvider, String)>> {
+    for bound in bounds {
+        if let Some(pair) = state.config.bound_media_model(kind, bound)? {
+            return Ok(Some(pair));
+        }
+    }
+    state.config.active_media_model(kind)
+}
+
 async fn run_generation_tool(
     sink: &EventSink,
     state: &AppState,
@@ -3831,14 +3910,17 @@ async fn run_generation_tool(
     if is_image && prompt.is_empty() {
         return fail("generate_image 缺少 prompt 参数".to_string());
     }
-    let (provider, model_id) = match state.config.active_media_model(kind) {
+    let bounds = if is_image {
+        &tools.image_models
+    } else {
+        &tools.video_models
+    };
+    let kind_label = if is_image { "生图" } else { "生视频" };
+    let (provider, model_id) = match resolve_generation_media_model(state, kind, bounds) {
         Ok(Some(pair)) => pair,
         Ok(None) => {
             return fail(format!(
-                "尚未配置{}模型：请在「设置 → 图视频生成」中添加{}模型，再选择为默认{}模型",
-                if is_image { "生图" } else { "生视频" },
-                if is_image { "生图" } else { "生视频" },
-                if is_image { "生图" } else { "生视频" }
+                "尚未配置{kind_label}模型：请在「设置 → 图视频生成」中添加{kind_label}模型并设为默认，或在机器人设置中绑定{kind_label}模型"
             ));
         }
         Err(error) => return fail(format!("读取生成模型配置失败：{error}")),
@@ -3865,12 +3947,38 @@ async fn run_generation_tool(
     {
         raw_paths.push(path.to_string());
     }
+    let workspace_empty = tools
+        .workspace
+        .read()
+        .map(|roots| roots.is_empty())
+        .unwrap_or(true);
     let mut reference_images = Vec::new();
     for raw in &raw_paths {
-        match mcp::resolve_existing(&tools.workspace, raw) {
-            Ok((path, _)) if path.is_file() => reference_images.push(path),
-            Ok(_) => return fail(format!("参考图不是文件：{raw}")),
-            Err(message) => return fail(format!("参考图不可用：{message}")),
+        let resolved = if workspace_empty && Path::new(raw).is_absolute() {
+            Path::new(raw)
+                .canonicalize()
+                .map_err(|error| format!("参考图不可用：{raw}（{error}）"))
+                .and_then(|path| {
+                    if path.is_file() {
+                        Ok(path)
+                    } else {
+                        Err(format!("参考图不是文件：{raw}"))
+                    }
+                })
+        } else {
+            mcp::resolve_existing(&tools.workspace, raw)
+                .map_err(|message| format!("参考图不可用：{message}"))
+                .and_then(|(path, _)| {
+                    if path.is_file() {
+                        Ok(path)
+                    } else {
+                        Err(format!("参考图不是文件：{raw}"))
+                    }
+                })
+        };
+        match resolved {
+            Ok(path) => reference_images.push(path),
+            Err(message) => return fail(message),
         }
     }
     if reference_images.len() > 10 {
@@ -4047,10 +4155,25 @@ async fn run_generation_tool(
                     };
                     let short: String = crate::models::new_id().chars().take(8).collect();
                     let stem = if is_image { "image" } else { "video" };
-                    let relative = format!(
-                        "generated/{stem}-{stamp}-{short}{suffix}.{}",
+                    let file_name = format!(
+                        "{stem}-{stamp}-{short}{suffix}.{}",
                         item.extension
                     );
+                    if workspace_empty {
+                        let dir = std::env::temp_dir().join("openwork-generated");
+                        std::fs::create_dir_all(&dir)
+                            .map_err(|error| format!("创建输出目录失败：{error}"))?;
+                        let path = dir.join(file_name);
+                        std::fs::write(&path, &item.bytes)
+                            .map_err(|error| format!("写入生成文件失败：{error}"))?;
+                        out.push((
+                            path.to_string_lossy().to_string(),
+                            path,
+                            item.bytes.len(),
+                        ));
+                        continue;
+                    }
+                    let relative = format!("generated/{file_name}");
                     let (path, resolved_relative) =
                         mcp::resolve_for_write(&tools.workspace, &relative)?;
                     if let Some(parent) = path.parent() {
@@ -4093,7 +4216,9 @@ async fn run_generation_tool(
                     if is_image && !attachments.is_empty() {
                         text.push_str("\n已作为附件提供，可直接查看图片内容。");
                     }
-                    if !is_image {
+                    if workspace_empty {
+                        text.push_str("\n当前会话未绑定工作区，文件保存在临时目录，未登记为产物。");
+                    } else if !is_image {
                         text.push_str("\n文件已登记为产物，用户可在右侧「产物」面板播放。");
                     }
                     if !audit_id.is_empty() {
@@ -5785,13 +5910,36 @@ async fn run_task_inner(
         .build()?;
     let roots = session_workspace_roots(&state.db, &session)?;
     let context_roots = session_source_roots(&state.db, &session)?;
-    let bot_abilities = bot.as_ref().map(|bot| bot.abilities.clone());
     let mention_bots: Vec<Bot> = state
         .db
         .list_bots()?
         .into_iter()
         .filter(|item| session.bot_id.as_deref() != Some(item.id.as_str()))
         .collect();
+    let mentioned_bots = collect_mentioned_bots(
+        &state.db.list_messages(session_id)?,
+        session.context_cutoff_seq,
+        &mention_bots,
+    );
+    let bot_abilities = bot
+        .as_ref()
+        .map(|bot| merge_bot_abilities(&bot.abilities, &mentioned_bots));
+    let image_models = collect_media_models(
+        bot.as_ref()
+            .filter(|bot| bot.abilities.image)
+            .and_then(|bot| bot.image_model.as_ref()),
+        &mentioned_bots,
+        |abilities| abilities.image,
+        |bot| bot.image_model.as_ref(),
+    );
+    let video_models = collect_media_models(
+        bot.as_ref()
+            .filter(|bot| bot.abilities.video)
+            .and_then(|bot| bot.video_model.as_ref()),
+        &mentioned_bots,
+        |abilities| abilities.video,
+        |bot| bot.video_model.as_ref(),
+    );
     let task_workspace: mcp::WorkspaceDirs = Arc::new(RwLock::new(roots.clone()));
     let skill_catalogs = skills::load_catalogs(&state.skills_root, &context_roots);
     let task_mcp = mcp::start_builtin_mcp(task_workspace.clone(), skill_catalogs.clone()).await?;
@@ -5868,19 +6016,13 @@ async fn run_task_inner(
     let web_search_enabled = websearch::enabled(&state.db) && bot_allows(|a| a.web);
     let computer_enabled = computer::enabled(&state.db) && bot_allows(|a| a.computer);
     let browser_enabled = bot_allows(|a| a.browser);
-    let image_ready = !roots.is_empty()
-        && bot_allows(|a| a.image)
-        && state
-            .config
-            .active_media_model(MODEL_KIND_IMAGE)
+    let image_ready = bot_allows(|a| a.image)
+        && resolve_generation_media_model(state, MODEL_KIND_IMAGE, &image_models)
             .ok()
             .flatten()
             .is_some();
-    let video_ready = !roots.is_empty()
-        && bot_allows(|a| a.video)
-        && state
-            .config
-            .active_media_model(MODEL_KIND_VIDEO)
+    let video_ready = bot_allows(|a| a.video)
+        && resolve_generation_media_model(state, MODEL_KIND_VIDEO, &video_models)
             .ok()
             .flatten()
             .is_some();
@@ -5924,12 +6066,12 @@ async fn run_task_inner(
         tools_payload.push(task_tool_definition());
         deferred_builtin.push(env_probe_tool_definition());
         deferred_builtin.push(render_preview_tool_definition());
-        if image_ready {
-            tools_payload.push(generate_image_tool_definition());
-        }
-        if video_ready {
-            tools_payload.push(generate_video_tool_definition());
-        }
+    }
+    if image_ready {
+        tools_payload.push(generate_image_tool_definition());
+    }
+    if video_ready {
+        tools_payload.push(generate_video_tool_definition());
     }
     if !external_routes.is_empty() || !deferred_builtin.is_empty() {
         tools_payload.extend(mcp_lazy_tool_definitions());
@@ -5962,6 +6104,8 @@ async fn run_task_inner(
         background: Arc::new(Mutex::new(HashMap::new())),
         bot_id: session.bot_id.clone(),
         bot_abilities,
+        image_models,
+        video_models,
     };
     let mut base_prompt = system_prompt(
         &roots,
@@ -6023,19 +6167,31 @@ async fn run_task_inner(
         base_prompt.push_str(&section);
     }
     if image_ready || video_ready {
-        let mut section = String::from("
+        let mut section = String::from(
+            "
 
-## 图像与视频生成");
+## 图像与视频生成",
+        );
         if image_ready {
-            section.push_str("
-需要配图、封面、海报或基于已有图片编辑时用 generate_image（可传工作区内的参考图路径）；");
+            section.push_str(if roots.is_empty() {
+                "
+需要配图、封面、海报或基于已有图片编辑时用 generate_image（可传已有图片路径）；"
+            } else {
+                "
+需要配图、封面、海报或基于已有图片编辑时用 generate_image（可传工作区内的参考图路径）；"
+            });
         }
         if video_ready {
             section.push_str("
 需要短视频或让图片动起来时用 generate_video（可传首帧图片路径，通常需 1-5 分钟）；");
         }
-        section.push_str("
-生成文件保存在工作区 generated/ 目录并登记为产物。首次调用会请求用户审批且按次计费，未经用户明确要求不要生成或批量生成。");
+        section.push_str(if roots.is_empty() {
+            "
+当前会话未绑定工作区：生成文件保存在临时目录，不登记为产物。首次调用会请求用户审批且按次计费，未经用户明确要求不要生成或批量生成。"
+        } else {
+            "
+生成文件保存在工作区 generated/ 目录并登记为产物。首次调用会请求用户审批且按次计费，未经用户明确要求不要生成或批量生成。"
+        });
         base_prompt.push_str(&section);
     }
     if state.is_unattended(task_id) {
@@ -6961,6 +7117,169 @@ mod tests {
         let _ = std::fs::remove_dir_all(&env.ws);
     }
 
+    fn enable_bot_image_model(env: &TestEnv) -> Bot {
+        let provider = env
+            .state
+            .config
+            .insert_media_provider(
+                "生图服务",
+                MODEL_KIND_IMAGE,
+                PROTOCOL_OPENAI_IMAGES,
+                "https://example.invalid/v1",
+                "sk-test",
+                &["image-model".to_string()],
+                &std::collections::BTreeMap::new(),
+            )
+            .unwrap();
+        env.db
+            .save_bot(
+                &BotInput {
+                    id: None,
+                    name: "生图专家".to_string(),
+                    title: "视觉设计师".to_string(),
+                    icon: None,
+                    color: None,
+                    persona: String::new(),
+                    workspace_id: None,
+                    abilities: BotAbilities {
+                        image: true,
+                        ..BotAbilities::default()
+                    },
+                    models: vec![],
+                    default_model: None,
+                    image_model: Some(ModelRef {
+                        provider_id: provider.id,
+                        model_id: "image-model".to_string(),
+                    }),
+                    video_model: None,
+                    enabled: true,
+                    routines: vec![],
+                },
+                &[],
+            )
+            .unwrap()
+    }
+
+    fn request_tool_names(request: &Value) -> Vec<String> {
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mentioned_bot_enables_image_tool_in_workspace_chat() {
+        let env = setup_env(vec![final_stream("已生成。")]).await;
+        enable_bot_image_model(&env);
+        let (session, task) = seed_session(&env, "请 @生图专家 帮我生成一张图片");
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let tool_names = request_tool_names(&requests[0]);
+        assert!(
+            tool_names.iter().any(|name| name == "generate_image"),
+            "{tool_names:?}"
+        );
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("工作区 generated/"), "{system}");
+        let user = requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "user")
+            .unwrap();
+        assert!(
+            user["content"]
+                .as_str()
+                .unwrap()
+                .contains("[用户 @ 提及的机器人]")
+        );
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mentioned_bot_enables_image_tool_without_workspace() {
+        let env = setup_env(vec![final_stream("已生成。")]).await;
+        enable_bot_image_model(&env);
+        let prompt = "请 @生图专家 帮我生成一张图片";
+        let session = env.db.create_session("新对话", None).unwrap();
+        env.db
+            .insert_message(NewMessage {
+                session_id: &session.id,
+                task_id: None,
+                role: "user",
+                content: prompt,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+            })
+            .unwrap();
+        let task = env.db.create_task(&session.id, prompt).unwrap();
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let tool_names = request_tool_names(&requests[0]);
+        assert!(
+            tool_names.iter().any(|name| name == "generate_image"),
+            "{tool_names:?}"
+        );
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("临时目录"), "{system}");
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bot_chat_without_workspace_uses_bound_image_model() {
+        let env = setup_env(vec![final_stream("已生成。")]).await;
+        let bot = enable_bot_image_model(&env);
+        let session = env
+            .db
+            .create_bot_session("生图专家 · 对话", None, &bot.id, None)
+            .unwrap();
+        env.db
+            .insert_message(NewMessage {
+                session_id: &session.id,
+                task_id: None,
+                role: "user",
+                content: "画一张简单的图片",
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+            })
+            .unwrap();
+        let task = env.db.create_task(&session.id, "画一张简单的图片").unwrap();
+        let (sink, _events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let tool_names = request_tool_names(&requests[0]);
+        assert!(
+            tool_names.iter().any(|name| name == "generate_image"),
+            "{tool_names:?}"
+        );
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("你的身份"), "{system}");
+        assert!(system.contains("临时目录"), "{system}");
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn agent_uses_compressed_context_summary() {
         let env = setup_env(vec![final_stream("收到。")]).await;
@@ -7749,6 +8068,8 @@ mod tests {
             abilities: BotAbilities::default(),
             models: vec![],
             default_model: None,
+            image_model: None,
+            video_model: None,
             enabled: true,
             created_at: String::new(),
             updated_at: String::new(),
@@ -7773,6 +8094,89 @@ mod tests {
         assert_eq!(mentions.len(), 1);
         assert_eq!(mentions[0].id, "b2");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mentioned_bots_extend_abilities_and_media_models() {
+        let model = |provider: &str, id: &str| ModelRef {
+            provider_id: provider.to_string(),
+            model_id: id.to_string(),
+        };
+        let make_bot = |id: &str,
+                        name: &str,
+                        abilities: BotAbilities,
+                        image_model: Option<ModelRef>| Bot {
+            id: id.to_string(),
+            name: name.to_string(),
+            title: String::new(),
+            icon: "bot".to_string(),
+            color: "#3b82f6".to_string(),
+            persona: String::new(),
+            workspace_id: None,
+            abilities,
+            models: vec![],
+            default_model: None,
+            image_model,
+            video_model: None,
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let mentioned = make_bot(
+            "b2",
+            "生图专家",
+            BotAbilities {
+                image: true,
+                skills: vec!["poster".to_string()],
+                ..BotAbilities::default()
+            },
+            Some(model("p2", "image-2")),
+        );
+        let idle = make_bot(
+            "b3",
+            "其它",
+            BotAbilities::default(),
+            Some(model("p3", "image-3")),
+        );
+        let merged = merge_bot_abilities(&BotAbilities::default(), &[mentioned.clone()]);
+        assert!(merged.image);
+        assert!(!merged.video);
+        assert_eq!(merged.skills, vec!["poster".to_string()]);
+        let models = collect_media_models(
+            Some(&model("p1", "image-1")),
+            &[mentioned.clone(), idle],
+            |abilities| abilities.image,
+            |bot| bot.image_model.as_ref(),
+        );
+        let ids: Vec<&str> = models.iter().map(|item| item.model_id.as_str()).collect();
+        assert_eq!(ids, vec!["image-1", "image-2"]);
+
+        let message = |seq: i64, role: &str, content: &str| Message {
+            seq,
+            id: format!("m{seq}"),
+            session_id: "s".to_string(),
+            task_id: None,
+            role: role.to_string(),
+            content: content.to_string(),
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            attachments: None,
+            created_at: String::new(),
+        };
+        let found = collect_mentioned_bots(
+            &[
+                message(1, "user", "@生图专家 早期消息"),
+                message(2, "user", "现在再试 @生图专家"),
+                message(3, "assistant", "参考 @其它"),
+            ],
+            1,
+            &[mentioned, make_bot("b4", "其它", BotAbilities::default(), None)],
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "b2");
+        assert_eq!(found[0].name, "生图专家");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7884,6 +8288,8 @@ mod tests {
             abilities: BotAbilities::default(),
             models: vec![],
             default_model: None,
+            image_model: None,
+            video_model: None,
             enabled: true,
             routines: vec![],
         };

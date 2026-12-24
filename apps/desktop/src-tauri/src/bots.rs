@@ -56,6 +56,8 @@ pub fn collect_bots_sync(db: &Db) -> AppResult<BotsFile> {
             abilities: bot.abilities,
             models: bot.models,
             default_model: bot.default_model,
+            image_model: bot.image_model,
+            video_model: bot.video_model,
             enabled: bot.enabled,
             created_at: bot.created_at,
             updated_at: bot.updated_at,
@@ -109,6 +111,8 @@ pub fn apply_bots_sync(db: &Db, file: &BotsFile) -> AppResult<()> {
             abilities: synced.abilities.clone(),
             models: synced.models.clone(),
             default_model: synced.default_model.clone(),
+            image_model: synced.image_model.clone(),
+            video_model: synced.video_model.clone(),
             enabled: synced.enabled,
             created_at,
             updated_at,
@@ -585,6 +589,11 @@ mod tests {
                 provider_id: "mp-1".to_string(),
                 model_id: "mock-model".to_string(),
             }),
+            image_model: Some(crate::models::ModelRef {
+                provider_id: "media-1".to_string(),
+                model_id: "image-a".to_string(),
+            }),
+            video_model: None,
             enabled: true,
             routines: vec![crate::models::BotRoutineInput {
                 id: None,
@@ -604,6 +613,13 @@ mod tests {
         let restored = target.get_bot(&saved.id).unwrap().unwrap();
         assert_eq!(restored.name, "整理助手");
         assert_eq!(restored.persona, "认真整理");
+        assert_eq!(
+            restored
+                .image_model
+                .as_ref()
+                .map(|model| model.model_id.as_str()),
+            Some("image-a")
+        );
         let routines = target.list_bot_routines(&saved.id).unwrap();
         assert_eq!(routines.len(), 1);
         assert_eq!(routines[0].name, "每日汇总");

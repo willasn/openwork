@@ -201,6 +201,7 @@ test("输入框斜杠呼出分类菜单并可用键盘切换与选择", async ({
   await input.press("Enter");
   await expect(input).toHaveValue("");
   await expect(page.getByRole("button", { name: "取消模式" })).toBeVisible();
+  await expect(page.getByText("与鼠鼠我一起创造")).toHaveCount(0);
 
   await input.fill("/");
   await input.press("ArrowRight");

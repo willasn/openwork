@@ -57,6 +57,8 @@ interface FormState {
   abilities: BotAbilities;
   models: ModelRef[];
   defaultModel: ModelRef | null;
+  imageModel: ModelRef | null;
+  videoModel: ModelRef | null;
   enabled: boolean;
   routines: RoutineForm[];
 }
@@ -129,6 +131,8 @@ function initialForm(
       },
       models: models.length > 0 ? models : preset ? [preset] : [],
       defaultModel,
+      imageModel: view.bot.imageModel ?? null,
+      videoModel: view.bot.videoModel ?? null,
       enabled: view.bot.enabled,
       routines,
     };
@@ -143,9 +147,18 @@ function initialForm(
     abilities: { ...EMPTY_BOT_ABILITIES, skills: [], connectors: [] },
     models: preset ? [preset] : [],
     defaultModel: preset,
+    imageModel: null,
+    videoModel: null,
     enabled: true,
     routines: [],
   };
+}
+
+function modelRefFromKey(key: string): ModelRef | null {
+  if (!key) return null;
+  const separator = key.indexOf(":");
+  if (separator <= 0) return null;
+  return { providerId: key.slice(0, separator), modelId: key.slice(separator + 1) };
 }
 
 function AbilitySwitch({ on }: { on: boolean }) {
@@ -183,6 +196,8 @@ export function BotDialog({
   const skills = bootstrap?.skills ?? [];
   const modelProviders = useAppStore((state) => state.modelProviders);
   const loadModelProviders = useAppStore((state) => state.loadModelProviders);
+  const mediaProviders = useAppStore((state) => state.mediaProviders);
+  const loadMediaProviders = useAppStore((state) => state.loadMediaProviders);
   const showToast = useAppStore((state) => state.showToast);
   const [form, setForm] = useState<FormState>(() =>
     initialForm(view, addRoutine, defaultModelPreset(bootstrap?.settings, modelProviders)),
@@ -194,7 +209,8 @@ export function BotDialog({
 
   useEffect(() => {
     void loadModelProviders();
-  }, [loadModelProviders]);
+    void loadMediaProviders();
+  }, [loadModelProviders, loadMediaProviders]);
 
   useEffect(() => {
     let cancelled = false;
@@ -227,6 +243,22 @@ export function BotDialog({
       ),
     [modelProviders],
   );
+
+  const mediaModels = useMemo(() => {
+    const entries = mediaProviders.flatMap((provider) =>
+      provider.modelIds.map((modelId) => ({
+        kind: provider.kind,
+        key: `${provider.id}:${modelId}`,
+        providerId: provider.id,
+        modelId,
+        label: modelDisplayName(provider, modelId),
+      })),
+    );
+    return {
+      image: entries.filter((item) => item.kind === "image"),
+      video: entries.filter((item) => item.kind === "video"),
+    };
+  }, [mediaProviders]);
 
   const availableSkills = skills.filter((skill) => skill.enabled);
   const availableServers = servers;
@@ -319,6 +351,8 @@ export function BotDialog({
       },
       models: current.models,
       defaultModel: current.defaultModel,
+      imageModel: current.imageModel,
+      videoModel: current.videoModel,
       enabled: true,
       routines: template.routine
         ? [
@@ -383,6 +417,14 @@ export function BotDialog({
         abilities: form.abilities,
         models: form.models,
         defaultModel: form.defaultModel,
+        imageModel:
+          form.abilities.image && mediaModels.image.some((item) => sameModelRef(form.imageModel, item))
+            ? form.imageModel
+            : null,
+        videoModel:
+          form.abilities.video && mediaModels.video.some((item) => sameModelRef(form.videoModel, item))
+            ? form.videoModel
+            : null,
         enabled: form.enabled,
         routines: form.routines.map((routine) => ({
           id: routine.id,
@@ -510,14 +552,14 @@ export function BotDialog({
               className="mt-4 min-h-[228px] w-full resize-none bg-transparent text-[13px] leading-7 outline-none placeholder:text-faint"
             />
             <label className="absolute inset-x-0 bottom-0 flex items-center gap-2 border-t border-dashed border-line px-5 py-3 text-[12px] text-muted">
-              工作区
+              默认工作区
               <select
                 value={form.workspaceId ?? ""}
                 onChange={(event) => update("workspaceId", event.target.value || null)}
-                aria-label="工作区"
+                aria-label="默认工作区"
                 className="min-w-0 flex-1 bg-transparent font-medium text-ink outline-none"
               >
-                <option value="">不指定工作区</option>
+                <option value="">不指定</option>
                 {workspaces.map((workspace) => (
                   <option key={workspace.id} value={workspace.id}>
                     {workspace.name}
@@ -590,6 +632,45 @@ export function BotDialog({
                   </label>
                 </>
               )}
+              {(["image", "video"] as const).map((kind) => {
+                if (!form.abilities[kind]) return null;
+                const entries = mediaModels[kind];
+                const field = kind === "image" ? "imageModel" : "videoModel";
+                const current = form[field];
+                const currentKey = entries.some((item) => sameModelRef(current, item))
+                  ? modelRefKey(current!)
+                  : "";
+                const labelText = kind === "image" ? "生图模型" : "生视频模型";
+                return (
+                  <label
+                    key={kind}
+                    className="mt-2 flex items-center gap-2 text-[11.5px] text-muted"
+                  >
+                    {labelText}
+                    {entries.length === 0 ? (
+                      <span className="min-w-0 flex-1 text-[11px] text-faint">
+                        未配置，可在设置 → 图视频生成 中添加
+                      </span>
+                    ) : (
+                      <select
+                        value={currentKey}
+                        aria-label={labelText}
+                        onChange={(event) =>
+                          update(field, modelRefFromKey(event.target.value))
+                        }
+                        className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 py-1 text-[11.5px] text-ink outline-none"
+                      >
+                        <option value="">跟随全局默认</option>
+                        {entries.map((item) => (
+                          <option key={item.key} value={item.key}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </label>
+                );
+              })}
             </section>
 
             <section>

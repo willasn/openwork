@@ -812,6 +812,8 @@ mod tests {
             abilities: crate::models::BotAbilities::default(),
             models: Vec::new(),
             default_model: None,
+            image_model: None,
+            video_model: None,
             enabled: true,
             created_at: "1".to_string(),
             updated_at: updated.to_string(),

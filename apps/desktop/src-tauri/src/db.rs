@@ -127,6 +127,8 @@ impl Db {
                 abilities TEXT NOT NULL DEFAULT '{}',
                 models TEXT NOT NULL DEFAULT '[]',
                 default_model TEXT,
+                image_model TEXT,
+                video_model TEXT,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -336,6 +338,12 @@ impl Db {
         }
         if !Self::has_column(&conn, "bots", "default_model")? {
             conn.execute("ALTER TABLE bots ADD COLUMN default_model TEXT", [])?;
+        }
+        if !Self::has_column(&conn, "bots", "image_model")? {
+            conn.execute("ALTER TABLE bots ADD COLUMN image_model TEXT", [])?;
+        }
+        if !Self::has_column(&conn, "bots", "video_model")? {
+            conn.execute("ALTER TABLE bots ADD COLUMN video_model TEXT", [])?;
         }
         if !Self::has_column(&conn, "messages", "reasoning")? {
             conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT", [])?;
@@ -1136,6 +1144,8 @@ impl Db {
         let abilities_raw: String = row.get(7)?;
         let models_raw: String = row.get(11)?;
         let default_model_raw: Option<String> = row.get(12)?;
+        let image_model_raw: Option<String> = row.get(13)?;
+        let video_model_raw: Option<String> = row.get(14)?;
         Ok(Bot {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -1147,6 +1157,10 @@ impl Db {
             abilities: serde_json::from_str::<BotAbilities>(&abilities_raw).unwrap_or_default(),
             models: serde_json::from_str::<Vec<ModelRef>>(&models_raw).unwrap_or_default(),
             default_model: default_model_raw
+                .and_then(|raw| serde_json::from_str::<ModelRef>(&raw).ok()),
+            image_model: image_model_raw
+                .and_then(|raw| serde_json::from_str::<ModelRef>(&raw).ok()),
+            video_model: video_model_raw
                 .and_then(|raw| serde_json::from_str::<ModelRef>(&raw).ok()),
             enabled: row.get::<_, i64>(8)? != 0,
             created_at: row.get(9)?,
@@ -1176,7 +1190,7 @@ impl Db {
     pub fn list_bots(&self) -> AppResult<Vec<Bot>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model FROM bots ORDER BY created_at ASC",
+            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model,image_model,video_model FROM bots ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], Self::bot_from_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -1185,7 +1199,7 @@ impl Db {
     pub fn get_bot(&self, id: &str) -> AppResult<Option<Bot>> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model FROM bots WHERE id=?1",
+            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model,image_model,video_model FROM bots WHERE id=?1",
             params![id],
             Self::bot_from_row,
         )
@@ -1244,10 +1258,20 @@ impl Db {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let image_model = input
+            .image_model
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let video_model = input
+            .video_model
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO bots(id,name,title,icon,color,persona,workspace_id,abilities,models,default_model,enabled,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12) ON CONFLICT(id) DO UPDATE SET name=excluded.name,title=excluded.title,icon=excluded.icon,color=excluded.color,persona=excluded.persona,workspace_id=excluded.workspace_id,abilities=excluded.abilities,models=excluded.models,default_model=excluded.default_model,enabled=excluded.enabled,updated_at=excluded.updated_at",
+            "INSERT INTO bots(id,name,title,icon,color,persona,workspace_id,abilities,models,default_model,image_model,video_model,enabled,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14) ON CONFLICT(id) DO UPDATE SET name=excluded.name,title=excluded.title,icon=excluded.icon,color=excluded.color,persona=excluded.persona,workspace_id=excluded.workspace_id,abilities=excluded.abilities,models=excluded.models,default_model=excluded.default_model,image_model=excluded.image_model,video_model=excluded.video_model,enabled=excluded.enabled,updated_at=excluded.updated_at",
             params![
                 id,
                 input.name,
@@ -1259,6 +1283,8 @@ impl Db {
                 abilities,
                 models,
                 default_model,
+                image_model,
+                video_model,
                 input.enabled as i64,
                 now
             ],
@@ -1302,7 +1328,7 @@ impl Db {
         }
         tx.commit()?;
         conn.query_row(
-            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model FROM bots WHERE id=?1",
+            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model,image_model,video_model FROM bots WHERE id=?1",
             params![id],
             Self::bot_from_row,
         )
@@ -1330,8 +1356,18 @@ impl Db {
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?;
+            let image_model = bot
+                .image_model
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let video_model = bot
+                .video_model
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             tx.execute(
-                "INSERT INTO bots(id,name,title,icon,color,persona,workspace_id,abilities,models,default_model,enabled,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(id) DO UPDATE SET name=excluded.name,title=excluded.title,icon=excluded.icon,color=excluded.color,persona=excluded.persona,workspace_id=excluded.workspace_id,abilities=excluded.abilities,models=excluded.models,default_model=excluded.default_model,enabled=excluded.enabled,created_at=excluded.created_at,updated_at=excluded.updated_at",
+                "INSERT INTO bots(id,name,title,icon,color,persona,workspace_id,abilities,models,default_model,image_model,video_model,enabled,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT(id) DO UPDATE SET name=excluded.name,title=excluded.title,icon=excluded.icon,color=excluded.color,persona=excluded.persona,workspace_id=excluded.workspace_id,abilities=excluded.abilities,models=excluded.models,default_model=excluded.default_model,image_model=excluded.image_model,video_model=excluded.video_model,enabled=excluded.enabled,created_at=excluded.created_at,updated_at=excluded.updated_at",
                 params![
                     bot.id,
                     bot.name,
@@ -1343,6 +1379,8 @@ impl Db {
                     abilities,
                     models,
                     default_model,
+                    image_model,
+                    video_model,
                     bot.enabled as i64,
                     bot.created_at,
                     bot.updated_at
@@ -1411,7 +1449,7 @@ impl Db {
             return Err(AppError::msg("机器人不存在"));
         }
         conn.query_row(
-            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model FROM bots WHERE id=?1",
+            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model,image_model,video_model FROM bots WHERE id=?1",
             params![id],
             Self::bot_from_row,
         )
@@ -1476,7 +1514,7 @@ impl Db {
     pub fn due_bot_routines(&self, now: &str) -> AppResult<Vec<(Bot, BotRoutine)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT b.id,b.name,b.title,b.icon,b.color,b.persona,b.workspace_id,b.abilities,b.enabled,b.created_at,b.updated_at,b.models,b.default_model,
+            "SELECT b.id,b.name,b.title,b.icon,b.color,b.persona,b.workspace_id,b.abilities,b.enabled,b.created_at,b.updated_at,b.models,b.default_model,b.image_model,b.video_model,
                     r.id,r.bot_id,r.name,r.prompt,r.schedule_kind,r.schedule_value,r.timezone,r.expires_at,r.enabled,r.next_run_at,r.last_run_at,r.last_status,r.created_at,r.updated_at
              FROM bot_routines r JOIN bots b ON r.bot_id = b.id
              WHERE b.enabled=1 AND r.enabled=1 AND r.next_run_at<=?1 AND (r.expires_at IS NULL OR r.expires_at>=?1)
@@ -1485,20 +1523,20 @@ impl Db {
         let rows = stmt.query_map(params![now], |row| {
             let bot = Self::bot_from_row(row)?;
             let routine = BotRoutine {
-                id: row.get(13)?,
-                bot_id: row.get(14)?,
-                name: row.get(15)?,
-                prompt: row.get(16)?,
-                schedule_kind: row.get(17)?,
-                schedule_value: row.get(18)?,
-                timezone: row.get(19)?,
-                expires_at: row.get(20)?,
-                enabled: row.get::<_, i64>(21)? != 0,
-                next_run_at: row.get(22)?,
-                last_run_at: row.get(23)?,
-                last_status: row.get(24)?,
-                created_at: row.get(25)?,
-                updated_at: row.get(26)?,
+                id: row.get(15)?,
+                bot_id: row.get(16)?,
+                name: row.get(17)?,
+                prompt: row.get(18)?,
+                schedule_kind: row.get(19)?,
+                schedule_value: row.get(20)?,
+                timezone: row.get(21)?,
+                expires_at: row.get(22)?,
+                enabled: row.get::<_, i64>(23)? != 0,
+                next_run_at: row.get(24)?,
+                last_run_at: row.get(25)?,
+                last_status: row.get(26)?,
+                created_at: row.get(27)?,
+                updated_at: row.get(28)?,
             };
             Ok((bot, routine))
         })?;
@@ -3122,6 +3160,8 @@ mod tests {
                 provider_id: "provider-1".to_string(),
                 model_id: "model-a".to_string(),
             }),
+            image_model: None,
+            video_model: None,
             enabled: true,
             routines: vec![BotRoutineInput {
                 id: None,

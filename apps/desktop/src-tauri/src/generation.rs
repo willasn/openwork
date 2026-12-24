@@ -292,20 +292,49 @@ fn decode_base64_image(raw: &str) -> AppResult<GeneratedMedia> {
     })
 }
 
+const MEDIA_DOWNLOAD_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+async fn read_response_snippet(response: reqwest::Response, limit: usize) -> String {
+    use futures_util::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(Ok(chunk)) = stream.next().await {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() >= limit {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
 async fn download_media(client: &reqwest::Client, url: &str, max_bytes: u64) -> AppResult<Vec<u8>> {
     let parsed = reqwest::Url::parse(url).map_err(|_| AppError::msg("模型返回的文件地址无效"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(AppError::msg("模型返回的文件地址不是 http/https"));
     }
+    let host = parsed.host_str().unwrap_or_default().to_string();
     let response = client
         .get(parsed)
+        .header(reqwest::header::ACCEPT, "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        .header(reqwest::header::USER_AGENT, MEDIA_DOWNLOAD_USER_AGENT)
         .timeout(Duration::from_secs(300))
         .send()
         .await
-        .map_err(|error| AppError::msg(format!("下载生成结果失败：{error}")))?;
+        .map_err(|error| AppError::msg(format!("下载生成结果失败（{host}）：{error}")))?;
     let status = response.status();
     if !status.is_success() {
-        return Err(AppError::msg(format!("下载生成结果失败（HTTP {}）", status.as_u16())));
+        let body = read_response_snippet(response, 2048).await;
+        let detail = truncate_chars(body.trim(), 160);
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!("：{detail}")
+        };
+        return Err(AppError::msg(format!(
+            "下载生成结果失败（HTTP {}，{host}）{suffix}",
+            status.as_u16()
+        )));
     }
     let mut stream = response.bytes_stream();
     use futures_util::StreamExt;
@@ -1262,5 +1291,33 @@ mod tests {
             ..provider
         };
         assert!(media_config(&mismatched, "qwen-image-3.0").is_err());
+    }
+
+    #[tokio::test]
+    async fn download_failure_reports_host_and_snippet() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+                let body = "blocked by regional policy";
+                let response = format!(
+                    "HTTP/1.1 451 Unavailable For Legal Reasons\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ =
+                    tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::new();
+        let error = download_media(&client, &format!("http://{addr}/image.png"), 1024 * 1024)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HTTP 451"), "{error}");
+        assert!(error.contains("127.0.0.1"), "{error}");
+        assert!(error.contains("blocked by regional policy"), "{error}");
     }
 }

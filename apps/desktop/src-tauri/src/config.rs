@@ -195,6 +195,10 @@ pub struct BotSync {
     pub models: Vec<ModelRef>,
     #[serde(default)]
     pub default_model: Option<ModelRef>,
+    #[serde(default)]
+    pub image_model: Option<ModelRef>,
+    #[serde(default)]
+    pub video_model: Option<ModelRef>,
     pub enabled: bool,
     #[serde(default)]
     pub created_at: String,
@@ -760,6 +764,22 @@ impl ConfigStore {
             }
         }
         Ok(None)
+    }
+
+    /// Resolves an explicitly bound media model, returning `None` when the provider
+    /// or model no longer exists or its kind does not match.
+    pub fn bound_media_model(
+        &self,
+        kind: &str,
+        model: &ModelRef,
+    ) -> AppResult<Option<(MediaProvider, String)>> {
+        let file = self.read_file::<ModelsFile>(MODELS_FILE)?;
+        let provider = file.media_providers.iter().find(|provider| {
+            provider.id == model.provider_id
+                && provider.kind.trim() == kind
+                && provider.model_ids.iter().any(|id| id == &model.model_id)
+        });
+        Ok(provider.map(|provider| (provider.clone(), model.model_id.clone())))
     }
 
     pub fn set_active_media_model(
@@ -1772,6 +1792,23 @@ mod tests {
         // 重复执行不应产生重复迁移
         store.migrate_media_providers().unwrap();
         assert_eq!(store.list_media_providers().unwrap().len(), 2);
+
+        let bound = ModelRef {
+            provider_id: image.id.clone(),
+            model_id: "qwen-image-3.0".to_string(),
+        };
+        let (provider, model) = store
+            .bound_media_model(MODEL_KIND_IMAGE, &bound)
+            .unwrap()
+            .unwrap();
+        assert_eq!(provider.id, image.id);
+        assert_eq!(model, "qwen-image-3.0");
+        assert!(
+            store
+                .bound_media_model(MODEL_KIND_VIDEO, &bound)
+                .unwrap()
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

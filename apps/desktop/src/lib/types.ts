@@ -149,6 +149,8 @@ export interface Bot {
   abilities: BotAbilities;
   models: ModelRef[];
   defaultModel: ModelRef | null;
+  imageModel: ModelRef | null;
+  videoModel: ModelRef | null;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -193,6 +195,8 @@ export interface BotInput {
   abilities: BotAbilities;
   models: ModelRef[];
   defaultModel: ModelRef | null;
+  imageModel: ModelRef | null;
+  videoModel: ModelRef | null;
   enabled: boolean;
   routines: BotRoutineInput[];
 }

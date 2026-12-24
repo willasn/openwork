@@ -183,6 +183,10 @@ pub struct Bot {
     pub models: Vec<ModelRef>,
     #[serde(default)]
     pub default_model: Option<ModelRef>,
+    #[serde(default)]
+    pub image_model: Option<ModelRef>,
+    #[serde(default)]
+    pub video_model: Option<ModelRef>,
     pub enabled: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -240,6 +244,10 @@ pub struct BotInput {
     pub models: Vec<ModelRef>,
     #[serde(default)]
     pub default_model: Option<ModelRef>,
+    #[serde(default)]
+    pub image_model: Option<ModelRef>,
+    #[serde(default)]
+    pub video_model: Option<ModelRef>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]

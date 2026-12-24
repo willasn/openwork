@@ -555,7 +555,7 @@ export function Composer({
       : "Agent 正在处理当前任务，输入内容将加入队列…"
     : "交代一件事，例如：整理工作区资料并写一份摘要…";
 
-  const showComposerHint = !value && attachments.length === 0 && !running;
+  const showComposerHint = !value && attachments.length === 0 && !running && !mode;
   const totalAdded = fileChanges.reduce((sum, file) => sum + file.added, 0);
   const totalRemoved = fileChanges.reduce((sum, file) => sum + file.removed, 0);
 

@@ -940,6 +940,25 @@ pub fn save_bot(app: AppHandle, state: State<'_, AppState>, input: BotInput) -> 
     }) {
         return Err(AppError::msg("默认模型必须在已绑定的模型中"));
     }
+    let media_providers = state.config.list_media_providers()?;
+    let normalize_media_model = |model: Option<ModelRef>, kind: &str, label: &str| -> AppResult<Option<ModelRef>> {
+        let Some(model) = model else { return Ok(None) };
+        let provider_id = model.provider_id.trim().to_string();
+        let model_id = model.model_id.trim().to_string();
+        if provider_id.is_empty() || model_id.is_empty() {
+            return Ok(None);
+        }
+        let provider = media_providers
+            .iter()
+            .find(|provider| provider.id == provider_id && provider.kind.trim() == kind)
+            .ok_or_else(|| AppError::msg(format!("绑定的{label}模型服务不存在或类型不匹配")))?;
+        if !provider.model_ids.iter().any(|id| id == &model_id) {
+            return Err(AppError::msg(format!("绑定的{label}模型不在该服务中")));
+        }
+        Ok(Some(ModelRef { provider_id, model_id }))
+    };
+    let image_model = normalize_media_model(input.image_model, MODEL_KIND_IMAGE, "生图")?;
+    let video_model = normalize_media_model(input.video_model, MODEL_KIND_VIDEO, "生视频")?;
     let cleaned = BotInput {
         id: input.id,
         name,
@@ -951,6 +970,8 @@ pub fn save_bot(app: AppHandle, state: State<'_, AppState>, input: BotInput) -> 
         abilities: input.abilities,
         models,
         default_model: Some(default_model),
+        image_model,
+        video_model,
         enabled: input.enabled,
         routines: routine_inputs,
     };
