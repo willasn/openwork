@@ -15,10 +15,25 @@ pub struct RemovedWorktree {
     pub kept_branch: Option<String>,
 }
 
+fn git_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        // Canonicalized Windows paths carry the `\\?\` verbatim prefix, which git rejects.
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    raw
+}
+
 fn run_git(dir: &Path, args: &[&str]) -> Result<Output, String> {
     Command::new("git")
         .arg("-C")
-        .arg(dir)
+        .arg(git_path(dir))
         .args(args)
         .output()
         .map_err(|error| format!("无法运行 git：{error}"))
@@ -180,7 +195,7 @@ pub fn create(
     if target.exists() {
         return Err(AppError::msg("会话工作树目录已存在，请先清理残留目录"));
     }
-    let target_arg = target.to_string_lossy().to_string();
+    let target_arg = git_path(&target);
     let output = run_git(
         &repo,
         &[
@@ -262,11 +277,9 @@ pub fn remove(
                 "工作树还有未提交的修改（含未跟踪文件），请先提交或清理后再移除",
             ));
         }
-        let output = run_git(
-            repo,
-            &["worktree", "remove", resolved.to_string_lossy().as_ref()],
-        )
-        .map_err(AppError::msg)?;
+        let resolved_arg = git_path(&resolved);
+        let output = run_git(repo, &["worktree", "remove", resolved_arg.as_str()])
+            .map_err(AppError::msg)?;
         if !output.status.success() {
             return Err(AppError::msg(format!(
                 "移除工作树失败：{}",
@@ -316,7 +329,7 @@ mod tests {
     fn git(dir: &Path, args: &[&str]) {
         let output = Command::new("git")
             .arg("-C")
-            .arg(dir)
+            .arg(git_path(dir))
             .args(args)
             .output()
             .unwrap();
@@ -343,6 +356,7 @@ mod tests {
         git(&repo, &["init", "-q"]);
         git(&repo, &["config", "user.email", "test@example.com"]);
         git(&repo, &["config", "user.name", "Tester"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
         std::fs::write(repo.join("README.md"), "hello\n").unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-q", "-m", "init"]);
@@ -353,7 +367,8 @@ mod tests {
             icon: "folder".to_string(),
             color: "#000".to_string(),
             pinned: false,
-            rule_provider: "openwork".to_string(),
+            rule_providers: vec!["openwork".to_string()],
+            include_agents: true,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -455,6 +470,8 @@ mod tests {
                 &[canonical_repo.to_string_lossy().to_string()],
                 "folder",
                 "#000",
+                &["openwork".to_string()],
+                true,
             )
             .unwrap();
         assert_eq!(workspace.id, workspace.id);

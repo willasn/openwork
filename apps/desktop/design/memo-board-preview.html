@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OpenWork · 留言板设计稿</title>
+<style>
+  :root {
+    --font-sans: "Avenir Next", "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    --canvas: #f4f5f8; --panel: #f8f9fb; --surface: #ffffff; --rail: #eef0f4;
+    --line: #e7e9ef; --line-strong: #d3d7e0;
+    --ink: #14161b; --ink-soft: #3c424e; --muted: #697180; --faint: #9aa2b1;
+    --brand: #3f6df6; --brand-strong: #2f59dd; --brand-soft: #edf1ff;
+    --amber: #b06f16; --amber-soft: #fbf1e2;
+    --danger: #c34a3a; --danger-soft: #fbeae7;
+    --shadow-panel: 0 24px 60px -28px rgba(15, 23, 42, 0.42), 0 2px 8px rgba(15, 23, 42, 0.06);
+    --shadow-fab: 0 10px 24px -12px rgba(15, 23, 42, 0.38), 0 1px 3px rgba(15, 23, 42, 0.08);
+    --shadow-fab-hover: 0 14px 28px -12px rgba(15, 23, 42, 0.46), 0 2px 6px rgba(15, 23, 42, 0.1);
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  :root[data-theme="dark"] {
+    --canvas: #0d0f13; --panel: #11141a; --surface: #151920; --rail: #11141a;
+    --line: #20252f; --line-strong: #2c333f;
+    --ink: #e9ecf2; --ink-soft: #c3c9d4; --muted: #8a93a4; --faint: #5e6677;
+    --brand: #5b8dff; --brand-strong: #4278f5; --brand-soft: #182540;
+    --amber: #e0a94f; --amber-soft: #30281a;
+    --danger: #e06a5c; --danger-soft: #38211f;
+    --shadow-panel: 0 28px 70px -24px rgba(0, 0, 0, 0.78), 0 2px 8px rgba(0, 0, 0, 0.4);
+    --shadow-fab: 0 12px 26px -12px rgba(0, 0, 0, 0.7), 0 1px 3px rgba(0, 0, 0, 0.4);
+    --shadow-fab-hover: 0 16px 32px -12px rgba(0, 0, 0, 0.8), 0 2px 6px rgba(0, 0, 0, 0.45);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; font-family: var(--font-sans); background: var(--canvas); color: var(--ink);
+    -webkit-font-smoothing: antialiased; overflow: hidden;
+  }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  input { font: inherit; color: inherit; }
+
+  /* 预览外壳：模拟主界面 */
+  .app { display: flex; height: 100vh; padding: 10px; gap: 10px; }
+  .side {
+    width: 208px; flex-shrink: 0; border-radius: 16px; background: var(--rail);
+    border: 1px solid var(--line); padding: 14px 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; padding: 4px 8px 12px; font-weight: 600; font-size: 13px; }
+  .brand-mark { width: 22px; height: 22px; border-radius: 7px; background: var(--brand); display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 700; }
+  .nav { height: 30px; border-radius: 9px; padding: 0 10px; display: flex; align-items: center; font-size: 12px; color: var(--muted); }
+  .nav.active { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(15,23,42,0.06); }
+  .main { flex: 1; min-width: 0; border-radius: 16px; background: var(--surface); border: 1px solid var(--line); display: flex; flex-direction: column; overflow: hidden; }
+  .topbar { height: 46px; flex-shrink: 0; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; padding: 0 16px; font-size: 12.5px; color: var(--muted); }
+  .theme-btn {
+    height: 28px; padding: 0 12px; border-radius: 9px; border: 1px solid var(--line);
+    background: var(--surface); font-size: 12px; color: var(--ink-soft); transition: background .15s ease, border-color .15s ease;
+  }
+  .theme-btn:hover { background: var(--panel); border-color: var(--line-strong); }
+  .chat { flex: 1; min-height: 0; padding: 26px 28px; display: flex; flex-direction: column; gap: 16px; overflow: hidden; }
+  .bubble { max-width: 460px; border-radius: 14px; padding: 11px 14px; font-size: 13px; line-height: 1.65; }
+  .bubble.user { align-self: flex-end; background: var(--brand-soft); color: var(--ink); }
+  .bubble.bot { background: var(--panel); border: 1px solid var(--line); color: var(--ink-soft); }
+  .composer {
+    margin: 0 28px 22px; height: 56px; border-radius: 16px; border: 1px solid var(--line);
+    background: var(--panel); display: flex; align-items: center; padding: 0 16px; color: var(--faint); font-size: 13px;
+  }
+  .preview-hint {
+    position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+    font-size: 12px; color: var(--muted); background: var(--surface); border: 1px solid var(--line);
+    border-radius: 999px; padding: 6px 14px; box-shadow: var(--shadow-fab); white-space: nowrap;
+  }
+  @media (max-width: 720px) { .side, .preview-hint { display: none; } }
+
+  /* 悬浮图标 */
+  .fab {
+    position: fixed; right: 22px; bottom: 22px; z-index: 30;
+    width: 44px; height: 44px; border-radius: 15px; border: 1px solid var(--line);
+    background: var(--surface); color: var(--ink-soft);
+    display: grid; place-items: center; box-shadow: var(--shadow-fab);
+    transition: transform .22s var(--ease-out), box-shadow .22s var(--ease-out),
+      border-color .18s ease, color .18s ease, background .18s ease;
+  }
+  .fab:hover { transform: translateY(-2px); box-shadow: var(--shadow-fab-hover); border-color: var(--line-strong); color: var(--ink); }
+  .fab:active { transform: translateY(0) scale(0.96); }
+  .fab[aria-expanded="true"] { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 34%, var(--line)); background: var(--surface); }
+  .fab svg { width: 20px; height: 20px; display: block; }
+  .fab-badge {
+    position: absolute; top: -5px; right: -5px; min-width: 17px; height: 17px; padding: 0 4px;
+    border-radius: 999px; background: var(--brand); color: #fff; font-size: 10px; font-weight: 600;
+    display: grid; place-items: center; font-variant-numeric: tabular-nums;
+    border: 2px solid var(--surface); transition: transform .2s var(--ease-out), opacity .15s ease;
+  }
+  .fab-badge.pop { animation: badge-pop .28s var(--ease-out); }
+  .fab-badge[hidden] { display: none; }
+
+  /* 悬浮留言板 */
+  .board {
+    position: fixed; right: 22px; bottom: 78px; z-index: 31;
+    width: 320px; max-width: calc(100vw - 28px);
+    border-radius: 18px; border: 1px solid var(--line);
+    background: var(--surface); box-shadow: var(--shadow-panel);
+    display: flex; flex-direction: column; overflow: hidden;
+    transform-origin: 100% 100%;
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transform: translateY(8px) scale(0.94);
+    transition: opacity .16s ease, transform .22s var(--ease-out), visibility 0s linear .22s;
+  }
+  .board.open {
+    opacity: 1; visibility: visible; pointer-events: auto;
+    transform: translateY(0) scale(1);
+    transition: opacity .18s ease, transform .26s var(--ease-out), visibility 0s;
+  }
+  .board-head {
+    display: flex; align-items: center; gap: 8px; padding: 14px 14px 10px 16px;
+  }
+  .board-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; }
+  .board-count { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .board-count b { color: var(--brand); font-weight: 600; }
+  .board-close {
+    margin-left: auto; width: 26px; height: 26px; border-radius: 8px; border: 0; background: transparent;
+    color: var(--faint); display: grid; place-items: center; transition: background .15s ease, color .15s ease;
+  }
+  .board-close:hover { background: var(--panel); color: var(--ink); }
+  .board-close svg { width: 15px; height: 15px; }
+
+  .board-add { padding: 0 14px 12px; }
+  .add-box {
+    display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 10px 0 11px;
+    border-radius: 11px; border: 1px solid var(--line); background: var(--panel);
+    transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
+  }
+  .add-box:focus-within {
+    border-color: color-mix(in srgb, var(--brand) 55%, var(--line)); background: var(--surface);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 13%, transparent);
+  }
+  .add-box svg { width: 15px; height: 15px; color: var(--faint); flex-shrink: 0; }
+  .add-box:focus-within svg { color: var(--brand); }
+  .add-box input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 12.5px; }
+  .add-box input::placeholder { color: var(--faint); }
+  .add-enter {
+    flex-shrink: 0; height: 22px; padding: 0 7px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--surface); color: var(--muted); font-size: 10.5px; display: none;
+  }
+  .add-box:focus-within .add-enter { display: grid; place-items: center; }
+
+  .board-list { padding: 0 8px 6px; max-height: 296px; overflow-y: auto; scrollbar-width: thin; }
+  .list-empty {
+    padding: 26px 0 30px; text-align: center; font-size: 12px; color: var(--faint);
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+  }
+  .list-empty svg { width: 22px; height: 22px; opacity: .55; }
+  .section-label {
+    display: flex; align-items: center; gap: 8px; padding: 8px 10px 5px; font-size: 10.5px;
+    color: var(--faint); letter-spacing: .02em;
+  }
+  .section-label::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+
+  .item {
+    display: flex; align-items: flex-start; gap: 9px; padding: 7px 8px 7px 10px; border-radius: 10px;
+    transition: background .14s ease; animation: item-in .22s var(--ease-out) both;
+  }
+  .item:hover { background: var(--panel); }
+  .check {
+    flex-shrink: 0; margin-top: 1px; width: 17px; height: 17px; border-radius: 6px; padding: 0;
+    border: 1.5px solid var(--line-strong); background: var(--surface); display: grid; place-items: center;
+    transition: border-color .15s ease, background .15s ease, transform .12s ease;
+  }
+  .check:hover { border-color: var(--brand); }
+  .check:active { transform: scale(0.9); }
+  .check svg { width: 11px; height: 11px; color: #fff; opacity: 0; transform: scale(0.5); transition: opacity .14s ease, transform .18s var(--ease-out); }
+  .check[aria-checked="true"] { background: var(--brand); border-color: var(--brand); }
+  .check[aria-checked="true"] svg { opacity: 1; transform: scale(1); }
+  .check[aria-checked="true"]:hover { background: var(--brand-strong); border-color: var(--brand-strong); }
+
+  .item-text { flex: 1; min-width: 0; font-size: 12.5px; line-height: 18px; color: var(--ink); word-break: break-word; transition: color .15s ease; }
+  .item.done .item-text { color: var(--faint); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--faint) 70%, transparent); }
+  .del {
+    flex-shrink: 0; width: 22px; height: 22px; margin-top: -2px; border: 0; border-radius: 7px; background: transparent;
+    color: var(--faint); display: grid; place-items: center;
+    opacity: 0; transition: opacity .14s ease, background .14s ease, color .14s ease;
+  }
+  .del svg { width: 13px; height: 13px; }
+  .item:hover .del, .del:focus-visible { opacity: 1; }
+  .del:hover { background: var(--danger-soft); color: var(--danger); }
+
+  .board-foot {
+    display: flex; align-items: center; justify-content: flex-end; min-height: 38px;
+    padding: 5px 14px 9px 16px; border-top: 1px solid var(--line);
+    font-size: 11px; color: var(--faint);
+  }
+  .clear-done {
+    border: 0; background: transparent; padding: 4px 6px; border-radius: 6px; font-size: 11px; color: var(--muted);
+    transition: background .14s ease, color .14s ease;
+  }
+  .clear-done:hover { background: var(--danger-soft); color: var(--danger); }
+  .clear-done[hidden], .board-foot[hidden] { display: none; }
+
+  @keyframes item-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  @keyframes badge-pop { 0% { transform: scale(0.6); } 60% { transform: scale(1.18); } 100% { transform: scale(1); } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+  }
+</style>
+</head>
+<body>
+  <div class="app">
+    <aside class="side">
+      <div class="brand"><span class="brand-mark">Q</span>OpenWork</div>
+      <div class="nav active">当前会话</div>
+      <div class="nav">工作区</div>
+      <div class="nav">定时任务</div>
+      <div class="nav">设置</div>
+    </aside>
+    <main class="main">
+      <div class="topbar">
+        <span>准备本周发布计划</span>
+        <button class="theme-btn" id="themeBtn" type="button">切换深色</button>
+      </div>
+      <div class="chat">
+        <div class="bubble user">帮我把这周要做的事列一下</div>
+        <div class="bubble bot">好的，我把草稿放在右下角留言板里了，你可以随时点击展开补全。</div>
+      </div>
+      <div class="composer">给 OpenWork 发消息…</div>
+    </main>
+  </div>
+
+  <div class="preview-hint">设计稿预览 · 点击右下角图标展开留言板</div>
+
+  <button class="fab" id="fab" type="button" aria-expanded="false" aria-controls="board" aria-label="打开留言板">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9 4h6a1 1 0 0 1 1 1v1.5H8V5a1 1 0 0 1 1-1Z"/>
+      <path d="M8 6.5H6.5A1.5 1.5 0 0 0 5 8v10.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V8a1.5 1.5 0 0 0-1.5-1.5H16"/>
+      <path d="m8.8 12.6 1.6 1.6 3.2-3.4"/>
+      <path d="M14.6 16h2.2"/>
+    </svg>
+    <span class="fab-badge" id="fabBadge" hidden>0</span>
+  </button>
+
+  <section class="board" id="board" aria-label="留言板" aria-hidden="true">
+    <header class="board-head">
+      <span class="board-title">留言板</span>
+      <span class="board-count" id="boardCount"></span>
+      <button class="board-close" id="closeBtn" type="button" aria-label="收起留言板">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div class="board-add">
+      <div class="add-box">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        <input id="addInput" type="text" maxlength="120" placeholder="添加一条待办…" autocomplete="off" />
+        <span class="add-enter">Enter</span>
+      </div>
+    </div>
+    <div class="board-list" id="list"></div>
+    <footer class="board-foot" id="boardFoot" hidden>
+      <button class="clear-done" id="clearBtn" type="button">清除已完成</button>
+    </footer>
+  </section>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const fab = $("fab"), board = $("board"), badge = $("fabBadge"), countEl = $("boardCount");
+    const listEl = $("list"), input = $("addInput"), foot = $("boardFoot"), clearBtn = $("clearBtn");
+
+    let seq = 0;
+    let todos = [
+      { id: ++seq, text: "确认本周发布内容与时间点", done: false },
+      { id: ++seq, text: "整理客户反馈的 3 个问题", done: false },
+      { id: ++seq, text: "把设计稿同步给前端", done: true },
+      { id: ++seq, text: "预约周五下午的复盘会", done: false },
+    ];
+
+    const ICON_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7"/></svg>';
+    const ICON_DEL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+    const ICON_EMPTY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6a1 1 0 0 1 1 1v1.5H8V5a1 1 0 0 1 1-1Z"/><path d="M8 6.5H6.5A1.5 1.5 0 0 0 5 8v10.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V8a1.5 1.5 0 0 0-1.5-1.5H16"/></svg>';
+
+    function itemEl(todo, animate) {
+      const row = document.createElement("div");
+      row.className = "item" + (todo.done ? " done" : "");
+      if (!animate) row.style.animation = "none";
+      row.innerHTML = `
+        <button class="check" type="button" role="checkbox" aria-checked="${todo.done}" aria-label="${todo.done ? "标记为未完成" : "标记为完成"}">${ICON_CHECK}</button>
+        <span class="item-text"></span>
+        <button class="del" type="button" aria-label="删除">${ICON_DEL}</button>`;
+      row.querySelector(".item-text").textContent = todo.text;
+      row.querySelector(".check").addEventListener("click", () => toggle(todo.id));
+      row.querySelector(".del").addEventListener("click", () => remove(todo.id));
+      return row;
+    }
+
+    function render() {
+      const active = todos.filter((t) => !t.done);
+      const done = todos.filter((t) => t.done);
+      listEl.replaceChildren();
+      if (todos.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "list-empty";
+        empty.innerHTML = ICON_EMPTY + "<span>暂无待办</span>";
+        listEl.append(empty);
+      } else {
+        active.forEach((t) => listEl.append(itemEl(t)));
+        if (done.length) {
+          const label = document.createElement("div");
+          label.className = "section-label";
+          label.textContent = "已完成";
+          listEl.append(label);
+          done.forEach((t) => listEl.append(itemEl(t, false)));
+        }
+      }
+      const n = active.length;
+      countEl.innerHTML = todos.length === 0 ? "" : (n ? `<b>${n}</b> 项待办` : "全部完成");
+      badge.hidden = n === 0;
+      if (n > 0 && badge.textContent !== String(n)) {
+        badge.textContent = n;
+        badge.classList.remove("pop");
+        void badge.offsetWidth;
+        badge.classList.add("pop");
+      } else if (n === 0) {
+        badge.textContent = "0";
+      }
+      foot.hidden = done.length === 0;
+      fab.setAttribute("aria-label", `打开留言板${n ? `，${n} 项待办` : ""}`);
+    }
+
+    function toggle(id) {
+      const t = todos.find((x) => x.id === id);
+      if (!t) return;
+      t.done = !t.done;
+      render();
+    }
+    function remove(id) {
+      todos = todos.filter((x) => x.id !== id);
+      render();
+    }
+    function add() {
+      const text = input.value.trim();
+      if (!text) return;
+      todos.unshift({ id: ++seq, text, done: false });
+      input.value = "";
+      render();
+      listEl.scrollTop = 0;
+      input.focus();
+    }
+
+    function setOpen(open) {
+      board.classList.toggle("open", open);
+      board.setAttribute("aria-hidden", String(!open));
+      fab.setAttribute("aria-expanded", String(open));
+      if (open) setTimeout(() => input.focus({ preventScroll: true }), 120);
+    }
+
+    fab.addEventListener("click", () => setOpen(!board.classList.contains("open")));
+    $("closeBtn").addEventListener("click", () => setOpen(false));
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) add(); });
+    clearBtn.addEventListener("click", () => { todos = todos.filter((t) => !t.done); render(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && board.classList.contains("open")) setOpen(false); });
+    document.addEventListener("pointerdown", (e) => {
+      if (board.classList.contains("open") && !board.contains(e.target) && !fab.contains(e.target)) setOpen(false);
+    });
+
+    const themeBtn = $("themeBtn");
+    themeBtn.addEventListener("click", () => {
+      const dark = document.documentElement.dataset.theme !== "dark";
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      themeBtn.textContent = dark ? "切换浅色" : "切换深色";
+    });
+
+    render();
+  </script>
+</body>
+</html>

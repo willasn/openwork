@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   ChevronDown,
@@ -8,6 +8,8 @@ import {
   Monitor,
   X,
 } from "lucide-react";
+import { api } from "../lib/api";
+import { RULE_PROVIDERS } from "../lib/ruleProviders";
 import { baseName, cn, errorMessage } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { Modal } from "./Modal";
@@ -34,9 +36,55 @@ export function CreateWorkspaceDialog() {
   const [nameEdited, setNameEdited] = useState(isEditing);
   const [icon, setIcon] = useState(() => editingWorkspace?.icon ?? DEFAULT_WORKSPACE_ICON);
   const [color, setColor] = useState(() => editingWorkspace?.color ?? DEFAULT_WORKSPACE_COLOR);
+  const [ruleProviders, setRuleProviders] = useState(
+    () => editingWorkspace?.ruleProviders ?? ["openwork"],
+  );
+  const [includeAgents, setIncludeAgents] = useState(
+    () => editingWorkspace?.includeAgents ?? true,
+  );
+  const [providers, setProviders] = useState(RULE_PROVIDERS);
+  const [agentsAvailable, setAgentsAvailable] = useState(false);
   const [picking, setPicking] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listRuleProviders()
+      .then((list) => {
+        if (!cancelled && list.length > 0) setProviders(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (folders.length === 0) {
+      setAgentsAvailable(false);
+      return;
+    }
+    let cancelled = false;
+    api
+      .hasAgentsRule(folders)
+      .then((exists) => {
+        if (!cancelled) setAgentsAvailable(exists);
+      })
+      .catch(() => {
+        if (!cancelled) setAgentsAvailable(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [folders]);
+
+  const toggleProvider = (id: string) => {
+    setRuleProviders((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
 
   const pickFolders = async () => {
     setError(null);
@@ -92,6 +140,8 @@ export function CreateWorkspaceDialog() {
           folders,
           icon,
           color,
+          ruleProviders,
+          includeAgents,
         });
       } else {
         await createWorkspace({
@@ -99,6 +149,8 @@ export function CreateWorkspaceDialog() {
           folders,
           icon,
           color,
+          ruleProviders,
+          includeAgents,
         });
       }
     } catch (caught) {
@@ -215,6 +267,58 @@ export function CreateWorkspaceDialog() {
                 spellCheck={false}
                 className="w-full rounded-xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
               />
+            </div>
+
+            <div>
+              <div className="mb-2 text-[13px] font-semibold text-ink">规则类型</div>
+              <div className="space-y-1.5">
+                <label
+                  title={agentsAvailable ? undefined : "当前文件夹未检测到 AGENTS.md"}
+                  className={cn(
+                    "flex items-center gap-2.5 rounded-xl border border-line bg-surface px-3.5 py-2.5 text-[13px] transition",
+                    agentsAvailable
+                      ? includeAgents
+                        ? "cursor-pointer border-brand/40 bg-brand/5"
+                        : "cursor-pointer hover:bg-canvas/60"
+                      : "cursor-not-allowed opacity-50",
+                  )}
+                >
+                  <input
+                    type="checkbox"
+                    aria-label="AGENTS 规则"
+                    checked={agentsAvailable && includeAgents}
+                    disabled={!agentsAvailable}
+                    onChange={(event) => setIncludeAgents(event.target.checked)}
+                    className="size-3.5 accent-brand"
+                  />
+                  <span className="font-medium text-ink">AGENTS 规则</span>
+                  <span className="ml-auto font-mono text-[11px] text-muted">AGENTS.md</span>
+                </label>
+                {providers.map((item) => {
+                  const checked = ruleProviders.includes(item.id);
+                  return (
+                    <label
+                      key={item.id}
+                      className={cn(
+                        "flex cursor-pointer items-center gap-2.5 rounded-xl border border-line bg-surface px-3.5 py-2.5 text-[13px] transition",
+                        checked ? "border-brand/40 bg-brand/5" : "hover:bg-canvas/60",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        aria-label={`规则类型 ${item.label}`}
+                        checked={checked}
+                        onChange={() => toggleProvider(item.id)}
+                        className="size-3.5 accent-brand"
+                      />
+                      <span className="font-medium text-ink">{item.label}</span>
+                      <span className="ml-auto font-mono text-[11px] text-muted">
+                        {item.directory}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
             </div>
 
             <div>

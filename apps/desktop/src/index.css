@@ -35,6 +35,9 @@
 :root {
   --grid-dot: rgba(20, 22, 27, 0.06);
   --pill-highlight: rgba(255, 255, 255, 0.85);
+  --shadow-float: 0 24px 60px -28px rgba(15, 23, 42, 0.42), 0 2px 8px rgba(15, 23, 42, 0.06);
+  --shadow-fab: 0 10px 24px -12px rgba(15, 23, 42, 0.38), 0 1px 3px rgba(15, 23, 42, 0.08);
+  --shadow-fab-hover: 0 14px 28px -12px rgba(15, 23, 42, 0.46), 0 2px 6px rgba(15, 23, 42, 0.1);
   --scrollbar-track-color: rgba(105, 113, 128, 0.28);
   --scrollbar-thumb: rgba(105, 113, 128, 0.24);
   --scrollbar-thumb-hover: rgba(105, 113, 128, 0.38);
@@ -80,6 +83,9 @@
   --color-info-soft: #1a2c42;
   --grid-dot: rgba(233, 236, 242, 0.06);
   --pill-highlight: rgba(255, 255, 255, 0.07);
+  --shadow-float: 0 28px 70px -24px rgba(0, 0, 0, 0.78), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --shadow-fab: 0 12px 26px -12px rgba(0, 0, 0, 0.7), 0 1px 3px rgba(0, 0, 0, 0.4);
+  --shadow-fab-hover: 0 16px 32px -12px rgba(0, 0, 0, 0.8), 0 2px 6px rgba(0, 0, 0, 0.45);
   --scrollbar-track-color: rgba(138, 147, 164, 0.36);
   --scrollbar-thumb: rgba(138, 147, 164, 0.32);
   --scrollbar-thumb-hover: rgba(138, 147, 164, 0.5);

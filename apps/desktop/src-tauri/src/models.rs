@@ -8,6 +8,15 @@ pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const API_TYPE_CHAT: &str = "chat_completions";
 pub const API_TYPE_RESPONSES: &str = "responses";
 pub const API_TYPE_ANTHROPIC: &str = "anthropic_messages";
+pub const MODEL_KIND_CHAT: &str = "chat";
+pub const MODEL_KIND_IMAGE: &str = "image";
+pub const MODEL_KIND_VIDEO: &str = "video";
+pub const PROTOCOL_OPENAI_IMAGES: &str = "openai_images";
+pub const PROTOCOL_GOOGLE_IMAGES: &str = "google_images";
+pub const PROTOCOL_ARK_IMAGES: &str = "ark_images";
+pub const PROTOCOL_DASHSCOPE_IMAGES: &str = "dashscope_images";
+pub const PROTOCOL_ARK_VIDEOS: &str = "ark_videos";
+pub const PROTOCOL_DASHSCOPE_VIDEOS: &str = "dashscope_videos";
 pub const KEY_ACTIVE_MODEL_PROVIDER: &str = "active_model_provider_id";
 pub const KEY_ACTIVE_MODEL_ID: &str = "active_model_id";
 pub const KEY_WEB_SEARCH_ENABLED: &str = "web_search_enabled";
@@ -62,12 +71,24 @@ pub struct Session {
     pub worktree_base: Option<String>,
     #[serde(default)]
     pub worktree_source: Option<String>,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub routine_id: Option<String>,
+    #[serde(default)]
+    pub model_provider_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
 
-fn default_rule_provider() -> String {
-    "openwork".to_string()
+fn default_rule_providers() -> Vec<String> {
+    vec!["openwork".to_string()]
+}
+
+fn default_include_agents() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,8 +101,10 @@ pub struct Workspace {
     pub color: String,
     #[serde(default)]
     pub pinned: bool,
-    #[serde(default = "default_rule_provider")]
-    pub rule_provider: String,
+    #[serde(default = "default_rule_providers")]
+    pub rule_providers: Vec<String>,
+    #[serde(default = "default_include_agents")]
+    pub include_agents: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -102,13 +125,76 @@ pub struct WorktreeRemoval {
     pub kept_branch: Option<String>,
 }
 
+pub(crate) fn default_bot_icon() -> String {
+    "bot".to_string()
+}
+
+pub(crate) fn default_bot_color() -> String {
+    "#3b82f6".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotAbilities {
+    #[serde(default)]
+    pub image: bool,
+    #[serde(default)]
+    pub video: bool,
+    #[serde(default)]
+    pub web: bool,
+    #[serde(default)]
+    pub browser: bool,
+    #[serde(default)]
+    pub computer: bool,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub connectors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRef {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Automation {
+pub struct Bot {
     pub id: String,
     pub name: String,
-    pub prompt: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_bot_icon")]
+    pub icon: String,
+    #[serde(default = "default_bot_color")]
+    pub color: String,
+    #[serde(default)]
+    pub persona: String,
     pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub abilities: BotAbilities,
+    #[serde(default)]
+    pub models: Vec<ModelRef>,
+    #[serde(default)]
+    pub default_model: Option<ModelRef>,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRoutine {
+    pub id: String,
+    pub bot_id: String,
+    pub name: String,
+    pub prompt: String,
     pub schedule_kind: String,
     pub schedule_value: String,
     pub timezone: String,
@@ -123,16 +209,75 @@ pub struct Automation {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AutomationInput {
+pub struct BotRoutineInput {
     pub id: Option<String>,
     pub name: String,
     pub prompt: String,
-    pub workspace_id: Option<String>,
     pub schedule_kind: String,
     pub schedule_value: String,
     pub timezone: String,
     pub expires_at: Option<String>,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotInput {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub persona: String,
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub abilities: BotAbilities,
+    #[serde(default)]
+    pub models: Vec<ModelRef>,
+    #[serde(default)]
+    pub default_model: Option<ModelRef>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub routines: Vec<BotRoutineInput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotView {
+    pub bot: Bot,
+    pub routines: Vec<BotRoutine>,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRun {
+    pub session_id: String,
+    pub routine_id: Option<String>,
+    pub title: String,
+    /// `routine` or `chat`
+    pub kind: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub summary: String,
+    pub created_at: String,
+    pub duration_ms: Option<i64>,
+    pub artifacts: Vec<Artifact>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDetail {
+    pub bot: Bot,
+    pub routines: Vec<BotRoutine>,
+    pub running: bool,
+    pub runs: Vec<BotRun>,
+    pub memory: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,6 +289,10 @@ pub struct CreateWorkspaceInput {
     pub icon: Option<String>,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
+    pub rule_providers: Option<Vec<String>>,
+    #[serde(default)]
+    pub include_agents: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -156,6 +305,10 @@ pub struct UpdateWorkspaceInput {
     pub icon: Option<String>,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
+    pub rule_providers: Option<Vec<String>>,
+    #[serde(default)]
+    pub include_agents: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -649,6 +802,22 @@ pub struct ModelConfig {
     pub thinking_efforts: Vec<String>,
     #[serde(default)]
     pub thinking_effort: String,
+    /// `chat`（默认）| `image` | `video`
+    #[serde(default)]
+    pub kind: String,
+    /// 媒体模型的接口协议，见 PROTOCOL_* 常量
+    #[serde(default)]
+    pub protocol: String,
+}
+
+impl ModelConfig {
+    pub fn kind_or_chat(&self) -> &str {
+        match self.kind.trim() {
+            MODEL_KIND_IMAGE => MODEL_KIND_IMAGE,
+            MODEL_KIND_VIDEO => MODEL_KIND_VIDEO,
+            _ => MODEL_KIND_CHAT,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -688,6 +857,23 @@ pub struct PublicModelProvider {
 }
 
 impl ModelProvider {
+    pub fn display_name_for(&self, model_id: &str) -> String {
+        if let Some(name) = self.model_names.get(model_id) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let provider_name = self.name.trim();
+        if self.model_ids.len() == 1
+            && !provider_name.is_empty()
+            && provider_name != "自定义模型"
+        {
+            return provider_name.to_string();
+        }
+        model_id.to_string()
+    }
+
     pub fn into_public(self) -> PublicModelProvider {
         let has_api_key = !self.api_key.trim().is_empty();
         let api_key_hint = api_key_hint(&self.api_key);
@@ -727,6 +913,115 @@ pub struct ModelProviderInput {
     pub model_configs: BTreeMap<String, ModelConfig>,
 }
 
+/// 生成模型服务（生图 / 生视频），与对话模型服务分开配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProvider {
+    pub id: String,
+    pub name: String,
+    /// `image` | `video`
+    pub kind: String,
+    /// 接口协议，见 PROTOCOL_* 常量
+    #[serde(default)]
+    pub protocol: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    pub model_ids: Vec<String>,
+    #[serde(default)]
+    pub model_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicMediaProvider {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub model_ids: Vec<String>,
+    pub model_names: BTreeMap<String, String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl MediaProvider {
+    pub fn display_name_for(&self, model_id: &str) -> String {
+        if let Some(name) = self.model_names.get(model_id) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let provider_name = self.name.trim();
+        if self.model_ids.len() == 1
+            && !provider_name.is_empty()
+            && provider_name != "自定义模型"
+        {
+            return provider_name.to_string();
+        }
+        model_id.to_string()
+    }
+
+    pub fn into_public(self) -> PublicMediaProvider {
+        let has_api_key = !self.api_key.trim().is_empty();
+        let api_key_hint = api_key_hint(&self.api_key);
+        PublicMediaProvider {
+            id: self.id,
+            name: self.name,
+            kind: self.kind,
+            protocol: self.protocol,
+            base_url: self.base_url,
+            has_api_key,
+            api_key_hint,
+            model_ids: self.model_ids,
+            model_names: self.model_names,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProviderInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub protocol: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    pub model_ids: Vec<String>,
+    #[serde(default)]
+    pub model_names: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyMediaProviderInput {
+    pub kind: String,
+    #[serde(default)]
+    pub protocol: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchModelsInput {
@@ -749,6 +1044,8 @@ pub struct VerifyModelProviderInput {
     pub model_ids: Vec<String>,
     #[serde(default)]
     pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model_configs: BTreeMap<String, ModelConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -767,6 +1064,14 @@ pub struct PublicSettings {
     pub web_search_api_key_hints: BTreeMap<String, String>,
     pub computer_control_enabled: bool,
     pub configured: bool,
+    #[serde(default)]
+    pub active_image_provider_id: Option<String>,
+    #[serde(default)]
+    pub active_image_model_id: Option<String>,
+    #[serde(default)]
+    pub active_video_provider_id: Option<String>,
+    #[serde(default)]
+    pub active_video_model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1055,4 +1360,13 @@ impl AgentEvent {
     pub fn name(&self) -> &'static str {
         "agent-event"
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoItem {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
 }

@@ -1,17 +1,20 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentEvent,
   AgentProcess,
-  Automation,
-  AutomationInput,
   ApprovalMode,
   Artifact,
   ArtifactPreview,
   AuditEntry,
   Bootstrap,
+  BotDetail,
+  BotInput,
+  BotRoutine,
+  BotView,
   BrowserBounds,
   BrowserState,
+  CatalogProvider,
   ConfigFileName,
   ConfigFilesView,
   CreateWorkspaceInput,
@@ -27,17 +30,24 @@ import type {
   HistoryStats,
   McpServerInput,
   McpServerView,
+  MediaProvider,
+  MediaProviderInput,
+  MemoItem,
   MessageAttachment,
   ModelProvider,
   ModelProviderInput,
   PermissionConfig,
   ProcessInfo,
+  ProviderBalance,
   PublicSettings,
   RuleBrief,
   RulesState,
+  RuleProviderInfo,
+  RuleView,
   RuntimeEnvironment,
   SaveMemoryInput,
   SaveRuleInput,
+  SaveRuleProviderInput,
   SearchHit,
   SendMessageResult,
   SkillImportResult,
@@ -51,6 +61,7 @@ import type {
   TerminalOutputEvent,
   ToolInfo,
   UpdateWorkspaceInput,
+  VerifyMediaProviderInput,
   VerifyModelProviderInput,
   Workspace,
   WorkspaceEntry,
@@ -61,14 +72,28 @@ import type {
 } from "./types";
 
 export const api = {
-  listAutomations: () => invoke<Automation[]>("list_automations"),
-  saveAutomation: (input: AutomationInput) => invoke<Automation>("save_automation", { input }),
-  setAutomationEnabled: (id: string, enabled: boolean) =>
-    invoke<Automation>("set_automation_enabled", { id, enabled }),
-  runAutomationNow: (id: string) => invoke<void>("run_automation_now", { id }),
-  deleteAutomation: (id: string) => invoke<void>("delete_automation", { id }),
-  listenAutomationUpdated: (handler: () => void): Promise<UnlistenFn> =>
-    listen("automation-updated", () => handler()),
+  mediaUrl: (artifactId: string) => {
+    try {
+      return convertFileSrc(artifactId, "openwork-media");
+    } catch {
+      return "";
+    }
+  },
+  listBots: () => invoke<BotView[]>("list_bots"),
+  getBotDetail: (botId: string) => invoke<BotDetail>("get_bot_detail", { botId }),
+  saveBot: (input: BotInput) => invoke<BotView>("save_bot", { input }),
+  setBotEnabled: (botId: string, enabled: boolean) =>
+    invoke<BotView>("set_bot_enabled", { botId, enabled }),
+  setBotRoutineEnabled: (routineId: string, enabled: boolean) =>
+    invoke<BotRoutine>("set_bot_routine_enabled", { routineId, enabled }),
+  runBotNow: (botId: string, routineId?: string | null) =>
+    invoke<void>("run_bot_now", { botId, routineId: routineId ?? null }),
+  deleteBot: (botId: string) => invoke<void>("delete_bot", { botId }),
+  openBotChat: (botId: string) => invoke<Session>("open_bot_chat", { botId }),
+  setSessionModel: (sessionId: string, providerId: string, modelId: string) =>
+    invoke<Session>("set_session_model", { sessionId, providerId, modelId }),
+  listenBotUpdated: (handler: () => void): Promise<UnlistenFn> =>
+    listen("bot-updated", () => handler()),
   getBootstrap: () => invoke<Bootstrap>("get_bootstrap"),
   listSessions: () => invoke<Session[]>("list_sessions"),
   createSession: (title?: string, workspaceId?: string | null, worktree?: boolean) =>
@@ -183,10 +208,21 @@ export const api = {
   openSkillsDir: () => invoke<void>("open_skills_dir"),
   importSkills: (paths: string[]) =>
     invoke<SkillImportResult>("import_skills", { paths }),
+  listRuleProviders: () => invoke<RuleProviderInfo[]>("list_rule_providers"),
+  saveRuleProvider: (input: SaveRuleProviderInput) =>
+    invoke<RuleProviderInfo[]>("save_rule_provider", { input }),
+  deleteRuleProvider: (id: string) =>
+    invoke<RuleProviderInfo[]>("delete_rule_provider", { id }),
   getRulesState: (workspaceId?: string | null) =>
     invoke<RulesState>("get_rules_state", { workspaceId: workspaceId ?? null }),
-  setRuleProvider: (workspaceId: string, provider: string) =>
-    invoke<RulesState>("set_rule_provider", { workspaceId, provider }),
+  hasAgentsRule: (folders: string[]) => invoke<boolean>("has_agents_rule", { folders }),
+  listGlobalRules: () => invoke<RuleView[]>("list_global_rules"),
+  setGlobalRuleEnabled: (ruleId: string, enabled: boolean) =>
+    invoke<RuleView[]>("set_global_rule_enabled", { ruleId, enabled }),
+  saveGlobalRule: (input: SaveRuleInput) =>
+    invoke<RuleView[]>("save_global_rule", { input }),
+  deleteGlobalRule: (ruleId: string) => invoke<RuleView[]>("delete_global_rule", { ruleId }),
+  openGlobalRulesDir: () => invoke<void>("open_global_rules_dir"),
   setRuleEnabled: (workspaceId: string | null, ruleId: string, enabled: boolean) =>
     invoke<RulesState>("set_rule_enabled", {
       workspaceId: workspaceId ?? null,
@@ -204,13 +240,24 @@ export const api = {
   listManualRules: async (workspaceId?: string | null): Promise<RuleBrief[]> =>
     (await invoke<RulesState>("get_rules_state", { workspaceId: workspaceId ?? null }))
       .manualRules,
+  getModelCatalog: () => invoke<CatalogProvider[]>("get_model_catalog"),
   listModelProviders: () => invoke<ModelProvider[]>("list_model_providers"),
+  getProviderBalances: () => invoke<ProviderBalance[]>("get_provider_balances"),
   saveModelProvider: (input: ModelProviderInput) =>
     invoke<PublicSettings>("save_model_provider", { input }),
   deleteModelProvider: (providerId: string) =>
     invoke<PublicSettings>("delete_model_provider", { providerId }),
   setActiveModel: (providerId: string, modelId: string) =>
     invoke<PublicSettings>("set_active_model", { providerId, modelId }),
+  setActiveMediaModel: (kind: "image" | "video", providerId: string, modelId: string) =>
+    invoke<PublicSettings>("set_active_media_model", { kind, providerId, modelId }),
+  listMediaProviders: () => invoke<MediaProvider[]>("list_media_providers"),
+  saveMediaProvider: (input: MediaProviderInput) =>
+    invoke<PublicSettings>("save_media_provider", { input }),
+  deleteMediaProvider: (providerId: string) =>
+    invoke<PublicSettings>("delete_media_provider", { providerId }),
+  verifyMediaProvider: (input: VerifyMediaProviderInput) =>
+    invoke<void>("verify_media_provider", { input }),
   fetchProviderModels: (input: FetchModelsInput) =>
     invoke<string[]>("fetch_provider_models", { input }),
   verifyModelProvider: (input: VerifyModelProviderInput) =>
@@ -231,6 +278,8 @@ export const api = {
     listen("git-config-updated", () => handler()),
   listenNotificationOpen: (handler: (sessionId: string) => void): Promise<UnlistenFn> =>
     listen<string>("notification-open-session", (event) => handler(event.payload)),
+  getMemoBoard: () => invoke<MemoItem[]>("get_memo_board"),
+  saveMemoBoard: (items: MemoItem[]) => invoke<MemoItem[]>("save_memo_board", { items }),
   getConfigFiles: () => invoke<ConfigFilesView>("get_config_files"),
   saveConfigFile: (name: ConfigFileName, content: string) =>
     invoke<PublicSettings>("save_config_file", { name, content }),

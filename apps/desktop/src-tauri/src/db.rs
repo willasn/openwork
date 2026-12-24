@@ -97,6 +97,10 @@ impl Db {
                 worktree_branch TEXT,
                 worktree_base TEXT,
                 worktree_source TEXT,
+                bot_id TEXT,
+                routine_id TEXT,
+                model_provider_id TEXT,
+                model_id TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -108,14 +112,30 @@ impl Db {
                 color TEXT NOT NULL,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 rule_provider TEXT NOT NULL DEFAULT 'openwork',
+                include_agents INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS automations (
+            CREATE TABLE IF NOT EXISTS bots (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
-                prompt TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                icon TEXT NOT NULL DEFAULT 'bot',
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                persona TEXT NOT NULL DEFAULT '',
                 workspace_id TEXT,
+                abilities TEXT NOT NULL DEFAULT '{}',
+                models TEXT NOT NULL DEFAULT '[]',
+                default_model TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS bot_routines (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
                 schedule_kind TEXT NOT NULL,
                 schedule_value TEXT NOT NULL,
                 timezone TEXT NOT NULL,
@@ -127,6 +147,7 @@ impl Db {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_bot_routines_bot ON bot_routines(bot_id);
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -274,6 +295,12 @@ impl Db {
                 [],
             )?;
         }
+        if !Self::has_column(&conn, "workspaces", "include_agents")? {
+            conn.execute(
+                "ALTER TABLE workspaces ADD COLUMN include_agents INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
         if !Self::has_column(&conn, "sessions", "context_summary")? {
             conn.execute("ALTER TABLE sessions ADD COLUMN context_summary TEXT", [])?;
         }
@@ -288,10 +315,27 @@ impl Db {
             "worktree_branch",
             "worktree_base",
             "worktree_source",
+            "bot_id",
+            "routine_id",
+            "model_provider_id",
+            "model_id",
         ] {
             if !Self::has_column(&conn, "sessions", column)? {
                 conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {column} TEXT"), [])?;
             }
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_bot ON sessions(bot_id)",
+            [],
+        )?;
+        if !Self::has_column(&conn, "bots", "models")? {
+            conn.execute(
+                "ALTER TABLE bots ADD COLUMN models TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
+        if !Self::has_column(&conn, "bots", "default_model")? {
+            conn.execute("ALTER TABLE bots ADD COLUMN default_model TEXT", [])?;
         }
         if !Self::has_column(&conn, "messages", "reasoning")? {
             conn.execute("ALTER TABLE messages ADD COLUMN reasoning TEXT", [])?;
@@ -422,6 +466,88 @@ impl Db {
             }
         }
         Self::migrate_legacy_model_settings(&conn)?;
+        Self::migrate_automations(&conn)?;
+        Ok(())
+    }
+
+    fn migrate_automations(conn: &Connection) -> AppResult<()> {
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='automations'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(());
+        }
+        let rows: Vec<_> = {
+            let mut stmt = conn.prepare(
+                "SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)? != 0,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let tx = conn.unchecked_transaction()?;
+        for (
+            _old_id,
+            name,
+            prompt,
+            workspace_id,
+            schedule_kind,
+            schedule_value,
+            timezone,
+            expires_at,
+            enabled,
+            next_run_at,
+            last_run_at,
+            last_status,
+            created_at,
+            updated_at,
+        ) in rows
+        {
+            let bot_id = new_id();
+            tx.execute(
+                "INSERT INTO bots(id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at) VALUES(?1,?2,'','bot','#3b82f6','',?3,'{}',?4,?5,?6)",
+                params![bot_id, name, workspace_id, enabled as i64, created_at, updated_at],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_routines(id,bot_id,name,prompt,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at) VALUES(?1,?2,'定时任务',?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12)",
+                params![
+                    new_id(),
+                    bot_id,
+                    prompt,
+                    schedule_kind,
+                    schedule_value,
+                    timezone,
+                    expires_at,
+                    next_run_at,
+                    last_run_at,
+                    last_status,
+                    created_at,
+                    updated_at
+                ],
+            )?;
+        }
+        tx.execute("DROP TABLE automations", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -492,6 +618,7 @@ impl Db {
     fn workspace_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
         let folders_raw: String = row.get(2)?;
         let folders = serde_json::from_str(&folders_raw).unwrap_or_default();
+        let providers_raw: String = row.get(6)?;
         Ok(Workspace {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -499,16 +626,17 @@ impl Db {
             icon: row.get(3)?,
             color: row.get(4)?,
             pinned: row.get(5)?,
-            rule_provider: row.get(6)?,
-            created_at: row.get(7)?,
-            updated_at: row.get(8)?,
+            rule_providers: crate::rules::providers_from_storage(&providers_raw),
+            include_agents: row.get(7)?,
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
         })
     }
 
     pub fn list_workspaces(&self) -> AppResult<Vec<Workspace>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, name, folders, icon, color, pinned, rule_provider, created_at, updated_at
+            "SELECT id, name, folders, icon, color, pinned, rule_provider, include_agents, created_at, updated_at
              FROM workspaces ORDER BY pinned DESC, created_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map([], Self::workspace_from_row)?;
@@ -523,7 +651,7 @@ impl Db {
         let conn = self.conn();
         Ok(conn
             .query_row(
-                "SELECT id, name, folders, icon, color, pinned, rule_provider, created_at, updated_at
+                "SELECT id, name, folders, icon, color, pinned, rule_provider, include_agents, created_at, updated_at
                  FROM workspaces WHERE id = ?1",
                 params![id],
                 Self::workspace_from_row,
@@ -537,6 +665,8 @@ impl Db {
         folders: &[String],
         icon: &str,
         color: &str,
+        rule_providers: &[String],
+        include_agents: bool,
     ) -> AppResult<Workspace> {
         let now = now_iso();
         let workspace = Workspace {
@@ -546,15 +676,17 @@ impl Db {
             icon: icon.to_string(),
             color: color.to_string(),
             pinned: false,
-            rule_provider: "openwork".to_string(),
+            rule_providers: rule_providers.to_vec(),
+            include_agents,
             created_at: now.clone(),
             updated_at: now,
         };
         let folders_raw = serde_json::to_string(&workspace.folders)?;
+        let providers_raw = crate::rules::providers_to_storage(&workspace.rule_providers);
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO workspaces(id, name, folders, icon, color, pinned, rule_provider, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO workspaces(id, name, folders, icon, color, pinned, rule_provider, include_agents, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 workspace.id,
                 workspace.name,
@@ -562,7 +694,8 @@ impl Db {
                 workspace.icon,
                 workspace.color,
                 workspace.pinned as i64,
-                workspace.rule_provider,
+                providers_raw,
+                workspace.include_agents as i64,
                 workspace.created_at,
                 workspace.updated_at
             ],
@@ -577,13 +710,25 @@ impl Db {
         folders: &[String],
         icon: &str,
         color: &str,
+        rule_providers: &[String],
+        include_agents: bool,
     ) -> AppResult<Workspace> {
         let folders_raw = serde_json::to_string(folders)?;
+        let providers_raw = crate::rules::providers_to_storage(rule_providers);
         {
             let conn = self.conn();
             let changed = conn.execute(
-                "UPDATE workspaces SET name = ?1, folders = ?2, icon = ?3, color = ?4, updated_at = ?5 WHERE id = ?6",
-                params![name, folders_raw, icon, color, now_iso(), id],
+                "UPDATE workspaces SET name = ?1, folders = ?2, icon = ?3, color = ?4, rule_provider = ?5, include_agents = ?6, updated_at = ?7 WHERE id = ?8",
+                params![
+                    name,
+                    folders_raw,
+                    icon,
+                    color,
+                    providers_raw,
+                    include_agents as i64,
+                    now_iso(),
+                    id
+                ],
             )?;
             if changed == 0 {
                 return Err(AppError::msg("工作区不存在"));
@@ -608,6 +753,7 @@ impl Db {
             .ok_or_else(|| AppError::msg("工作区不存在"))
     }
 
+    #[cfg(test)]
     pub fn set_workspace_rule_provider(&self, id: &str, provider: &str) -> AppResult<Workspace> {
         {
             let conn = self.conn();
@@ -984,14 +1130,36 @@ impl Db {
         Ok(active)
     }
 
-    // ---------- automations ----------
+    // ---------- bots ----------
 
-    fn automation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Automation> {
-        Ok(Automation {
+    fn bot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
+        let abilities_raw: String = row.get(7)?;
+        let models_raw: String = row.get(11)?;
+        let default_model_raw: Option<String> = row.get(12)?;
+        Ok(Bot {
             id: row.get(0)?,
             name: row.get(1)?,
-            prompt: row.get(2)?,
-            workspace_id: row.get(3)?,
+            title: row.get(2)?,
+            icon: row.get(3)?,
+            color: row.get(4)?,
+            persona: row.get(5)?,
+            workspace_id: row.get(6)?,
+            abilities: serde_json::from_str::<BotAbilities>(&abilities_raw).unwrap_or_default(),
+            models: serde_json::from_str::<Vec<ModelRef>>(&models_raw).unwrap_or_default(),
+            default_model: default_model_raw
+                .and_then(|raw| serde_json::from_str::<ModelRef>(&raw).ok()),
+            enabled: row.get::<_, i64>(8)? != 0,
+            created_at: row.get(9)?,
+            updated_at: row.get(10)?,
+        })
+    }
+
+    fn bot_routine_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRoutine> {
+        Ok(BotRoutine {
+            id: row.get(0)?,
+            bot_id: row.get(1)?,
+            name: row.get(2)?,
+            prompt: row.get(3)?,
             schedule_kind: row.get(4)?,
             schedule_value: row.get(5)?,
             timezone: row.get(6)?,
@@ -1005,91 +1173,377 @@ impl Db {
         })
     }
 
-    pub fn list_automations(&self) -> AppResult<Vec<Automation>> {
+    pub fn list_bots(&self) -> AppResult<Vec<Bot>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations ORDER BY updated_at DESC")?;
-        let rows = stmt.query_map([], Self::automation_from_row)?;
+        let mut stmt = conn.prepare(
+            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model FROM bots ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], Self::bot_from_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn save_automation(&self, input: &AutomationInput, next_run_at: &str) -> AppResult<Automation> {
-        let now = now_iso();
-        let id = input.id.clone().unwrap_or_else(new_id);
-        let conn = self.conn();
-        conn.execute("INSERT INTO automations(id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,workspace_id=excluded.workspace_id,schedule_kind=excluded.schedule_kind,schedule_value=excluded.schedule_value,timezone=excluded.timezone,expires_at=excluded.expires_at,enabled=excluded.enabled,next_run_at=excluded.next_run_at,updated_at=excluded.updated_at", params![id,input.name,input.prompt,input.workspace_id,input.schedule_kind,input.schedule_value,input.timezone,input.expires_at,input.enabled as i64,next_run_at,now])?;
-        conn.query_row("SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations WHERE id=?1", params![id], Self::automation_from_row).map_err(Into::into)
-    }
-
-    pub fn delete_automation(&self, id: &str) -> AppResult<()> {
-        self.conn().execute("DELETE FROM automations WHERE id=?1", params![id])?;
-        Ok(())
-    }
-
-    pub fn due_automations(&self, now: &str) -> AppResult<Vec<Automation>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations WHERE enabled=1 AND next_run_at<=?1 AND (expires_at IS NULL OR expires_at>=?1)")?;
-        let rows = stmt.query_map(params![now], Self::automation_from_row)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    pub fn get_automation(&self, id: &str) -> AppResult<Option<Automation>> {
+    pub fn get_bot(&self, id: &str) -> AppResult<Option<Bot>> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations WHERE id=?1",
+            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model FROM bots WHERE id=?1",
             params![id],
-            Self::automation_from_row,
+            Self::bot_from_row,
         )
         .optional()
         .map_err(Into::into)
     }
 
-    pub fn mark_automation_run(&self, id: &str, next: &str, status: &str) -> AppResult<()> {
+    pub fn list_bot_routines(&self, bot_id: &str) -> AppResult<Vec<BotRoutine>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id,bot_id,name,prompt,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM bot_routines WHERE bot_id=?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![bot_id], Self::bot_routine_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_all_bot_routines(&self) -> AppResult<Vec<BotRoutine>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id,bot_id,name,prompt,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM bot_routines ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], Self::bot_routine_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_bot_routine(&self, id: &str) -> AppResult<Option<BotRoutine>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id,bot_id,name,prompt,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM bot_routines WHERE id=?1",
+            params![id],
+            Self::bot_routine_from_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn save_bot(&self, input: &BotInput, next_runs: &[String]) -> AppResult<Bot> {
+        let now = now_iso();
+        let id = input.id.clone().unwrap_or_else(new_id);
+        let icon = input
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("bot");
+        let color = input
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("#3b82f6");
+        let abilities = serde_json::to_string(&input.abilities)?;
+        let models = serde_json::to_string(&input.models)?;
+        let default_model = input
+            .default_model
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO bots(id,name,title,icon,color,persona,workspace_id,abilities,models,default_model,enabled,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12) ON CONFLICT(id) DO UPDATE SET name=excluded.name,title=excluded.title,icon=excluded.icon,color=excluded.color,persona=excluded.persona,workspace_id=excluded.workspace_id,abilities=excluded.abilities,models=excluded.models,default_model=excluded.default_model,enabled=excluded.enabled,updated_at=excluded.updated_at",
+            params![
+                id,
+                input.name,
+                input.title,
+                icon,
+                color,
+                input.persona,
+                input.workspace_id,
+                abilities,
+                models,
+                default_model,
+                input.enabled as i64,
+                now
+            ],
+        )?;
+        let mut keep_ids: Vec<String> = Vec::new();
+        for (index, routine) in input.routines.iter().enumerate() {
+            let routine_id = routine
+                .id
+                .clone()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(new_id);
+            let next_run = next_runs.get(index).cloned().unwrap_or_else(|| now.clone());
+            tx.execute(
+                "INSERT INTO bot_routines(id,bot_id,name,prompt,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11) ON CONFLICT(id) DO UPDATE SET bot_id=excluded.bot_id,name=excluded.name,prompt=excluded.prompt,schedule_kind=excluded.schedule_kind,schedule_value=excluded.schedule_value,timezone=excluded.timezone,expires_at=excluded.expires_at,enabled=excluded.enabled,next_run_at=excluded.next_run_at,updated_at=excluded.updated_at",
+                params![
+                    routine_id,
+                    id,
+                    routine.name,
+                    routine.prompt,
+                    routine.schedule_kind,
+                    routine.schedule_value,
+                    routine.timezone,
+                    routine.expires_at,
+                    routine.enabled as i64,
+                    next_run,
+                    now
+                ],
+            )?;
+            keep_ids.push(routine_id);
+        }
+        if keep_ids.is_empty() {
+            tx.execute("DELETE FROM bot_routines WHERE bot_id=?1", params![id])?;
+        } else {
+            let placeholders = vec!["?"; keep_ids.len()].join(",");
+            let sql = format!(
+                "DELETE FROM bot_routines WHERE bot_id=? AND id NOT IN ({placeholders})"
+            );
+            let mut values: Vec<String> = vec![id.clone()];
+            values.extend(keep_ids.iter().cloned());
+            tx.execute(&sql, params_from_iter(values.iter()))?;
+        }
+        tx.commit()?;
+        conn.query_row(
+            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model FROM bots WHERE id=?1",
+            params![id],
+            Self::bot_from_row,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn delete_bot(&self, id: &str) -> AppResult<()> {
+        self.conn()
+            .execute("DELETE FROM bots WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    /// Replaces the local bot configuration with the merged synced snapshot.
+    pub fn apply_synced_bots(&self, bots: &[(Bot, Vec<BotRoutine>)]) -> AppResult<()> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let mut bot_ids: Vec<String> = Vec::new();
+        let mut routine_ids: Vec<String> = Vec::new();
+        for (bot, routines) in bots {
+            bot_ids.push(bot.id.clone());
+            let abilities = serde_json::to_string(&bot.abilities)?;
+            let models = serde_json::to_string(&bot.models)?;
+            let default_model = bot
+                .default_model
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            tx.execute(
+                "INSERT INTO bots(id,name,title,icon,color,persona,workspace_id,abilities,models,default_model,enabled,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(id) DO UPDATE SET name=excluded.name,title=excluded.title,icon=excluded.icon,color=excluded.color,persona=excluded.persona,workspace_id=excluded.workspace_id,abilities=excluded.abilities,models=excluded.models,default_model=excluded.default_model,enabled=excluded.enabled,created_at=excluded.created_at,updated_at=excluded.updated_at",
+                params![
+                    bot.id,
+                    bot.name,
+                    bot.title,
+                    bot.icon,
+                    bot.color,
+                    bot.persona,
+                    bot.workspace_id,
+                    abilities,
+                    models,
+                    default_model,
+                    bot.enabled as i64,
+                    bot.created_at,
+                    bot.updated_at
+                ],
+            )?;
+            for routine in routines {
+                routine_ids.push(routine.id.clone());
+                tx.execute(
+                    "INSERT INTO bot_routines(id,bot_id,name,prompt,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET bot_id=excluded.bot_id,name=excluded.name,prompt=excluded.prompt,schedule_kind=excluded.schedule_kind,schedule_value=excluded.schedule_value,timezone=excluded.timezone,expires_at=excluded.expires_at,enabled=excluded.enabled,next_run_at=excluded.next_run_at,last_run_at=excluded.last_run_at,last_status=excluded.last_status,created_at=excluded.created_at,updated_at=excluded.updated_at",
+                    params![
+                        routine.id,
+                        bot.id,
+                        routine.name,
+                        routine.prompt,
+                        routine.schedule_kind,
+                        routine.schedule_value,
+                        routine.timezone,
+                        routine.expires_at,
+                        routine.enabled as i64,
+                        routine.next_run_at,
+                        routine.last_run_at,
+                        routine.last_status,
+                        routine.created_at,
+                        routine.updated_at
+                    ],
+                )?;
+            }
+        }
+        if routine_ids.is_empty() {
+            tx.execute("DELETE FROM bot_routines", [])?;
+        } else {
+            let placeholders = vec!["?"; routine_ids.len()].join(",");
+            tx.execute(
+                &format!("DELETE FROM bot_routines WHERE id NOT IN ({placeholders})"),
+                params_from_iter(routine_ids.iter()),
+            )?;
+        }
+        if bot_ids.is_empty() {
+            tx.execute("DELETE FROM bots", [])?;
+        } else {
+            let placeholders = vec!["?"; bot_ids.len()].join(",");
+            tx.execute(
+                &format!("DELETE FROM bots WHERE id NOT IN ({placeholders})"),
+                params_from_iter(bot_ids.iter()),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn detach_bots_workspace(&self, workspace_id: &str) -> AppResult<()> {
         self.conn().execute(
-            "UPDATE automations SET last_run_at=?1,next_run_at=?2,last_status=?3,updated_at=?1 WHERE id=?4",
+            "UPDATE bots SET workspace_id=NULL, updated_at=?1 WHERE workspace_id=?2",
+            params![now_iso(), workspace_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_bot_enabled(&self, id: &str, enabled: bool) -> AppResult<Bot> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE bots SET enabled=?1, updated_at=?2 WHERE id=?3",
+            params![enabled as i64, now_iso(), id],
+        )?;
+        if changed == 0 {
+            return Err(AppError::msg("机器人不存在"));
+        }
+        conn.query_row(
+            "SELECT id,name,title,icon,color,persona,workspace_id,abilities,enabled,created_at,updated_at,models,default_model FROM bots WHERE id=?1",
+            params![id],
+            Self::bot_from_row,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn apply_bot_routine_updates(
+        &self,
+        updates: &[(String, bool, Option<String>)],
+    ) -> AppResult<()> {
+        let conn = self.conn();
+        let now = now_iso();
+        let tx = conn.unchecked_transaction()?;
+        for (routine_id, enabled, next_run) in updates {
+            match next_run {
+                Some(next) => {
+                    tx.execute(
+                        "UPDATE bot_routines SET enabled=?1, next_run_at=?2, updated_at=?3 WHERE id=?4",
+                        params![*enabled as i64, next, now, routine_id],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "UPDATE bot_routines SET enabled=?1, updated_at=?2 WHERE id=?3",
+                        params![*enabled as i64, now, routine_id],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_bot_routine_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        next_run_at: Option<&str>,
+    ) -> AppResult<BotRoutine> {
+        let conn = self.conn();
+        let changed = match next_run_at {
+            Some(next) => conn.execute(
+                "UPDATE bot_routines SET enabled=?1, next_run_at=?2, updated_at=?3 WHERE id=?4",
+                params![enabled as i64, next, now_iso(), id],
+            )?,
+            None => conn.execute(
+                "UPDATE bot_routines SET enabled=?1, updated_at=?2 WHERE id=?3",
+                params![enabled as i64, now_iso(), id],
+            )?,
+        };
+        if changed == 0 {
+            return Err(AppError::msg("日程不存在"));
+        }
+        conn.query_row(
+            "SELECT id,bot_id,name,prompt,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM bot_routines WHERE id=?1",
+            params![id],
+            Self::bot_routine_from_row,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn due_bot_routines(&self, now: &str) -> AppResult<Vec<(Bot, BotRoutine)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT b.id,b.name,b.title,b.icon,b.color,b.persona,b.workspace_id,b.abilities,b.enabled,b.created_at,b.updated_at,b.models,b.default_model,
+                    r.id,r.bot_id,r.name,r.prompt,r.schedule_kind,r.schedule_value,r.timezone,r.expires_at,r.enabled,r.next_run_at,r.last_run_at,r.last_status,r.created_at,r.updated_at
+             FROM bot_routines r JOIN bots b ON r.bot_id = b.id
+             WHERE b.enabled=1 AND r.enabled=1 AND r.next_run_at<=?1 AND (r.expires_at IS NULL OR r.expires_at>=?1)
+             ORDER BY r.next_run_at ASC",
+        )?;
+        let rows = stmt.query_map(params![now], |row| {
+            let bot = Self::bot_from_row(row)?;
+            let routine = BotRoutine {
+                id: row.get(13)?,
+                bot_id: row.get(14)?,
+                name: row.get(15)?,
+                prompt: row.get(16)?,
+                schedule_kind: row.get(17)?,
+                schedule_value: row.get(18)?,
+                timezone: row.get(19)?,
+                expires_at: row.get(20)?,
+                enabled: row.get::<_, i64>(21)? != 0,
+                next_run_at: row.get(22)?,
+                last_run_at: row.get(23)?,
+                last_status: row.get(24)?,
+                created_at: row.get(25)?,
+                updated_at: row.get(26)?,
+            };
+            Ok((bot, routine))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn mark_bot_routine_run(&self, id: &str, next: &str, status: &str) -> AppResult<()> {
+        self.conn().execute(
+            "UPDATE bot_routines SET last_run_at=?1,next_run_at=?2,last_status=?3,updated_at=?1 WHERE id=?4",
             params![now_iso(), next, status, id],
         )?;
         Ok(())
     }
 
-    pub fn set_automation_status(&self, id: &str, status: &str) -> AppResult<()> {
+    pub fn set_bot_routine_status(&self, id: &str, status: &str) -> AppResult<()> {
         self.conn().execute(
-            "UPDATE automations SET last_run_at=?1,last_status=?2,updated_at=?1 WHERE id=?3",
+            "UPDATE bot_routines SET last_run_at=?1,last_status=?2,updated_at=?1 WHERE id=?3",
             params![now_iso(), status, id],
         )?;
         Ok(())
     }
 
-    pub fn set_automation_enabled(
-        &self,
-        id: &str,
-        enabled: bool,
-        next_run_at: Option<&str>,
-    ) -> AppResult<Automation> {
-        let conn = self.conn();
-        let changed = match next_run_at {
-            Some(next) => conn.execute(
-                "UPDATE automations SET enabled=?1,next_run_at=?2,updated_at=?3 WHERE id=?4",
-                params![enabled as i64, next, now_iso(), id],
-            )?,
-            None => conn.execute(
-                "UPDATE automations SET enabled=?1,updated_at=?2 WHERE id=?3",
-                params![enabled as i64, now_iso(), id],
-            )?,
-        };
-        if changed == 0 {
-            return Err(AppError::msg("自动化不存在"));
-        }
-        conn.query_row(
-            "SELECT id,name,prompt,workspace_id,schedule_kind,schedule_value,timezone,expires_at,enabled,next_run_at,last_run_at,last_status,created_at,updated_at FROM automations WHERE id=?1",
-            params![id],
-            Self::automation_from_row,
-        )
-        .map_err(Into::into)
-    }
-
     // ---------- sessions ----------
 
     pub fn create_session(&self, title: &str, workspace_id: Option<&str>) -> AppResult<Session> {
+        self.insert_session(title, workspace_id, None, None)
+    }
+
+    pub fn create_bot_session(
+        &self,
+        title: &str,
+        workspace_id: Option<&str>,
+        bot_id: &str,
+        routine_id: Option<&str>,
+    ) -> AppResult<Session> {
+        self.insert_session(title, workspace_id, Some(bot_id), routine_id)
+    }
+
+    fn insert_session(
+        &self,
+        title: &str,
+        workspace_id: Option<&str>,
+        bot_id: Option<&str>,
+        routine_id: Option<&str>,
+    ) -> AppResult<Session> {
         let now = now_iso();
         let session = Session {
             id: new_id(),
@@ -1102,16 +1556,22 @@ impl Db {
             worktree_branch: None,
             worktree_base: None,
             worktree_source: None,
+            bot_id: bot_id.map(str::to_string),
+            routine_id: routine_id.map(str::to_string),
+            model_provider_id: None,
+            model_id: None,
             created_at: now.clone(),
             updated_at: now,
         };
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO sessions(id, title, workspace_id, pinned, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO sessions(id, title, workspace_id, bot_id, routine_id, pinned, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 session.id,
                 session.title,
                 session.workspace_id,
+                session.bot_id,
+                session.routine_id,
                 session.pinned as i64,
                 session.created_at,
                 session.updated_at
@@ -1132,8 +1592,12 @@ impl Db {
             worktree_branch: row.get(7)?,
             worktree_base: row.get(8)?,
             worktree_source: row.get(9)?,
-            created_at: row.get(10)?,
-            updated_at: row.get(11)?,
+            bot_id: row.get(10)?,
+            routine_id: row.get(11)?,
+            model_provider_id: row.get(12)?,
+            model_id: row.get(13)?,
+            created_at: row.get(14)?,
+            updated_at: row.get(15)?,
         })
     }
 
@@ -1141,7 +1605,7 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, title, workspace_id, pinned, context_summary, context_cutoff_seq,
-                    worktree_path, worktree_branch, worktree_base, worktree_source, created_at, updated_at
+                    worktree_path, worktree_branch, worktree_base, worktree_source, bot_id, routine_id, model_provider_id, model_id, created_at, updated_at
              FROM sessions
              ORDER BY pinned DESC, updated_at DESC, created_at DESC",
         )?;
@@ -1158,12 +1622,80 @@ impl Db {
         Ok(conn
             .query_row(
                 "SELECT id, title, workspace_id, pinned, context_summary, context_cutoff_seq,
-                        worktree_path, worktree_branch, worktree_base, worktree_source, created_at, updated_at
+                        worktree_path, worktree_branch, worktree_base, worktree_source, bot_id, routine_id, model_provider_id, model_id, created_at, updated_at
                  FROM sessions WHERE id = ?1",
                 params![id],
                 Self::session_from_row,
             )
             .optional()?)
+    }
+
+    pub fn list_bot_sessions(&self, bot_id: &str, limit: u32) -> AppResult<Vec<Session>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, workspace_id, pinned, context_summary, context_cutoff_seq,
+                    worktree_path, worktree_branch, worktree_base, worktree_source, bot_id, routine_id, model_provider_id, model_id, created_at, updated_at
+             FROM sessions WHERE bot_id = ?1
+             ORDER BY created_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![bot_id, limit], Self::session_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn latest_bot_chat_session(&self, bot_id: &str) -> AppResult<Option<Session>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, title, workspace_id, pinned, context_summary, context_cutoff_seq,
+                        worktree_path, worktree_branch, worktree_base, worktree_source, bot_id, routine_id, model_provider_id, model_id, created_at, updated_at
+                 FROM sessions WHERE bot_id = ?1 AND routine_id IS NULL
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![bot_id],
+                Self::session_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn has_running_bot_task(&self, bot_id: &str) -> AppResult<bool> {
+        let conn = self.conn();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM tasks t JOIN sessions s ON t.session_id = s.id
+                 WHERE s.bot_id = ?1 AND t.status IN (?2, ?3) LIMIT 1",
+                params![bot_id, TASK_RUNNING, TASK_WAITING_APPROVAL],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn latest_assistant_text(&self, session_id: &str) -> AppResult<Option<String>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT content FROM messages WHERE session_id = ?1 AND role = 'assistant' AND TRIM(content) != '' ORDER BY seq DESC LIMIT 1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_session_model(
+        &self,
+        id: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> AppResult<Session> {
+        let changed = self.conn().execute(
+            "UPDATE sessions SET model_provider_id = ?1, model_id = ?2, updated_at = ?3 WHERE id = ?4",
+            params![provider_id, model_id, now_iso(), id],
+        )?;
+        if changed == 0 {
+            return Err(AppError::msg("会话不存在"));
+        }
+        self.get_session(id)?
+            .ok_or_else(|| AppError::msg("会话不存在"))
     }
 
     pub fn set_session_worktree(
@@ -2566,6 +3098,143 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_bot_input(workspace_id: Option<&str>) -> BotInput {
+        BotInput {
+            id: None,
+            name: "小图".to_string(),
+            title: "视觉设计师".to_string(),
+            icon: Some("palette".to_string()),
+            color: Some("#d9589a".to_string()),
+            persona: "把想法变成海报".to_string(),
+            workspace_id: workspace_id.map(str::to_string),
+            abilities: BotAbilities {
+                image: true,
+                web: true,
+                skills: vec!["skill-a".to_string()],
+                ..Default::default()
+            },
+            models: vec![ModelRef {
+                provider_id: "provider-1".to_string(),
+                model_id: "model-a".to_string(),
+            }],
+            default_model: Some(ModelRef {
+                provider_id: "provider-1".to_string(),
+                model_id: "model-a".to_string(),
+            }),
+            enabled: true,
+            routines: vec![BotRoutineInput {
+                id: None,
+                name: "每日海报".to_string(),
+                prompt: "生成 3 张海报".to_string(),
+                schedule_kind: "daily".to_string(),
+                schedule_value: "09:00".to_string(),
+                timezone: "Asia/Shanghai".to_string(),
+                expires_at: None,
+                enabled: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn bots_and_routines_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        let input = sample_bot_input(Some("ws-1"));
+        let next = vec!["2026-12-25T01:00:00.000Z".to_string()];
+        let bot = db.save_bot(&input, &next).unwrap();
+        assert_eq!(bot.name, "小图");
+        assert_eq!(bot.icon, "palette");
+        assert!(bot.abilities.image && bot.abilities.web);
+        assert_eq!(bot.abilities.skills, vec!["skill-a"]);
+        assert_eq!(bot.models.len(), 1);
+        assert_eq!(
+            bot.default_model.as_ref().map(|model| model.model_id.as_str()),
+            Some("model-a")
+        );
+        let routines = db.list_bot_routines(&bot.id).unwrap();
+        assert_eq!(routines.len(), 1);
+        assert_eq!(routines[0].next_run_at, "2026-12-25T01:00:00.000Z");
+        assert_eq!(db.due_bot_routines("2026-12-24T00:00:00.000Z").unwrap().len(), 0);
+        let due = db.due_bot_routines("2026-12-26T00:00:00.000Z").unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0.id, bot.id);
+
+        let routine_id = routines[0].id.clone();
+        let sessions = db
+            .create_bot_session("小图 · 每日海报", Some("ws-1"), &bot.id, Some(&routine_id))
+            .unwrap();
+        assert_eq!(sessions.bot_id.as_deref(), Some(bot.id.as_str()));
+        assert_eq!(db.list_bot_sessions(&bot.id, 10).unwrap().len(), 1);
+        assert!(db.latest_bot_chat_session(&bot.id).unwrap().is_none());
+        db.create_bot_session("小图 · 对话", Some("ws-1"), &bot.id, None)
+            .unwrap();
+        assert!(db.latest_bot_chat_session(&bot.id).unwrap().is_some());
+
+        // Editing with the routine kept preserves it; removing it deletes the row.
+        let mut edit = sample_bot_input(Some("ws-1"));
+        edit.id = Some(bot.id.clone());
+        edit.routines[0].id = Some(routine_id.clone());
+        let updated = db.save_bot(&edit, &next).unwrap();
+        assert_eq!(updated.title, "视觉设计师");
+        assert_eq!(db.list_bot_routines(&bot.id).unwrap().len(), 1);
+
+        edit.routines.clear();
+        db.save_bot(&edit, &[]).unwrap();
+        assert!(db.list_bot_routines(&bot.id).unwrap().is_empty());
+
+        assert!(db.set_bot_routine_enabled(&routine_id, false, None).is_err());
+        db.delete_bot(&bot.id).unwrap();
+        assert!(db.get_bot(&bot.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_automations_migrate_into_bots() {
+        let dir = std::env::temp_dir().join(format!("openwork-db-migrate-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("openwork.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE automations (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    workspace_id TEXT,
+                    schedule_kind TEXT NOT NULL,
+                    schedule_value TEXT NOT NULL,
+                    timezone TEXT NOT NULL,
+                    expires_at TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    next_run_at TEXT NOT NULL,
+                    last_run_at TEXT,
+                    last_status TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO automations VALUES(
+                    'a1','每日简报','整理行业新闻',NULL,'daily','09:00','Asia/Shanghai',NULL,0,
+                    '2026-12-25T01:00:00.000Z',NULL,NULL,'2026-12-20T00:00:00.000Z','2026-12-20T00:00:00.000Z'
+                );",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let bots = db.list_bots().unwrap();
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].name, "每日简报");
+        assert!(!bots[0].enabled);
+        let routines = db.list_bot_routines(&bots[0].id).unwrap();
+        assert_eq!(routines.len(), 1);
+        assert_eq!(routines[0].name, "定时任务");
+        assert_eq!(routines[0].prompt, "整理行业新闻");
+        assert_eq!(routines[0].schedule_value, "09:00");
+        assert_eq!(routines[0].next_run_at, "2026-12-25T01:00:00.000Z");
+
+        // Reopening does not migrate twice.
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(reopened.list_bots().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn session_message_and_search_roundtrip() {

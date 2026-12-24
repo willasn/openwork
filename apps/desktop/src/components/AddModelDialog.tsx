@@ -19,11 +19,14 @@ import {
   DEFAULT_THINKING_EFFORT,
   THINKING_EFFORT_OPTIONS,
   allThinkingEfforts,
+  contextWindowTokens,
   defaultModelConfig,
   resolveModelConfig,
 } from "../lib/modelConfig";
 import type {
   ApiType,
+  CatalogModel,
+  CatalogProvider,
   ModelCapability,
   ModelConfig,
   ModelProvider,
@@ -55,38 +58,86 @@ const API_TYPES: { value: ApiType; label: string; placeholder: string; hint: str
   },
 ];
 
-type ProviderPreset = "custom" | "deepseek" | "opencode_go";
-
-const PROVIDER_PRESETS: { value: ProviderPreset; label: string }[] = [
-  { value: "custom", label: "自定义模型" },
-  { value: "deepseek", label: "DeepSeek" },
-  { value: "opencode_go", label: "OpenCodeGo" },
-];
-
-const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
-const OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
+const CUSTOM_PROVIDER_ID = "custom";
+const CUSTOM_PROVIDER_LABEL = "自定义模型";
 const FETCH_DEBOUNCE_MS = 500;
 
-function presetForBaseUrl(value?: string): ProviderPreset {
-  const url = (value ?? "").trim();
-  if (url === OPENCODE_GO_BASE_URL) return "opencode_go";
-  try {
-    if (new URL(url).hostname === "api.deepseek.com") return "deepseek";
-  } catch {
-    // Not a valid URL, fall back to custom.
-  }
-  return "custom";
+// Google 的原生接口不在 models.dev 的兼容协议目录里，单独保留一个入口。
+const EXTRA_PROVIDERS: CatalogProvider[] = [
+  {
+    id: "google-gemini",
+    name: "Google Gemini",
+    apiType: "chat_completions",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    models: [],
+  },
+];
+
+const PROVIDER_ALIASES: Record<string, string> = {
+  openai: "chatgpt gpt",
+  anthropic: "claude",
+  xai: "grok",
+  "google-gemini": "谷歌 gemini",
+  openrouter: "模型路由",
+  deepseek: "深度求索",
+  moonshotai: "kimi 月之暗面",
+  "moonshotai-cn": "kimi 月之暗面",
+  "kimi-code-plan-cn": "kimi 会员 月之暗面",
+  "kimi-code-plan-global": "kimi 会员 月之暗面",
+  zhipuai: "智谱 glm",
+  "zhipuai-coding-plan": "智谱 glm",
+  zai: "智谱 glm",
+  "zai-coding-plan": "智谱 glm",
+  minimax: "海螺",
+  "minimax-cn": "海螺",
+  "minimax-coding-plan": "海螺",
+  "minimax-cn-coding-plan": "海螺",
+  volcengine: "火山方舟 豆包 字节",
+  "volcengine-coding-plan": "火山方舟 豆包 字节",
+  "alibaba-cn": "阿里云百炼 通义千问",
+  alibaba: "阿里云百炼 通义千问",
+  "alibaba-coding-plan-cn": "阿里云百炼 通义千问",
+  "alibaba-token-plan-cn": "阿里云百炼 通义千问",
+  "alibaba-coding-plan": "阿里云百炼 通义千问",
+  "alibaba-token-plan": "阿里云百炼 通义千问",
+  "tencent-coding-plan": "腾讯云",
+  "tencent-token-plan": "腾讯云",
+  "tencent-token-plan-intl": "腾讯云",
+  siliconflow: "硅基流动",
+  "siliconflow-cn": "硅基流动",
+  stepfun: "阶跃星辰",
+  "stepfun-step-plan": "阶跃星辰",
+  xiaomi: "小米 mimo",
+  "xiaomi-token-plan-cn": "小米 mimo",
+  opencode: "opencode",
+  "opencode-go": "opencode go",
+};
+
+function normalizeUrl(value?: string): string {
+  return (value ?? "").trim().replace(/\/+$/, "");
 }
 
-function presetModelConfig(preset: ProviderPreset): ModelConfig {
+function catalogModelConfig(model: CatalogModel): ModelConfig {
   const config = defaultModelConfig();
-  if (preset === "deepseek") {
-    return {
-      ...config,
-      capabilities: ["thinking"],
-      thinkingEfforts: allThinkingEfforts(),
-      thinkingEffort: DEFAULT_THINKING_EFFORT,
-    };
+  if (model.vision) config.capabilities.push("vision");
+  if (model.reasoning) {
+    config.capabilities.push("thinking");
+    const efforts = THINKING_EFFORT_OPTIONS.map((option) => option.value).filter((value) =>
+      model.efforts.includes(value),
+    );
+    config.thinkingEfforts = efforts.length > 0 ? efforts : allThinkingEfforts();
+    config.thinkingEffort = config.thinkingEfforts.includes(DEFAULT_THINKING_EFFORT)
+      ? DEFAULT_THINKING_EFFORT
+      : config.thinkingEfforts.includes("high")
+        ? "high"
+        : config.thinkingEfforts[0];
+  }
+  const windows = CONTEXT_WINDOW_OPTIONS.filter(
+    (option) => contextWindowTokens(option) <= model.context,
+  );
+  if (windows.length > 0) {
+    config.contextWindows = [...windows];
+    config.defaultContextWindow = windows[0];
   }
   return config;
 }
@@ -113,9 +164,12 @@ export function AddModelDialog({
   const saveModelProvider = useAppStore((state) => state.saveModelProvider);
   const isEdit = Boolean(provider);
   const initialModels = provider?.modelIds ?? [];
-  const initialPreset: ProviderPreset = presetForBaseUrl(provider?.baseUrl);
 
-  const [preset, setPreset] = useState<ProviderPreset>(initialPreset);
+  const [catalog, setCatalog] = useState<CatalogProvider[]>([]);
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
+  const [providerId, setProviderId] = useState(CUSTOM_PROVIDER_ID);
+  const [providerPickerOpen, setProviderPickerOpen] = useState(false);
+  const [providerFilter, setProviderFilter] = useState("");
   const [apiType, setApiType] = useState<ApiType>(provider?.apiType ?? "chat_completions");
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "");
   const [apiKey, setApiKey] = useState("");
@@ -140,7 +194,7 @@ export function AddModelDialog({
   const [modelConfigs, setModelConfigs] = useState<Record<string, ModelConfig>>(() => {
     const configs: Record<string, ModelConfig> = {};
     for (const modelId of initialModels) {
-      configs[modelId] = resolveModelConfig(provider?.modelConfigs[modelId]);
+      configs[modelId] = resolveModelConfig(provider?.modelConfigs[modelId], provider?.baseUrl);
     }
     return configs;
   });
@@ -150,8 +204,55 @@ export function AddModelDialog({
   const pickerPanelRef = useRef<HTMLDivElement>(null);
   const manualIdsRef = useRef<string[]>([...initialModels]);
   const requestRef = useRef(0);
+  const providerPickerRef = useRef<HTMLDivElement>(null);
+  const initialMatchRef = useRef(false);
+
+  const catalogProvider = useMemo(
+    () => catalog.find((item) => item.id === providerId),
+    [catalog, providerId],
+  );
+  const usingCatalog =
+    Boolean(catalogProvider) &&
+    normalizeUrl(baseUrl) === normalizeUrl(catalogProvider?.baseUrl) &&
+    apiType === catalogProvider?.apiType;
 
   const apiMeta = API_TYPES.find((item) => item.value === apiType) ?? API_TYPES[0];
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getModelCatalog()
+      .then((list) => {
+        if (!cancelled) {
+          setCatalog(
+            [...list, ...EXTRA_PROVIDERS].sort((a, b) => a.name.localeCompare(b.name, "en")),
+          );
+        }
+      })
+      .catch(() => {
+        // Catalog is optional; the dialog still works as a custom endpoint.
+      })
+      .finally(() => {
+        if (!cancelled) setCatalogLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!catalogLoaded || initialMatchRef.current) return;
+    initialMatchRef.current = true;
+    const target = normalizeUrl(provider?.baseUrl);
+    if (!target) return;
+    const matched = catalog.find((item) => normalizeUrl(item.baseUrl) === target);
+    if (!matched) return;
+    setProviderId(matched.id);
+    const catalogIds = new Set(matched.models.map((model) => model.id));
+    const manual = initialModels.filter((modelId) => !catalogIds.has(modelId));
+    manualIdsRef.current = manual;
+    setManualIds(manual);
+  }, [catalogLoaded, catalog, provider?.baseUrl, initialModels]);
 
   const loadModels = useCallback(
     async (url: string, type: ApiType, key: string) => {
@@ -188,6 +289,13 @@ export function AddModelDialog({
     const url = baseUrl.trim();
     requestRef.current += 1;
     setPickerOpen(false);
+    if (!catalogLoaded) return;
+    if (usingCatalog) {
+      setFetched([]);
+      setFetchError(null);
+      setFetchStatus("idle");
+      return;
+    }
     if (!isValidHttpUrl(url)) {
       setFetched([]);
       setFetchError(null);
@@ -200,11 +308,15 @@ export function AddModelDialog({
       void loadModels(url, apiType, apiKey.trim());
     }, FETCH_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [baseUrl, apiType, apiKey, loadModels]);
+  }, [baseUrl, apiType, apiKey, usingCatalog, catalogLoaded, loadModels]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (providerPickerOpen) {
+        setProviderPickerOpen(false);
+        return;
+      }
       if (pickerOpen) {
         setPickerOpen(false);
         return;
@@ -213,7 +325,7 @@ export function AddModelDialog({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, saving, pickerOpen]);
+  }, [onClose, saving, pickerOpen, providerPickerOpen]);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -225,27 +337,72 @@ export function AddModelDialog({
     return () => document.removeEventListener("mousedown", onMouseDown);
   }, [pickerOpen]);
 
-  const visibleFetched = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    if (!q) return fetched;
-    return fetched.filter((id) => id.toLowerCase().includes(q));
-  }, [fetched, filter]);
+  useEffect(() => {
+    if (!providerPickerOpen) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (!providerPickerRef.current?.contains(event.target as Node)) {
+        setProviderPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [providerPickerOpen]);
 
-  const selectedFetched = useMemo(
-    () => fetched.filter((id) => selected.includes(id)),
-    [fetched, selected],
+  const visibleProviders = useMemo(() => {
+    const q = providerFilter.trim().toLowerCase();
+    if (!q) return catalog;
+    return catalog.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q) ||
+        item.baseUrl.toLowerCase().includes(q) ||
+        (PROVIDER_ALIASES[item.id] ?? "").includes(q),
+    );
+  }, [catalog, providerFilter]);
+  const showCustomOption =
+    !providerFilter.trim() || CUSTOM_PROVIDER_LABEL.includes(providerFilter.trim());
+
+  const availableModels = useMemo(() => {
+    if (usingCatalog && catalogProvider) {
+      return catalogProvider.models.map((model) => ({ id: model.id, name: model.name }));
+    }
+    return fetched.map((id) => ({ id, name: id }));
+  }, [usingCatalog, catalogProvider, fetched]);
+
+  const modelStatus = usingCatalog
+    ? availableModels.length > 0
+      ? "done"
+      : "empty"
+    : fetchStatus;
+
+  const visibleModels = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return availableModels;
+    return availableModels.filter(
+      (model) =>
+        model.id.toLowerCase().includes(q) || model.name.toLowerCase().includes(q),
+    );
+  }, [availableModels, filter]);
+
+  const selectedAvailable = useMemo(
+    () => availableModels.filter((model) => selected.includes(model.id)),
+    [availableModels, selected],
   );
 
   const pickerLabel =
-    selectedFetched.length === 0
+    selectedAvailable.length === 0
       ? "选择 Model ID"
-      : selectedFetched.length === 1
-        ? selectedFetched[0]
-        : `${selectedFetched[0]} 等 ${selectedFetched.length} 个`;
+      : selectedAvailable.length === 1
+        ? selectedAvailable[0].id
+        : `${selectedAvailable[0].id} 等 ${selectedAvailable.length} 个`;
 
-  const changePreset = (next: ProviderPreset) => {
-    if (next === preset) return;
-    setPreset(next);
+  const selectedProviderLabel = catalogProvider?.name ?? CUSTOM_PROVIDER_LABEL;
+
+  const changeProvider = (nextId: string) => {
+    if (nextId === providerId) return;
+    setProviderId(nextId);
+    setProviderPickerOpen(false);
+    setProviderFilter("");
     setFormError(null);
     setFilter("");
     setPickerOpen(false);
@@ -258,15 +415,29 @@ export function AddModelDialog({
     setManualIds([]);
     setDisplayNames({});
     setModelConfigs({});
-    if (next === "deepseek") {
-      setApiType("chat_completions");
-      setBaseUrl(DEEPSEEK_BASE_URL);
-    } else if (next === "opencode_go") {
-      setApiType("chat_completions");
-      setBaseUrl(OPENCODE_GO_BASE_URL);
+    const next = catalog.find((item) => item.id === nextId);
+    if (next) {
+      setApiType(next.apiType);
+      setBaseUrl(next.baseUrl);
     } else {
       setBaseUrl("");
     }
+  };
+
+  const modelConfigFor = (modelId: string): ModelConfig => {
+    const model =
+      usingCatalog && catalogProvider
+        ? catalogProvider.models.find((item) => item.id === modelId)
+        : undefined;
+    return model ? catalogModelConfig(model) : defaultModelConfig();
+  };
+
+  const modelDisplayNameFor = (modelId: string): string => {
+    const model =
+      usingCatalog && catalogProvider
+        ? catalogProvider.models.find((item) => item.id === modelId)
+        : undefined;
+    return model?.name ?? modelId;
   };
 
   const toggleModel = (modelId: string) => {
@@ -275,9 +446,12 @@ export function AddModelDialog({
       prev.includes(modelId) ? prev.filter((item) => item !== modelId) : [...prev, modelId],
     );
     if (!selected.includes(modelId)) {
-      setDisplayNames((prev) => ({ ...prev, [modelId]: prev[modelId] ?? modelId }));
+      setDisplayNames((prev) => ({
+        ...prev,
+        [modelId]: prev[modelId] ?? modelDisplayNameFor(modelId),
+      }));
       setModelConfigs((prev) =>
-        prev[modelId] ? prev : { ...prev, [modelId]: presetModelConfig(preset) },
+        prev[modelId] ? prev : { ...prev, [modelId]: modelConfigFor(modelId) },
       );
     }
   };
@@ -294,7 +468,7 @@ export function AddModelDialog({
     setSelected((prev) => (prev.includes(value) ? prev : [...prev, value]));
     setDisplayNames((prev) => ({ ...prev, [value]: prev[value] ?? value }));
     setModelConfigs((prev) =>
-      prev[value] ? prev : { ...prev, [value]: presetModelConfig(preset) },
+      prev[value] ? prev : { ...prev, [value]: modelConfigFor(value) },
     );
     setManualInput("");
     manualRef.current?.focus();
@@ -402,7 +576,7 @@ export function AddModelDialog({
       return;
     }
     const modelIds = [...selected];
-    if (selectedFetched.length === 0) {
+    if (selectedAvailable.length === 0) {
       const pending = manualInput.trim();
       if (pending && !modelIds.includes(pending)) modelIds.push(pending);
     }
@@ -415,11 +589,13 @@ export function AddModelDialog({
     for (const modelId of modelIds) {
       const name = (displayNames[modelId] ?? modelId).trim();
       if (name && name !== modelId) modelNames[modelId] = name;
-      modelConfigsForSave[modelId] = resolveModelConfig(modelConfigs[modelId]);
+      modelConfigsForSave[modelId] = resolveModelConfig(modelConfigs[modelId], url);
     }
-    const presetLabel =
-      PROVIDER_PRESETS.find((item) => item.value === preset)?.label ?? "自定义模型";
-    const name = isEdit && provider && preset === initialPreset ? provider.name : presetLabel;
+    const keepExistingName =
+      isEdit && provider && url === normalizeUrl(provider.baseUrl);
+    const name = keepExistingName
+      ? provider.name
+      : (catalogProvider?.name ?? CUSTOM_PROVIDER_LABEL);
     setFormError(null);
     setSaving(true);
     try {
@@ -429,6 +605,7 @@ export function AddModelDialog({
         apiKey: apiKey.trim() || undefined,
         modelIds,
         providerId: provider?.id,
+        modelConfigs: modelConfigsForSave,
       });
       await saveModelProvider({
         id: provider?.id,
@@ -492,12 +669,92 @@ export function AddModelDialog({
                 >
                   供应商
                 </label>
-                <Select
-                  id="add-model-provider"
-                  value={preset}
-                  options={PROVIDER_PRESETS}
-                  onChange={changePreset}
-                />
+                <div ref={providerPickerRef} className="relative">
+                  <button
+                    id="add-model-provider"
+                    type="button"
+                    role="combobox"
+                    aria-label="供应商"
+                    aria-haspopup="listbox"
+                    aria-expanded={providerPickerOpen}
+                    onClick={() => setProviderPickerOpen((prev) => !prev)}
+                    className={cn(
+                      "flex h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3.5 text-left outline-none transition focus-visible:border-brand/40 focus-visible:ring-4 focus-visible:ring-brand/8",
+                      providerPickerOpen && "border-brand/40 ring-4 ring-brand/8",
+                    )}
+                  >
+                    <span className="min-w-0 truncate text-[13px] text-ink">
+                      {selectedProviderLabel}
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        "size-4 shrink-0 text-muted transition-transform duration-150",
+                        providerPickerOpen && "rotate-180",
+                      )}
+                      strokeWidth={1.9}
+                    />
+                  </button>
+
+                  {providerPickerOpen && (
+                    <div className="mt-2 rounded-xl border border-line/80 bg-surface p-1.5">
+                      <div className="relative mb-1.5">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint" />
+                        <input
+                          autoFocus
+                          value={providerFilter}
+                          onChange={(event) => setProviderFilter(event.target.value)}
+                          placeholder="搜索供应商…"
+                          aria-label="搜索供应商"
+                          className="h-9 w-full rounded-xl border border-line bg-panel/50 pl-8 pr-3 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:bg-surface focus:ring-4 focus:ring-brand/8"
+                        />
+                      </div>
+                      <div
+                        role="listbox"
+                        aria-label="供应商列表"
+                        className="scroll-thin max-h-[240px] space-y-0.5 overflow-y-auto p-0.5"
+                      >
+                        {showCustomOption && (
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={providerId === CUSTOM_PROVIDER_ID}
+                            onClick={() => changeProvider(CUSTOM_PROVIDER_ID)}
+                            className={cn(
+                              "flex w-full items-center rounded-lg px-2.5 py-2 text-left text-[13px] transition",
+                              providerId === CUSTOM_PROVIDER_ID
+                                ? "bg-brand-soft/70 font-medium text-brand"
+                                : "text-ink hover:bg-canvas/80",
+                            )}
+                          >
+                            {CUSTOM_PROVIDER_LABEL}
+                          </button>
+                        )}
+                        {visibleProviders.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            role="option"
+                            aria-selected={providerId === item.id}
+                            onClick={() => changeProvider(item.id)}
+                            className={cn(
+                              "flex w-full items-center rounded-lg px-2.5 py-2 text-left text-[13px] transition",
+                              providerId === item.id
+                                ? "bg-brand-soft/70 font-medium text-brand"
+                                : "text-ink hover:bg-canvas/80",
+                            )}
+                          >
+                            <span className="min-w-0 truncate">{item.name}</span>
+                          </button>
+                        ))}
+                        {!showCustomOption && visibleProviders.length === 0 && (
+                          <div className="px-2 py-3 text-center text-[12px] text-faint">
+                            没有匹配的供应商
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div>
@@ -531,7 +788,9 @@ export function AddModelDialog({
                   autoCapitalize="off"
                   className={`${INPUT_CLASS} px-3.5 font-mono text-[12.5px]`}
                 />
-                <p className="mt-1.5 text-[11.5px] leading-[1.6] text-muted">{apiMeta.hint}</p>
+                <p className="mt-1.5 text-[11.5px] leading-[1.6] text-muted">
+                  {apiMeta.hint}
+                </p>
               </div>
 
               <div>
@@ -579,16 +838,16 @@ export function AddModelDialog({
                   <span className="text-[13px] font-semibold text-ink">可用 Model ID</span>
                 </div>
 
-                {fetchStatus === "idle" ? (
+                {modelStatus === "idle" ? (
                   <div className="rounded-xl border border-line/80 bg-panel/60 px-3.5 py-3 text-[12px] text-muted">
                     填写接口地址后自动获取可用模型
                   </div>
-                ) : fetchStatus === "loading" ? (
+                ) : modelStatus === "loading" ? (
                   <div className="flex items-center gap-2 rounded-xl border border-line/80 bg-panel/60 px-3.5 py-3 text-[12.5px] text-muted">
                     <Loader2 className="size-4 animate-spin" strokeWidth={2} />
                     正在获取模型列表…
                   </div>
-                ) : fetchError ? (
+                ) : modelStatus === "error" && fetchError ? (
                   <div className="rounded-xl border border-amber/20 bg-amber-soft/60 px-3.5 py-3">
                     <div className="text-[12px] leading-[1.6] text-ink-soft">
                       无法自动获取模型列表：{fetchError}
@@ -605,9 +864,9 @@ export function AddModelDialog({
                       <span className="text-[11px] text-muted">也可以手动填写下方 Model ID</span>
                     </div>
                   </div>
-                ) : fetched.length === 0 ? (
+                ) : availableModels.length === 0 ? (
                   <div className="rounded-xl border border-line/80 bg-panel/60 px-3.5 py-3 text-[12px] text-muted">
-                    该服务没有返回可用模型，请在下方手动添加 Model ID。
+                    暂无可用模型，请在下方手动添加 Model ID。
                   </div>
                 ) : (
                   <div ref={pickerRef}>
@@ -624,7 +883,7 @@ export function AddModelDialog({
                       <span
                         className={cn(
                           "min-w-0 truncate",
-                          selectedFetched.length === 0
+                          selectedAvailable.length === 0
                             ? "text-[13px] text-muted"
                             : "font-mono text-[12.5px] text-ink",
                         )}
@@ -645,7 +904,7 @@ export function AddModelDialog({
                         ref={pickerPanelRef}
                         className="mt-2 rounded-xl border border-line/80 bg-surface p-1.5"
                       >
-                        {fetched.length > 6 && (
+                        {availableModels.length > 6 && (
                           <div className="relative mb-1.5">
                             <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-faint" />
                             <input
@@ -658,16 +917,16 @@ export function AddModelDialog({
                           </div>
                         )}
                         <div className="scroll-thin max-h-[200px] space-y-1 overflow-y-auto p-0.5">
-                          {visibleFetched.length === 0 ? (
+                          {visibleModels.length === 0 ? (
                             <div className="px-2 py-3 text-center text-[12px] text-faint">
                               没有匹配的 Model ID
                             </div>
                           ) : (
-                            visibleFetched.map((modelId) => {
-                              const checked = selected.includes(modelId);
+                            visibleModels.map((model) => {
+                              const checked = selected.includes(model.id);
                               return (
                                 <label
-                                  key={modelId}
+                                  key={model.id}
                                   className={cn(
                                     "flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 transition",
                                     checked ? "bg-brand-soft/70" : "hover:bg-canvas/80",
@@ -676,12 +935,17 @@ export function AddModelDialog({
                                   <input
                                     type="checkbox"
                                     checked={checked}
-                                    onChange={() => toggleModel(modelId)}
+                                    onChange={() => toggleModel(model.id)}
                                     className="size-3.5 shrink-0 accent-brand"
                                   />
                                   <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-ink">
-                                    {modelId}
+                                    {model.id}
                                   </span>
+                                  {model.name !== model.id && (
+                                    <span className="max-w-[45%] shrink-0 truncate text-[11.5px] text-muted">
+                                      {model.name}
+                                    </span>
+                                  )}
                                 </label>
                               );
                             })
@@ -702,7 +966,7 @@ export function AddModelDialog({
                 )}
               </div>
 
-              {selectedFetched.length === 0 && (
+              {selectedAvailable.length === 0 && (
                 <div>
                   <div className="mb-2 flex items-center justify-between gap-2">
                     <label
@@ -757,7 +1021,7 @@ export function AddModelDialog({
                   </div>
                   <div className="space-y-2">
                     {selected.map((modelId) => {
-                      const config = resolveModelConfig(modelConfigs[modelId]);
+                      const config = resolveModelConfig(modelConfigs[modelId], baseUrl);
                       const thinkingEnabled = config.capabilities.includes("thinking");
                       return (
                         <div

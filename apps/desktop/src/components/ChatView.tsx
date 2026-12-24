@@ -7,7 +7,7 @@ import {
   splitMessageMode,
   type MessageMode,
 } from "../lib/messageMode";
-import { contextWindowTokens, resolveModelConfig } from "../lib/modelConfig";
+import { contextWindowTokens, modelDisplayName, resolveModelConfig } from "../lib/modelConfig";
 import { cn, errorMessage, estimateTextTokens, isTaskActive } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { Composer } from "./Composer";
@@ -15,6 +15,7 @@ import { ExportMenu } from "./ExportMenu";
 import { MessageList } from "./Messages";
 import { TodoList } from "./TodoList";
 import { PanelIcon } from "./PanelIcon";
+import { WorkspaceIcon } from "./WorkspaceIcon";
 import { WorkspaceOpenMenu } from "./WorkspaceOpenMenu";
 
 const HOME_TITLE = "Create with Openwork";
@@ -158,6 +159,11 @@ export function ChatView() {
   }, [messageHighlight, setMessageHighlight]);
 
   const activeSession = sessions.find((session) => session.id === activeSessionId) ?? null;
+  const bots = useAppStore((state) => state.bots);
+  const openBotsView = useAppStore((state) => state.openBotsView);
+  const activeBot = activeSession?.botId
+    ? (bots.find((item) => item.bot.id === activeSession.botId)?.bot ?? null)
+    : null;
   const storedStreaming = activeSessionId ? streamingMap[activeSessionId] : undefined;
   const latestTask = tasks.length > 0 ? tasks[tasks.length - 1] : null;
   const running = tasks.some((task) => isTaskActive(task));
@@ -169,13 +175,41 @@ export function ChatView() {
   const contextWorkspace =
     workspaces.find((workspace) => workspace.id === contextWorkspaceId) ?? null;
 
-  const activeModelId = bootstrap?.settings.model ?? "";
-  const activeProviderId = bootstrap?.settings.activeProviderId ?? null;
-  const activeProvider =
-    modelProviders.find(
-      (provider) => provider.id === activeProviderId && provider.modelIds.includes(activeModelId),
-    ) ?? modelProviders.find((provider) => provider.modelIds.includes(activeModelId));
-  const activeModelConfig = resolveModelConfig(activeProvider?.modelConfigs?.[activeModelId]);
+  const sessionModelOverride =
+    activeSession?.modelProviderId && activeSession?.modelId
+      ? { providerId: activeSession.modelProviderId, modelId: activeSession.modelId }
+      : null;
+  const boundSessionModel =
+    sessionModelOverride &&
+    activeBot?.models.some(
+      (model) =>
+        model.providerId === sessionModelOverride.providerId &&
+        model.modelId === sessionModelOverride.modelId,
+    )
+      ? sessionModelOverride
+      : null;
+  const boundModel = activeBot
+    ? (boundSessionModel ?? activeBot.defaultModel ?? null)
+    : null;
+  const activeModelId = boundModel?.modelId ?? bootstrap?.settings.model ?? "";
+  const activeProviderId = boundModel?.providerId ?? bootstrap?.settings.activeProviderId ?? null;
+  const activeProvider = boundModel
+    ? modelProviders.find(
+        (provider) =>
+          provider.id === boundModel.providerId && provider.modelIds.includes(boundModel.modelId),
+      )
+    : (modelProviders.find(
+        (provider) => provider.id === activeProviderId && provider.modelIds.includes(activeModelId),
+      ) ?? modelProviders.find((provider) => provider.modelIds.includes(activeModelId)));
+  const activeModelName = boundModel
+    ? activeProvider
+      ? modelDisplayName(activeProvider, boundModel.modelId)
+      : boundModel.modelId
+    : bootstrap?.settings.modelDisplayName || bootstrap?.settings.model || "";
+  const activeModelConfig = resolveModelConfig(
+    activeProvider?.modelConfigs?.[activeModelId],
+    activeProvider?.baseUrl,
+  );
   const contextWindowLabel = activeModelConfig.defaultContextWindow;
   const contextLimitTokens = contextWindowTokens(contextWindowLabel);
   const contextCutoffSeq = activeSession?.contextCutoffSeq ?? 0;
@@ -221,7 +255,12 @@ export function ChatView() {
       ? (latestTask.error ?? "任务未完成")
       : null;
   const showEmpty =
-    !loadingSession && !sending && visibleMessages.length === 0 && !streamingVisible && !failedError;
+    !loadingSession &&
+    !sending &&
+    visibleMessages.length === 0 &&
+    !streamingVisible &&
+    !failedError &&
+    !activeSession?.botId;
 
   useEffect(() => {
     setInput("");
@@ -438,10 +477,9 @@ export function ChatView() {
                 sending={sending}
                 running={running}
                 waitingApproval={waitingApproval}
-                modelName={
-                  bootstrap?.settings.modelDisplayName || bootstrap?.settings.model || ""
-                }
+                modelName={activeModelName}
                 session={activeSession}
+                bot={activeBot}
                 workspace={contextWorkspace}
                 workspaces={workspaces}
                 workspaceSelectable={isDraft}
@@ -478,6 +516,23 @@ export function ChatView() {
         className="relative z-20 flex h-10 shrink-0 items-center justify-between gap-4 px-5"
       >
         <div className="flex min-w-0 flex-1 items-center gap-3">
+          {activeBot && (
+            <button
+              type="button"
+              onClick={() => openBotsView(activeBot.id)}
+              aria-label="回到机器人"
+              title="回到机器人"
+              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface px-2 py-1 text-[11.5px] font-medium text-ink-soft transition hover:bg-canvas hover:text-ink"
+            >
+              <WorkspaceIcon
+                icon={activeBot.icon}
+                color={activeBot.color}
+                className="size-3.5"
+                strokeWidth={1.9}
+              />
+              <span className="max-w-[110px] truncate">{activeBot.name}</span>
+            </button>
+          )}
           <TitleEditor session={activeSession} />
         </div>
 
@@ -554,8 +609,9 @@ export function ChatView() {
           sending={sending}
           running={running}
           waitingApproval={waitingApproval}
-          modelName={bootstrap?.settings.modelDisplayName || bootstrap?.settings.model || ""}
+          modelName={activeModelName}
           session={activeSession}
+          bot={activeBot}
           workspace={contextWorkspace}
           workspaces={workspaces}
           workspaceSelectable={isDraft}

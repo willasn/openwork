@@ -62,6 +62,7 @@
 - [x] 工作区文件面板（人工侧）：点击侧栏「当前工作区」打开弹窗，懒加载文件树（跳过 `.git` / `node_modules` / 符号链接）、文本文件编辑器（行号、Tab 缩进、⌘S 保存、未保存切换/关闭确认）、新建文本文件、二进制/超限文件提示并用系统程序打开；路径同样限制在工作区内。
 - [x] 变更审阅：点击输入框上方「N 个文件已修改」或任务下方「查看修改」打开审阅弹窗，左侧文件列表、右侧逐行 diff（行号与增删高亮），支持按 hunk「回退」或整文件「还原」，新建与删除文件同样适用。
 - [x] 后台驻留：关闭主窗口改为隐藏窗口，应用与定时任务继续运行；macOS 仅保留 Dock 图标（点 Dock 恢复窗口，不显示顶部菜单栏图标），Windows/Linux 保留系统托盘（左键或菜单「显示主窗口」恢复，菜单「退出 OpenWork」真正退出）。
+- [x] 模型服务余额：侧栏左下角设置图标旁显示当前模型服务额度，随当前使用的服务商自动切换；支持 DeepSeek、Kimi、硅基流动、阶跃星辰、OpenRouter、OpenCode Go 订阅额度（已用百分比），以及 New API / Sub2API / OpenAI Billing 兼容中转站，不限额度显示「不限」；弹层列出全部已配置服务并支持手动刷新，任务完成后自动刷新；不支持的服务商显示占位。
 - [~] 未做：自动更新。
 
 ### 6. 验证与测试
@@ -92,11 +93,11 @@
 - [x] Release 打包复测：新增依赖后 `OpenWork.app` **10.81 MiB**（仍在 8–20 MB 目标内）；冷启动未复测。
 
 ### 8. 规则与记忆
-- [x] 每个工作区绑定单一规则类型（`rule_provider`，默认 OpenWork），只加载所选方言的规则，互不混载；切换类型不改动磁盘文件。
+- [x] 每个工作区可多选规则类型（默认 OpenWork，可同时加载多种方言，互不重复加载同一文件）；切换类型不改动磁盘文件，规则类型与 AGENTS 开关在工作区新建/编辑弹窗中设置，AGENTS.md 默认启用并在不存在时置灰。
 - [x] 兼容适配器：OpenWork `.openwork/rules`、Trae `.trae/rules`（`alwaysApply`/`globs`/`description`）、Qoder `.qoder/rules`（`trigger: always_on/glob/model_decision/manual`、`glob`/`paths`、`alwaysApply`）、OpenCode `.opencode/rules` + `AGENTS.md` + `opencode.json(c).instructions` 本地路径、CodeBuddy `.codebuddy/rules/project-rules/*.mdc`、Claude Code（`.claude/rules` / `CLAUDE.md`）、DSH `.dsh/rules`；根目录 `AGENTS.md` 保持通用基线。
 - [x] 四种触发方式：始终生效注入固定前缀；glob 规则在任务触及匹配文件（工具读写/@提及）后动态追加且每条只注入一次；模型决策规则在提示中列索引并由 `rule_read` 按需读取；手动规则通过输入框 `#规则名`（带自动补全）触发。单文件截断 6k、始终生效合计 12k。
 - [x] 记忆：用户级 `app_data/memory/USER.md` 与项目级 `<root>/.openwork/MEMORY.md`（上限 8KB），`memory` 工具支持 read/append/replace（写入落审计），`## 摘要`（或前 1500 字）注入系统提示，完整内容按需读取。
-- [x] 设置新增「规则与记忆」分区：规则类型下拉与已检测方言提示、规则列表（来源/触发徽标、启停、编辑原文、新建、删除、打开目录）、用户/项目记忆卡片（编辑、启停）。
+- [x] 设置新增「规则与记忆」分区：规则仅管理全局规则（应用数据目录，无条件对所有项目生效，先于项目规则加载且不替换项目规则；启停、编辑、新建、删除、打开目录），项目规则由各项目文件夹自行维护；用户/项目记忆卡片（编辑、启停）。
 - [x] 测试：规则解析/触发映射/glob/方言隔离/OpenCode instructions/激活与禁用、记忆读写与上限、Agent 端到端（仅加载所选方言、记忆工具与摘要注入、glob 与手动规则激活）；Rust 测试 104 项全部通过。
 
 ### 9. 独立 Git 工作树

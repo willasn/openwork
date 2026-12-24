@@ -12,6 +12,11 @@ use crate::models::{GitSyncConfig, GitSyncInput, GitSyncResult};
 const SYNC_DIR: &str = "openwork";
 static SYNC_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// 开发模式（tauri dev / cargo run）启动时跳过首次同步，定时与改动触发的自动同步保持生效。
+pub fn is_dev_build() -> bool {
+    cfg!(dev)
+}
+
 pub fn next_sync_generation() -> u64 {
     SYNC_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
 }
@@ -542,20 +547,34 @@ pub async fn fetch_remote_snapshot(config: &GitSyncConfig) -> AppResult<RemoteSn
     let sync_root = dir.join(SYNC_DIR);
     let mut files = Vec::new();
     if sync_root.is_dir() {
-        for name in ["models.json", "mcp.json", "skills.json"] {
+        for name in SYNC_CONFIG_FILES {
             let path = sync_root.join(name);
             if path.is_file() {
                 files.push((name.to_string(), std::fs::read(&path)?));
             }
         }
         files.extend(collect_skill_files(&sync_root.join("skills"))?);
+        files.extend(collect_rule_files(&sync_root.join("rules"))?);
     }
     Ok(RemoteSnapshot { commit, files })
 }
 
-pub fn apply_skill_files(skills_root: &Path, files: &[(String, Vec<u8>)]) -> AppResult<()> {
-    std::fs::create_dir_all(skills_root)?;
-    if let Ok(entries) = std::fs::read_dir(skills_root) {
+pub const SYNC_CONFIG_FILES: [&str; 6] = [
+    "models.json",
+    "mcp.json",
+    "skills.json",
+    "rules.json",
+    "memo.json",
+    "bots.json",
+];
+
+fn apply_prefixed_dir(
+    target_root: &Path,
+    files: &[(String, Vec<u8>)],
+    prefix: &str,
+) -> AppResult<()> {
+    std::fs::create_dir_all(target_root)?;
+    if let Ok(entries) = std::fs::read_dir(target_root) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with('.') {
@@ -570,10 +589,10 @@ pub fn apply_skill_files(skills_root: &Path, files: &[(String, Vec<u8>)]) -> App
         }
     }
     for (relative, bytes) in files {
-        let Some(rest) = relative.strip_prefix("skills/") else {
+        let Some(rest) = relative.strip_prefix(prefix) else {
             continue;
         };
-        let mut path = skills_root.to_path_buf();
+        let mut path = target_root.to_path_buf();
         let mut valid = true;
         for component in Path::new(rest).components() {
             match component {
@@ -595,17 +614,41 @@ pub fn apply_skill_files(skills_root: &Path, files: &[(String, Vec<u8>)]) -> App
     Ok(())
 }
 
-pub fn collect_skill_files(skills_root: &Path) -> AppResult<Vec<(String, Vec<u8>)>> {
+pub fn apply_skill_files(skills_root: &Path, files: &[(String, Vec<u8>)]) -> AppResult<()> {
+    apply_prefixed_dir(skills_root, files, "skills/")
+}
+
+pub fn apply_rule_files(rules_root: &Path, files: &[(String, Vec<u8>)]) -> AppResult<()> {
+    apply_prefixed_dir(rules_root, files, "rules/")
+}
+
+fn collect_prefixed_files(
+    root: &Path,
+    prefix: &str,
+) -> AppResult<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
-    if !skills_root.is_dir() {
+    if !root.is_dir() {
         return Ok(out);
     }
-    collect_dir(skills_root, skills_root, &mut out)?;
+    collect_dir(root, root, prefix, &mut out)?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
 
-fn collect_dir(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> AppResult<()> {
+pub fn collect_skill_files(skills_root: &Path) -> AppResult<Vec<(String, Vec<u8>)>> {
+    collect_prefixed_files(skills_root, "skills")
+}
+
+pub fn collect_rule_files(rules_root: &Path) -> AppResult<Vec<(String, Vec<u8>)>> {
+    collect_prefixed_files(rules_root, "rules")
+}
+
+fn collect_dir(
+    root: &Path,
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> AppResult<()> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?
         .filter_map(|entry| entry.ok())
         .collect();
@@ -621,7 +664,7 @@ fn collect_dir(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> App
         }
         let path = entry.path();
         if file_type.is_dir() {
-            collect_dir(root, &path, out)?;
+            collect_dir(root, &path, prefix, out)?;
         } else if file_type.is_file() {
             let rel = path.strip_prefix(root).unwrap_or(&path);
             let rel = rel
@@ -629,7 +672,7 @@ fn collect_dir(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> App
                 .map(|part| part.as_os_str().to_string_lossy().to_string())
                 .collect::<Vec<_>>()
                 .join("/");
-            out.push((format!("skills/{rel}"), std::fs::read(&path)?));
+            out.push((format!("{prefix}/{rel}"), std::fs::read(&path)?));
         }
     }
     Ok(())

@@ -42,6 +42,7 @@ pub fn kind_for(name: &str) -> String {
         "docx" => "docx",
         "xlsx" | "xls" | "xlsm" | "ods" => "xlsx",
         "pptx" => "pptx",
+        "mp4" | "webm" | "mov" | "m4v" => "video",
         _ => "unsupported",
     };
     kind.to_string()
@@ -170,6 +171,13 @@ fn xlsx_preview(bytes: &[u8]) -> Result<(Vec<PreviewSheet>, bool), String> {
 pub fn build(path: &Path, name: &str) -> Result<PreviewContent, String> {
     let kind = kind_for(name);
     match kind.as_str() {
+        "video" => Ok(PreviewContent {
+            kind,
+            text: None,
+            data_url: None,
+            sheets: None,
+            truncated: false,
+        }),
         "image" => {
             let ext = extension_of(name);
             let mime = image_mime(&ext)

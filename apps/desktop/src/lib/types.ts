@@ -11,6 +11,10 @@ export interface Session {
   worktreeBranch?: string | null;
   worktreeBase?: string | null;
   worktreeSource?: string | null;
+  botId?: string | null;
+  routineId?: string | null;
+  modelProviderId?: string | null;
+  modelId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -22,7 +26,8 @@ export interface Workspace {
   icon: string;
   color: string;
   pinned?: boolean;
-  ruleProvider?: string;
+  ruleProviders?: string[];
+  includeAgents?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -31,6 +36,13 @@ export interface RuleProviderInfo {
   id: string;
   label: string;
   directory: string;
+  custom?: boolean;
+}
+
+export interface SaveRuleProviderInput {
+  id?: string | null;
+  name: string;
+  path: string;
 }
 
 export interface RuleBrief {
@@ -99,12 +111,55 @@ export interface WorktreeRemoval {
   keptBranch: string | null;
 }
 
-export interface Automation {
+export interface BotAbilities {
+  image: boolean;
+  video: boolean;
+  web: boolean;
+  browser: boolean;
+  computer: boolean;
+  skills: string[];
+  connectors: string[];
+}
+
+export const EMPTY_BOT_ABILITIES: BotAbilities = {
+  image: false,
+  video: false,
+  web: false,
+  browser: false,
+  computer: false,
+  skills: [],
+  connectors: [],
+};
+
+export type ScheduleKind = "once" | "daily" | "weekly" | "interval";
+
+export interface ModelRef {
+  providerId: string;
+  modelId: string;
+}
+
+export interface Bot {
   id: string;
   name: string;
-  prompt: string;
+  title: string;
+  icon: string;
+  color: string;
+  persona: string;
   workspaceId: string | null;
-  scheduleKind: "once" | "daily" | "weekly" | "interval";
+  abilities: BotAbilities;
+  models: ModelRef[];
+  defaultModel: ModelRef | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BotRoutine {
+  id: string;
+  botId: string;
+  name: string;
+  prompt: string;
+  scheduleKind: ScheduleKind;
   scheduleValue: string;
   timezone: string;
   expiresAt: string | null;
@@ -116,16 +171,54 @@ export interface Automation {
   updatedAt: string;
 }
 
-export interface AutomationInput {
+export interface BotRoutineInput {
   id?: string;
   name: string;
   prompt: string;
-  workspaceId: string | null;
-  scheduleKind: "once" | "daily" | "weekly" | "interval";
+  scheduleKind: ScheduleKind;
   scheduleValue: string;
   timezone: string;
   expiresAt: string | null;
   enabled: boolean;
+}
+
+export interface BotInput {
+  id?: string;
+  name: string;
+  title: string;
+  icon?: string;
+  color?: string;
+  persona: string;
+  workspaceId: string | null;
+  abilities: BotAbilities;
+  models: ModelRef[];
+  defaultModel: ModelRef | null;
+  enabled: boolean;
+  routines: BotRoutineInput[];
+}
+
+export interface BotView {
+  bot: Bot;
+  routines: BotRoutine[];
+  running: boolean;
+}
+
+export interface BotRun {
+  sessionId: string;
+  routineId: string | null;
+  title: string;
+  kind: "routine" | "chat" | string;
+  status: "running" | "completed" | "failed" | "cancelled" | "interrupted" | "pending" | string;
+  error?: string | null;
+  summary: string;
+  createdAt: string;
+  durationMs?: number | null;
+  artifacts: Artifact[];
+}
+
+export interface BotDetail extends BotView {
+  runs: BotRun[];
+  memory: string;
 }
 
 export interface CreateWorkspaceInput {
@@ -133,6 +226,8 @@ export interface CreateWorkspaceInput {
   folders: string[];
   icon?: string;
   color?: string;
+  ruleProviders?: string[];
+  includeAgents?: boolean;
 }
 
 export interface UpdateWorkspaceInput extends CreateWorkspaceInput {
@@ -373,6 +468,12 @@ export interface GitAutoSyncEvent {
 
 export type ConfigFileName = "models" | "mcp" | "skills";
 
+export interface MemoItem {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
 export interface ConfigFilesView {
   models: string;
   mcp: string;
@@ -438,6 +539,18 @@ export type ApiType = "chat_completions" | "responses" | "anthropic_messages";
 
 export type ModelCapability = "vision" | "thinking";
 
+export type ModelKind = "chat" | "image" | "video";
+
+export type ImageProtocol =
+  | "openai_images"
+  | "google_images"
+  | "ark_images"
+  | "dashscope_images";
+
+export type VideoProtocol = "ark_videos" | "dashscope_videos";
+
+export type GenerationProtocol = ImageProtocol | VideoProtocol;
+
 export type ThinkingEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface ModelConfig {
@@ -446,6 +559,8 @@ export interface ModelConfig {
   capabilities: ModelCapability[];
   thinkingEfforts: ThinkingEffort[];
   thinkingEffort: ThinkingEffort | "";
+  kind: ModelKind;
+  protocol: GenerationProtocol | "";
 }
 
 export interface ModelProvider {
@@ -459,6 +574,20 @@ export interface ModelProvider {
   modelNames: Record<string, string>;
   modelConfigs: Record<string, ModelConfig>;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProviderBalance {
+  providerId: string;
+  providerName: string;
+  vendor: string;
+  label: string;
+  status: "ok" | "unsupported" | "missing_key" | "error" | string;
+  currency?: string | null;
+  balance?: number | null;
+  unlimited?: boolean;
+  detail?: string | null;
+  error?: string | null;
   updatedAt: string;
 }
 
@@ -487,6 +616,58 @@ export interface VerifyModelProviderInput {
   apiKey?: string;
   modelIds: string[];
   providerId?: string;
+  modelConfigs?: Record<string, ModelConfig>;
+}
+
+export interface MediaProvider {
+  id: string;
+  name: string;
+  kind: "image" | "video";
+  protocol: GenerationProtocol;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyHint?: string | null;
+  modelIds: string[];
+  modelNames: Record<string, string>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MediaProviderInput {
+  id?: string;
+  name: string;
+  kind: "image" | "video";
+  protocol: GenerationProtocol;
+  baseUrl: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  modelIds: string[];
+  modelNames?: Record<string, string>;
+}
+
+export interface VerifyMediaProviderInput {
+  kind: "image" | "video";
+  protocol: GenerationProtocol;
+  baseUrl: string;
+  apiKey?: string;
+  providerId?: string;
+}
+
+export interface CatalogModel {
+  id: string;
+  name: string;
+  vision: boolean;
+  reasoning: boolean;
+  context: number;
+  efforts: ThinkingEffort[];
+}
+
+export interface CatalogProvider {
+  id: string;
+  name: string;
+  apiType: ApiType;
+  baseUrl: string;
+  models: CatalogModel[];
 }
 
 export type ThemeMode = "light" | "dark" | "system";
@@ -513,6 +694,10 @@ export interface PublicSettings {
   webSearchApiKeyHints: Partial<Record<WebSearchProviderId, string>>;
   computerControlEnabled: boolean;
   configured: boolean;
+  activeImageProviderId?: string | null;
+  activeImageModelId?: string | null;
+  activeVideoProviderId?: string | null;
+  activeVideoModelId?: string | null;
 }
 
 export interface Bootstrap {

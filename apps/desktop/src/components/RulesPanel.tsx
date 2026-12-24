@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   BookOpen,
   Brain,
   FilePlus2,
   FolderOpen,
+  Layers,
   Loader2,
   Pencil,
   RefreshCw,
@@ -67,6 +68,12 @@ interface MemoryEditorState {
   content: string;
 }
 
+interface ProviderEditorState {
+  id?: string | null;
+  name: string;
+  path: string;
+}
+
 function Toggle({
   checked,
   label,
@@ -100,18 +107,21 @@ function Toggle({
 
 export function RulesPanel() {
   const bootstrap = useAppStore((state) => state.bootstrap);
+  const configRevision = useAppStore((state) => state.configRevision);
   const setManualRules = useAppStore((state) => state.setManualRules);
   const showToast = useAppStore((state) => state.showToast);
   const workspaceId = bootstrap?.activeWorkspaceId ?? null;
-  const workspace = bootstrap?.workspaces.find((item) => item.id === workspaceId) ?? null;
 
   const [rulesState, setRulesState] = useState<RulesState | null>(null);
+  const [globalRules, setGlobalRules] = useState<RuleView[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [editor, setEditor] = useState<RuleEditorState | null>(null);
   const [memoryEditor, setMemoryEditor] = useState<MemoryEditorState | null>(null);
+  const [providerEditor, setProviderEditor] = useState<ProviderEditorState | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deletingProviderId, setDeletingProviderId] = useState<string | null>(null);
 
   const applyState = useCallback(
     (next: RulesState) => {
@@ -125,7 +135,12 @@ export function RulesPanel() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      applyState(await api.getRulesState(workspaceId));
+      const [state, rules] = await Promise.all([
+        api.getRulesState(workspaceId),
+        api.listGlobalRules(),
+      ]);
+      applyState(state);
+      setGlobalRules(rules);
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -135,10 +150,10 @@ export function RulesPanel() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, configRevision]);
 
   useEffect(() => {
-    if (!editor && !memoryEditor) return;
+    if (!editor && !memoryEditor && !providerEditor) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -146,38 +161,15 @@ export function RulesPanel() {
       if (saving) return;
       if (editor) setEditor(null);
       if (memoryEditor) setMemoryEditor(null);
+      if (providerEditor) setProviderEditor(null);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [editor, memoryEditor, saving]);
-
-  const provider = rulesState?.provider ?? "openwork";
-  const providerInfo = useMemo(
-    () => rulesState?.providers.find((item) => item.id === provider) ?? null,
-    [rulesState, provider],
-  );
-  const detectedLabels = useMemo(() => {
-    if (!rulesState) return [];
-    return rulesState.providers
-      .filter((item) => rulesState.detected.includes(item.id))
-      .map((item) => item.label);
-  }, [rulesState]);
-
-  const changeProvider = async (next: string) => {
-    if (!workspaceId || next === provider) return;
-    setLoading(true);
-    try {
-      applyState(await api.setRuleProvider(workspaceId, next));
-    } catch (caught) {
-      showToast(errorMessage(caught), "error");
-    } finally {
-      setLoading(false);
-    }
-  };
+  }, [editor, memoryEditor, providerEditor, saving]);
 
   const toggleRule = async (rule: RuleView, enabled: boolean) => {
     try {
-      applyState(await api.setRuleEnabled(workspaceId, rule.id, enabled));
+      setGlobalRules(await api.setGlobalRuleEnabled(rule.id, enabled));
     } catch (caught) {
       showToast(errorMessage(caught), "error");
     }
@@ -186,7 +178,7 @@ export function RulesPanel() {
   const removeRule = async (rule: RuleView) => {
     setSaving(true);
     try {
-      applyState(await api.deleteRule(workspaceId, rule.id));
+      setGlobalRules(await api.deleteGlobalRule(rule.id));
       setDeletingId(null);
     } catch (caught) {
       showToast(errorMessage(caught), "error");
@@ -200,7 +192,7 @@ export function RulesPanel() {
       mode: "create",
       name: "",
       trigger: "always",
-      content: defaultRuleTemplate(provider, "always"),
+      content: defaultRuleTemplate("openwork", "always"),
     });
   };
 
@@ -224,16 +216,57 @@ export function RulesPanel() {
     try {
       const next =
         editor.mode === "create"
-          ? await api.saveRule(workspaceId, {
+          ? await api.saveGlobalRule({
               name: editor.name.trim(),
               content: editor.content,
             })
-          : await api.saveRule(workspaceId, {
+          : await api.saveGlobalRule({
               id: editor.ruleId ?? null,
               content: editor.content,
             });
-      applyState(next);
+      setGlobalRules(next);
       setEditor(null);
+    } catch (caught) {
+      showToast(errorMessage(caught), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const saveProvider = async () => {
+    if (!providerEditor) return;
+    const name = providerEditor.name.trim();
+    const path = providerEditor.path.trim();
+    if (!name) {
+      showToast("请输入规则类型名称", "error");
+      return;
+    }
+    if (!path) {
+      showToast("请输入规则目录或文件路径", "error");
+      return;
+    }
+    setSaving(true);
+    try {
+      const next = await api.saveRuleProvider({
+        id: providerEditor.id ?? null,
+        name,
+        path,
+      });
+      setRulesState((prev) => (prev ? { ...prev, providers: next } : prev));
+      setProviderEditor(null);
+    } catch (caught) {
+      showToast(errorMessage(caught), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeProvider = async (id: string) => {
+    setSaving(true);
+    try {
+      const next = await api.deleteRuleProvider(id);
+      setRulesState((prev) => (prev ? { ...prev, providers: next } : prev));
+      setDeletingProviderId(null);
     } catch (caught) {
       showToast(errorMessage(caught), "error");
     } finally {
@@ -280,9 +313,6 @@ export function RulesPanel() {
       <div className="mb-2.5 flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
           <h3 className="text-[13px] font-semibold text-ink">规则</h3>
-          {workspace && (
-            <span className="truncate text-[11.5px] text-muted">{workspace.name}</span>
-          )}
         </div>
         <div className="flex items-center gap-1.5">
           <button
@@ -310,10 +340,9 @@ export function RulesPanel() {
             type="button"
             onClick={() => {
               api
-                .openRulesDir(workspaceId)
+                .openGlobalRulesDir()
                 .catch((caught) => showToast(errorMessage(caught), "error"));
             }}
-            disabled={!workspaceId}
             className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas disabled:cursor-default disabled:opacity-50"
           >
             <FolderOpen className="size-3.5" strokeWidth={1.8} />
@@ -322,58 +351,33 @@ export function RulesPanel() {
         </div>
       </div>
 
+      <p className="mb-2.5 text-[11.5px] leading-[1.65] text-muted">
+        全局规则无条件生效，先于项目规则加载，不替换项目规则。
+      </p>
+
       {error && (
         <div className="mb-2.5 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-600">
           {error}
         </div>
       )}
 
-      <div className="mb-3 rounded-2xl border border-line bg-surface px-4 py-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0">
-            <div className="text-[12.5px] font-medium text-ink">规则类型</div>
-            <div className="mt-0.5 font-mono text-[11px] text-muted">
-              {providerInfo?.directory ?? ".openwork/rules"}
-            </div>
-          </div>
-          <select
-            aria-label="规则类型"
-            value={provider}
-            disabled={!workspaceId || loading}
-            onChange={(event) => void changeProvider(event.target.value)}
-            className="h-9 min-w-[168px] rounded-lg border border-line bg-surface px-2.5 text-[12.5px] text-ink outline-none transition focus:border-brand/40 focus:ring-4 focus:ring-brand/8 disabled:cursor-default disabled:opacity-55"
-          >
-            {(rulesState?.providers ?? []).map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-        </div>
-        {detectedLabels.length > 0 && (
-          <div className="mt-2 text-[11.5px] text-muted">
-            检测到：{detectedLabels.join(" / ")}
-          </div>
-        )}
-      </div>
-
-      {rulesState && rulesState.rules.length === 0 ? (
+      {rulesState && globalRules.length === 0 ? (
         <div className="overflow-hidden rounded-2xl border border-line bg-surface">
           <div className="flex items-center gap-3 px-4 py-4">
             <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas text-muted">
               <BookOpen className="size-3.5" strokeWidth={1.8} />
             </span>
             <div className="min-w-0">
-              <div className="text-[12.5px] font-medium text-ink">还没有规则</div>
+              <div className="text-[12.5px] font-medium text-ink">还没有全局规则</div>
               <div className="mt-0.5 text-[11.5px] text-muted">
-                新建规则，或把规则文件放入 {providerInfo?.directory ?? ".openwork/rules"}。
+                新建规则，或把规则文件放入全局规则目录。
               </div>
             </div>
           </div>
         </div>
       ) : (
         <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
-          {(rulesState?.rules ?? []).map((rule) => (
+          {globalRules.map((rule) => (
             <div key={rule.id} className="px-4 py-3.5">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
@@ -399,7 +403,7 @@ export function RulesPanel() {
                     </div>
                   )}
                   <div className="mt-1 truncate font-mono text-[11px] text-faint" title={rule.path}>
-                    {rule.scope === "global" ? "用户级" : rule.rootLabel}
+                    {rule.scope === "global" ? "全局" : rule.rootLabel}
                     {rule.scope === "global" ? " · " : " / "}
                     {rule.relPath}
                     {rule.globs.length > 0 ? ` · ${rule.globs.join(", ")}` : ""}
@@ -454,6 +458,95 @@ export function RulesPanel() {
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      <div className="mb-2.5 mt-6 flex items-center justify-between gap-3">
+        <h3 className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
+          <Layers className="size-3.5 text-muted" strokeWidth={1.8} />
+          规则类型
+        </h3>
+        <button
+          type="button"
+          onClick={() => setProviderEditor({ name: "", path: "" })}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+        >
+          <FilePlus2 className="size-3.5" strokeWidth={1.9} />
+          新建规则类型
+        </button>
+      </div>
+      {rulesState && rulesState.providers.length > 0 ? (
+        <div className="divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
+          {rulesState.providers.map((item) => (
+            <div key={item.id} className="flex items-center gap-3 px-4 py-3">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="shrink-0 text-[12.5px] font-medium text-ink">
+                  {item.label}
+                </span>
+                <span className="shrink-0 rounded-full bg-canvas px-2 py-0.5 text-[10.5px] font-medium text-muted">
+                  {item.custom ? "自建" : "预设"}
+                </span>
+                <span
+                  className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-muted"
+                  title={item.directory}
+                >
+                  {item.directory}
+                </span>
+              </div>
+              {item.custom && (
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setProviderEditor({
+                        id: item.id,
+                        name: item.label,
+                        path: item.directory,
+                      })
+                    }
+                    aria-label={`编辑 ${item.label}`}
+                    title="编辑"
+                    className="rounded-lg p-1.5 text-muted transition hover:bg-canvas hover:text-ink"
+                  >
+                    <Pencil className="size-3.5" strokeWidth={1.8} />
+                  </button>
+                  {deletingProviderId === item.id ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void removeProvider(item.id)}
+                        className="rounded-lg bg-red-500 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-red-600 disabled:opacity-50"
+                      >
+                        删除
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeletingProviderId(null)}
+                        className="rounded-lg px-1.5 py-1 text-[11px] text-muted transition hover:bg-canvas hover:text-ink"
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setDeletingProviderId(item.id)}
+                      aria-label={`删除 ${item.label}`}
+                      title="删除"
+                      className="rounded-lg p-1.5 text-muted transition hover:bg-canvas hover:text-red-500"
+                    >
+                      <Trash2 className="size-3.5" strokeWidth={1.8} />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="overflow-hidden rounded-2xl border border-line bg-surface">
+          <div className="px-4 py-3.5 text-[11.5px] text-muted">暂无规则类型</div>
         </div>
       )}
 
@@ -515,9 +608,7 @@ export function RulesPanel() {
               <div className="text-[13px] font-semibold text-ink">
                 {editor.mode === "create" ? "新建规则" : `编辑规则 ${editor.name}`}
               </div>
-              <span className="font-mono text-[11px] text-faint">
-                {providerInfo?.label ?? provider}
-              </span>
+              <span className="font-mono text-[11px] text-faint">OpenWork · 全局</span>
             </div>
             <div className="space-y-3 px-4 py-3.5">
               {editor.mode === "create" && (
@@ -539,7 +630,7 @@ export function RulesPanel() {
                       setEditor({
                         ...editor,
                         trigger,
-                        content: defaultRuleTemplate(provider, trigger),
+                        content: defaultRuleTemplate("openwork", trigger),
                       });
                     }}
                     className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] text-ink outline-none transition focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
@@ -562,8 +653,7 @@ export function RulesPanel() {
               />
               {editor.mode === "create" && (
                 <div className="font-mono text-[11px] text-faint">
-                  {providerInfo?.directory ?? ".openwork/rules"}/{editor.name.trim() || "name"}
-                  {provider === "codebuddy" ? ".mdc" : ".md"}
+                  全局规则 / {editor.name.trim() || "name"}.md
                 </div>
               )}
             </div>
@@ -580,6 +670,68 @@ export function RulesPanel() {
                 type="button"
                 disabled={saving}
                 onClick={() => void saveEditor()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 text-[12px] font-medium text-white transition hover:bg-brand-strong disabled:opacity-50"
+              >
+                {saving && <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />}
+                保存
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {providerEditor && (
+        <Modal onClose={() => !saving && setProviderEditor(null)}>
+          <div className="mx-auto w-full max-w-[520px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_28px_80px_-30px_rgba(15,23,42,0.55)]">
+            <div className="flex items-center justify-between border-b border-line px-4 py-3">
+              <div className="text-[13px] font-semibold text-ink">
+                {providerEditor.id ? "编辑规则类型" : "新建规则类型"}
+              </div>
+            </div>
+            <div className="space-y-3 px-4 py-3.5">
+              <input
+                value={providerEditor.name}
+                autoFocus
+                aria-label="类型名称"
+                placeholder="类型名称，例如 Cursor"
+                onChange={(event) =>
+                  setProviderEditor({ ...providerEditor, name: event.target.value })
+                }
+                className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12.5px] text-ink outline-none transition placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+              />
+              <input
+                value={providerEditor.path}
+                aria-label="规则路径"
+                placeholder="规则目录或文件，例如 .cursor/rules"
+                spellCheck={false}
+                onChange={(event) =>
+                  setProviderEditor({ ...providerEditor, path: event.target.value })
+                }
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void saveProvider();
+                  }
+                }}
+                className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none transition placeholder:font-sans placeholder:text-faint focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+              />
+              <p className="text-[11.5px] leading-[1.6] text-muted">
+                路径相对于项目文件夹，保存后可在项目编辑和新建中选用。
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-line px-4 py-3">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setProviderEditor(null)}
+                className="rounded-lg px-3 py-1.5 text-[12px] font-medium text-muted transition hover:bg-canvas hover:text-ink disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void saveProvider()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 text-[12px] font-medium text-white transition hover:bg-brand-strong disabled:opacity-50"
               >
                 {saving && <Loader2 className="size-3.5 animate-spin" strokeWidth={2} />}

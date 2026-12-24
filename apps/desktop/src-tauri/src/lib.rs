@@ -1,12 +1,15 @@
 mod agent;
 mod attachments;
-mod automations;
+mod bots;
+mod balance;
 mod browser;
+mod catalog;
 mod commands;
 mod computer;
 mod config;
 mod db;
 mod error;
+mod generation;
 mod git_sync;
 mod llm;
 mod mcp;
@@ -117,6 +120,11 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
         .min_inner_size(1040.0, 680.0)
         .center();
 
+    // 调试构建常被 tauri dev 反复重启，避免每次创建窗口都把焦点从编辑器抢走
+    if cfg!(debug_assertions) {
+        builder = builder.focused(false);
+    }
+
     #[cfg(target_os = "windows")]
     {
         builder = builder.theme(preferred);
@@ -210,6 +218,9 @@ fn init_state(app: &tauri::AppHandle) -> AppResult<AppState> {
     std::fs::create_dir_all(&worktrees_root)?;
     let config = ConfigStore::open(&app_dir)?;
     config.migrate_from_db(&db)?;
+    if let Err(error) = config.migrate_media_providers() {
+        eprintln!("[openwork] failed to migrate media providers: {error}");
+    }
     let permissions = crate::permissions::PermissionStore::open(&app_dir)?;
     permissions.set_mode(crate::agent::approval_mode(&db).as_str())?;
 
@@ -275,7 +286,7 @@ fn init_state(app: &tauri::AppHandle) -> AppResult<AppState> {
         steers: Arc::new(Mutex::new(HashMap::new())),
         unattended: Arc::new(Mutex::new(std::collections::HashSet::new())),
         aborts: Arc::new(Mutex::new(HashMap::new())),
-        automation_runs: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        routine_runs: Arc::new(Mutex::new(std::collections::HashSet::new())),
         terminals: TerminalManager::default(),
         processes,
         permissions,
@@ -289,13 +300,16 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .register_uri_scheme_protocol("openwork-media", |ctx, request| {
+            crate::commands::media_protocol_response(ctx.app_handle(), request)
+        })
         .setup(move |app| {
             let state = init_state(app.handle())?;
             let scheduler_state = state.clone();
             app.manage(state);
             crate::notify::install(app.handle());
             commands::spawn_remote_check_loop(app.handle().clone(), scheduler_state.clone());
-            automations::spawn_scheduler(app.handle().clone(), scheduler_state);
+            bots::spawn_scheduler(app.handle().clone(), scheduler_state);
             if headless {
                 #[cfg(target_os = "macos")]
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -326,11 +340,15 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
-            commands::list_automations,
-            commands::save_automation,
-            commands::set_automation_enabled,
-            commands::run_automation_now,
-            commands::delete_automation,
+            commands::list_bots,
+            commands::get_bot_detail,
+            commands::save_bot,
+            commands::set_bot_enabled,
+            commands::set_bot_routine_enabled,
+            commands::run_bot_now,
+            commands::delete_bot,
+            commands::open_bot_chat,
+            commands::set_session_model,
             commands::list_sessions,
             commands::create_session,
             commands::open_session,
@@ -370,17 +388,32 @@ pub fn run() {
             commands::set_skill_enabled,
             commands::open_skills_dir,
             commands::import_skills,
+            commands::list_rule_providers,
+            commands::save_rule_provider,
+            commands::delete_rule_provider,
             commands::get_rules_state,
-            commands::set_rule_provider,
+            commands::has_agents_rule,
+            commands::list_global_rules,
+            commands::set_global_rule_enabled,
+            commands::save_global_rule,
+            commands::delete_global_rule,
+            commands::open_global_rules_dir,
             commands::set_rule_enabled,
             commands::save_rule,
             commands::delete_rule,
             commands::save_memory,
             commands::open_rules_dir,
+            commands::get_model_catalog,
             commands::list_model_providers,
+            commands::get_provider_balances,
             commands::save_model_provider,
             commands::delete_model_provider,
             commands::set_active_model,
+            commands::set_active_media_model,
+            commands::list_media_providers,
+            commands::save_media_provider,
+            commands::delete_media_provider,
+            commands::verify_media_provider,
             commands::fetch_provider_models,
             commands::verify_model_provider,
             commands::set_approval_mode,
@@ -388,6 +421,8 @@ pub fn run() {
             commands::set_git_auto_sync,
             commands::test_git_sync,
             commands::sync_git_config,
+            commands::get_memo_board,
+            commands::save_memo_board,
             commands::get_config_files,
             commands::save_config_file,
             commands::open_config_dir,

@@ -9,6 +9,7 @@ import {
   FileImage,
   FileSpreadsheet,
   FileText,
+  Film,
   FolderOpen,
   Loader2,
   PackageOpen,
@@ -30,6 +31,7 @@ function artifactIcon(name: string) {
   if (["xlsx", "xls", "xlsm", "ods", "csv", "tsv"].includes(ext)) return FileSpreadsheet;
   if (["pptx", "ppt"].includes(ext)) return Presentation;
   if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"].includes(ext)) return FileImage;
+  if (["mp4", "webm", "mov", "m4v"].includes(ext)) return Film;
   if (["md", "markdown", "txt", "log", "rst", "pdf", "docx", "doc"].includes(ext)) return FileText;
   if (["json", "js", "jsx", "ts", "tsx", "py", "rs", "go", "sh", "css", "html", "htm", "sql"].includes(ext)) return FileCode;
   return File;
@@ -462,6 +464,20 @@ export function ArtifactsPanel({ active }: { active: boolean }) {
                 alt={title}
                 className="max-w-full rounded-lg border border-line bg-surface shadow-sm"
               />
+            </div>
+          ) : preview.kind === "video" ? (
+            <div className="scroll-thin flex min-h-0 flex-1 items-center justify-center overflow-auto bg-canvas p-4">
+              {api.mediaUrl(preview.artifact.id) ? (
+                <video
+                  key={preview.artifact.id}
+                  controls
+                  preload="metadata"
+                  src={api.mediaUrl(preview.artifact.id)}
+                  className="max-h-full max-w-full rounded-lg border border-line bg-black shadow-sm"
+                />
+              ) : (
+                <p className="text-[12px] text-muted">当前环境不支持视频预览</p>
+              )}
             </div>
           ) : preview.kind === "xlsx" ? (
             <SheetsPreview preview={preview} />

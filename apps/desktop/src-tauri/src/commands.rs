@@ -197,13 +197,7 @@ fn public_settings(db: &Db, config: &ConfigStore) -> AppResult<PublicSettings> {
         .unwrap_or_default();
     let model_display_name = active_pair
         .as_ref()
-        .map(|(provider, model_id)| {
-            provider
-                .model_names
-                .get(model_id)
-                .cloned()
-                .unwrap_or_else(|| model_id.clone())
-        })
+        .map(|(provider, model_id)| provider.display_name_for(model_id))
         .unwrap_or_default();
     let api_key = active
         .as_ref()
@@ -212,6 +206,8 @@ fn public_settings(db: &Db, config: &ConfigStore) -> AppResult<PublicSettings> {
     let has_api_key = !api_key.trim().is_empty();
     let api_key_hint = api_key_hint(&api_key);
     let configured = active.is_some();
+    let image_pair = config.active_media_model(MODEL_KIND_IMAGE).ok().flatten();
+    let video_pair = config.active_media_model(MODEL_KIND_VIDEO).ok().flatten();
     Ok(PublicSettings {
         base_url,
         model,
@@ -231,6 +227,10 @@ fn public_settings(db: &Db, config: &ConfigStore) -> AppResult<PublicSettings> {
         web_search_api_key_hints: websearch::api_key_hints(db),
         computer_control_enabled: computer::enabled(db),
         configured,
+        active_image_provider_id: image_pair.as_ref().map(|(provider, _)| provider.id.clone()),
+        active_image_model_id: image_pair.map(|(_, model_id)| model_id),
+        active_video_provider_id: video_pair.as_ref().map(|(provider, _)| provider.id.clone()),
+        active_video_model_id: video_pair.map(|(_, model_id)| model_id),
     })
 }
 
@@ -302,10 +302,16 @@ fn resolve_rules_workspace(
 fn rules_registry_for(
     state: &AppState,
     roots: &[WorkspaceRoot],
-    provider: &str,
+    providers: &[String],
+    include_agents: bool,
 ) -> rules::RuleRegistry {
-    let provider = rules::normalize_provider(provider).unwrap_or("openwork");
-    rules::RuleRegistry::load(roots, &state.rules_root, provider, &state.config)
+    rules::RuleRegistry::load(
+        roots,
+        &state.rules_root,
+        providers,
+        include_agents,
+        &state.config,
+    )
 }
 
 fn manual_rules_for(state: &AppState, workspace_id: Option<&str>) -> Vec<RuleBrief> {
@@ -316,7 +322,13 @@ fn manual_rules_for(state: &AppState, workspace_id: Option<&str>) -> Vec<RuleBri
         return Vec::new();
     };
     let roots = build_workspace_roots(&workspace.folders);
-    rules_registry_for(state, &roots, &workspace.rule_provider).manual_briefs()
+    rules_registry_for(
+        state,
+        &roots,
+        &workspace.rule_providers,
+        workspace.include_agents,
+    )
+    .manual_briefs()
 }
 
 fn rules_state_for(state: &AppState, workspace_id: Option<&str>) -> AppResult<rules::RulesState> {
@@ -325,11 +337,20 @@ fn rules_state_for(state: &AppState, workspace_id: Option<&str>) -> AppResult<ru
         .as_ref()
         .map(|workspace| build_workspace_roots(&workspace.folders))
         .unwrap_or_default();
-    let provider = workspace
+    let providers = workspace
         .as_ref()
-        .map(|workspace| rules::normalize_provider(&workspace.rule_provider).unwrap_or("openwork").to_string())
+        .map(|workspace| workspace.rule_providers.clone())
+        .unwrap_or_else(|| vec!["openwork".to_string()]);
+    let include_agents = workspace
+        .as_ref()
+        .map(|workspace| workspace.include_agents)
+        .unwrap_or(true);
+    let provider = providers
+        .first()
+        .cloned()
         .unwrap_or_else(|| "openwork".to_string());
-    let registry = rules_registry_for(state, &roots, &provider);
+    let specs = rules::provider_infos(&state.config);
+    let registry = rules_registry_for(state, &roots, &providers, include_agents);
     let (user_enabled, project_enabled) = state.config.memory_enabled().unwrap_or((true, true));
     let mut memory = Vec::new();
     let user_path = rules::user_memory_path(&state.memory_root);
@@ -352,12 +373,62 @@ fn rules_state_for(state: &AppState, workspace_id: Option<&str>) -> AppResult<ru
     }
     Ok(rules::RulesState {
         provider,
-        providers: rules::provider_infos(),
-        detected: rules::detect_providers(&roots),
+        providers: specs.clone(),
+        detected: rules::detect_providers(&roots, &specs),
         rules: registry.views(),
         memory,
         manual_rules: registry.manual_briefs(),
     })
+}
+
+#[tauri::command]
+pub fn list_rule_providers(state: State<'_, AppState>) -> Vec<rules::ProviderInfo> {
+    rules::provider_infos(&state.config)
+}
+
+#[tauri::command]
+pub fn save_rule_provider(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: rules::SaveRuleProviderInput,
+) -> AppResult<Vec<rules::ProviderInfo>> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(AppError::msg("请输入规则类型名称"));
+    }
+    if name.chars().count() > 40 {
+        return Err(AppError::msg("规则类型名称过长"));
+    }
+    if name.chars().any(|ch| ch.is_control()) {
+        return Err(AppError::msg("规则类型名称包含非法字符"));
+    }
+    let path = rules::normalize_custom_provider_path(&input.path)?;
+    let existing_id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    match existing_id {
+        Some(id) => {
+            state.config.update_custom_rule_provider(id, name, &path)?;
+        }
+        None => {
+            state.config.save_custom_rule_provider(name, &path)?;
+        }
+    }
+    schedule_git_auto_sync(&app, state.inner());
+    Ok(rules::provider_infos(&state.config))
+}
+
+#[tauri::command]
+pub fn delete_rule_provider(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<Vec<rules::ProviderInfo>> {
+    state.config.delete_custom_rule_provider(id.trim())?;
+    schedule_git_auto_sync(&app, state.inner());
+    Ok(rules::provider_infos(&state.config))
 }
 
 #[tauri::command]
@@ -369,30 +440,15 @@ pub fn get_rules_state(
 }
 
 #[tauri::command]
-pub fn set_rule_provider(
-    state: State<'_, AppState>,
-    workspace_id: String,
-    provider: String,
-) -> AppResult<rules::RulesState> {
-    if state.db.has_active_tasks()? {
-        return Err(AppError::msg("有任务正在运行，暂时无法切换规则类型"));
-    }
-    let normalized = rules::normalize_provider(&provider)
-        .ok_or_else(|| AppError::msg("不支持的规则类型"))?;
-    state
-        .db
-        .set_workspace_rule_provider(workspace_id.trim(), normalized)?;
-    rules_state_for(&state, Some(workspace_id.trim()))
-}
-
-#[tauri::command]
 pub fn set_rule_enabled(
+    app: AppHandle,
     state: State<'_, AppState>,
     workspace_id: Option<String>,
     rule_id: String,
     enabled: bool,
 ) -> AppResult<rules::RulesState> {
     state.config.set_rule_enabled(rule_id.trim(), enabled)?;
+    schedule_git_auto_sync(&app, state.inner());
     rules_state_for(&state, workspace_id.as_deref())
 }
 
@@ -405,7 +461,11 @@ pub fn save_rule(
     let workspace = resolve_rules_workspace(&state, workspace_id.as_deref())?
         .ok_or_else(|| AppError::msg("当前没有可用工作区"))?;
     let roots = build_workspace_roots(&workspace.folders);
-    let provider = rules::normalize_provider(&workspace.rule_provider).unwrap_or("openwork");
+    let provider = workspace
+        .rule_providers
+        .first()
+        .map(String::as_str)
+        .unwrap_or("openwork");
     let existing_id = input
         .id
         .as_deref()
@@ -413,7 +473,12 @@ pub fn save_rule(
         .filter(|id| !id.is_empty());
     match existing_id {
         Some(rule_id) => {
-            let registry = rules_registry_for(&state, &roots, provider);
+            let registry = rules_registry_for(
+                &state,
+                &roots,
+                &workspace.rule_providers,
+                workspace.include_agents,
+            );
             let doc = registry
                 .rules
                 .iter()
@@ -437,7 +502,8 @@ pub fn save_rule(
             if content.trim().is_empty() {
                 return Err(AppError::msg("规则内容不能为空"));
             }
-            rules::create_rule_file(&roots, provider, name, &content)?;
+            let specs = rules::provider_infos(&state.config);
+            rules::create_rule_file(&roots, &specs, provider, name, &content)?;
         }
     }
     rules_state_for(&state, Some(&workspace.id))
@@ -452,8 +518,12 @@ pub fn delete_rule(
     let workspace = resolve_rules_workspace(&state, workspace_id.as_deref())?
         .ok_or_else(|| AppError::msg("当前没有可用工作区"))?;
     let roots = build_workspace_roots(&workspace.folders);
-    let provider = rules::normalize_provider(&workspace.rule_provider).unwrap_or("openwork");
-    let registry = rules_registry_for(&state, &roots, provider);
+    let registry = rules_registry_for(
+        &state,
+        &roots,
+        &workspace.rule_providers,
+        workspace.include_agents,
+    );
     let doc = registry
         .rules
         .iter()
@@ -466,6 +536,7 @@ pub fn delete_rule(
 
 #[tauri::command]
 pub fn save_memory(
+    app: AppHandle,
     state: State<'_, AppState>,
     workspace_id: Option<String>,
     input: rules::SaveMemoryInput,
@@ -501,6 +572,7 @@ pub fn save_memory(
         }
         _ => return Err(AppError::msg("未知的记忆作用域")),
     }
+    schedule_git_auto_sync(&app, state.inner());
     rules_state_for(&state, workspace_id.as_deref())
 }
 
@@ -512,9 +584,115 @@ pub fn open_rules_dir(
     let workspace = resolve_rules_workspace(&state, workspace_id.as_deref())?
         .ok_or_else(|| AppError::msg("当前没有可用工作区"))?;
     let roots = build_workspace_roots(&workspace.folders);
-    let provider = rules::normalize_provider(&workspace.rule_provider).unwrap_or("openwork");
-    let dir = rules::workspace_rule_dir(&roots, provider)?;
+    let provider = workspace
+        .rule_providers
+        .first()
+        .map(String::as_str)
+        .unwrap_or("openwork");
+    let specs = rules::provider_infos(&state.config);
+    let dir = rules::workspace_rule_dir(&roots, &specs, provider)?;
     open_with_system(&dir, false)
+}
+
+#[tauri::command]
+pub fn has_agents_rule(folders: Vec<String>) -> bool {
+    let roots = build_workspace_roots(&folders);
+    rules::has_agents(&roots)
+}
+
+fn global_rules_registry(state: &AppState) -> rules::RuleRegistry {
+    rules::RuleRegistry::load(
+        &[],
+        &state.rules_root,
+        &["openwork".to_string()],
+        false,
+        &state.config,
+    )
+}
+
+#[tauri::command]
+pub fn list_global_rules(state: State<'_, AppState>) -> Vec<rules::RuleView> {
+    global_rules_registry(&state).views()
+}
+
+#[tauri::command]
+pub fn set_global_rule_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rule_id: String,
+    enabled: bool,
+) -> AppResult<Vec<rules::RuleView>> {
+    state.config.set_rule_enabled(rule_id.trim(), enabled)?;
+    schedule_git_auto_sync(&app, state.inner());
+    Ok(global_rules_registry(&state).views())
+}
+
+#[tauri::command]
+pub fn save_global_rule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: rules::SaveRuleInput,
+) -> AppResult<Vec<rules::RuleView>> {
+    let existing_id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    match existing_id {
+        Some(rule_id) => {
+            let registry = global_rules_registry(&state);
+            let doc = registry
+                .rules
+                .iter()
+                .find(|rule| rule.id == rule_id)
+                .ok_or_else(|| AppError::msg("规则不存在或已被删除"))?;
+            if input.content.trim().is_empty() {
+                return Err(AppError::msg("规则内容不能为空"));
+            }
+            if input.content.len() as u64 > 1024 * 1024 {
+                return Err(AppError::msg("规则内容过长"));
+            }
+            std::fs::write(&doc.path, &input.content)?;
+        }
+        None => {
+            let name = input.name.as_deref().unwrap_or("");
+            let content = if input.content.trim().is_empty() {
+                rules::default_rule_content("openwork", "always")
+            } else {
+                input.content
+            };
+            if content.trim().is_empty() {
+                return Err(AppError::msg("规则内容不能为空"));
+            }
+            rules::create_global_rule_file(&state.rules_root, name, &content)?;
+        }
+    }
+    schedule_git_auto_sync(&app, state.inner());
+    Ok(global_rules_registry(&state).views())
+}
+
+#[tauri::command]
+pub fn delete_global_rule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rule_id: String,
+) -> AppResult<Vec<rules::RuleView>> {
+    let registry = global_rules_registry(&state);
+    let doc = registry
+        .rules
+        .iter()
+        .find(|rule| rule.id == rule_id.trim())
+        .ok_or_else(|| AppError::msg("规则不存在或已被删除"))?;
+    std::fs::remove_file(&doc.path)?;
+    let _ = state.config.set_rule_enabled(&doc.id, true);
+    schedule_git_auto_sync(&app, state.inner());
+    Ok(global_rules_registry(&state).views())
+}
+
+#[tauri::command]
+pub fn open_global_rules_dir(state: State<'_, AppState>) -> AppResult<()> {
+    std::fs::create_dir_all(&state.rules_root)?;
+    open_with_system(&state.rules_root, false)
 }
 
 #[tauri::command]
@@ -624,105 +802,373 @@ pub fn import_skills(
 }
 
 #[tauri::command]
-pub fn list_automations(state: State<'_, AppState>) -> AppResult<Vec<Automation>> {
-    state.db.list_automations()
+pub fn list_bots(state: State<'_, AppState>) -> AppResult<Vec<BotView>> {
+    crate::bots::list_bot_views(&state)
 }
 
 #[tauri::command]
-pub fn save_automation(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    input: AutomationInput,
-) -> AppResult<Automation> {
-    if input.name.trim().is_empty() || input.prompt.trim().is_empty() {
-        return Err(AppError::msg("请填写自动化名称和任务内容"));
+pub fn get_bot_detail(state: State<'_, AppState>, bot_id: String) -> AppResult<BotDetail> {
+    crate::bots::build_bot_detail(&state, &bot_id)
+}
+
+fn normalize_workspace_id(workspace_id: Option<String>) -> Option<String> {
+    workspace_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[tauri::command]
+pub fn save_bot(app: AppHandle, state: State<'_, AppState>, input: BotInput) -> AppResult<BotView> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::msg("请填写机器人名称"));
     }
-    if input.workspace_id.is_some() && state.db.get_workspace(input.workspace_id.as_deref().unwrap_or_default())?.is_none() {
+    let workspace_id = normalize_workspace_id(input.workspace_id);
+    if let Some(id) = workspace_id.as_deref()
+        && state.db.get_workspace(id)?.is_none()
+    {
         return Err(AppError::msg("所选工作区不存在"));
     }
-    let active_id = state.db.get_setting(KEY_ACTIVE_WORKSPACE)?;
-    if input.workspace_id.as_deref() != active_id.as_deref() {
-        return Err(AppError::msg("自动化目前只能使用当前活动工作区；请先切换到目标工作区再保存"));
+    let existing = match input.id.as_deref() {
+        Some(id) => Some(
+            state
+                .db
+                .get_bot(id)?
+                .ok_or_else(|| AppError::msg("机器人不存在"))?,
+        ),
+        None => None,
+    };
+    let existing_routine_ids: std::collections::HashSet<String> = match &existing {
+        Some(bot) => state
+            .db
+            .list_bot_routines(&bot.id)?
+            .into_iter()
+            .map(|routine| routine.id)
+            .collect(),
+        None => Default::default(),
+    };
+    let mut routine_inputs: Vec<BotRoutineInput> = Vec::new();
+    let mut next_runs: Vec<String> = Vec::new();
+    for routine in input.routines {
+        let routine_name = routine.name.trim().to_string();
+        let prompt = routine.prompt.trim().to_string();
+        if routine_name.is_empty() || prompt.is_empty() {
+            return Err(AppError::msg("请填写每条日程的名称和任务说明"));
+        }
+        if let Some(id) = routine.id.as_deref()
+            && !id.is_empty()
+            && !existing_routine_ids.contains(id)
+        {
+            return Err(AppError::msg("日程不存在或不属于当前机器人"));
+        }
+        let next = crate::bots::compute_next_run(
+            &routine.schedule_kind,
+            &routine.schedule_value,
+            &routine.timezone,
+            routine.enabled,
+        )?;
+        next_runs.push(next);
+        routine_inputs.push(BotRoutineInput {
+            id: routine.id,
+            name: routine_name,
+            prompt,
+            schedule_kind: routine.schedule_kind,
+            schedule_value: routine.schedule_value,
+            timezone: routine.timezone,
+            expires_at: routine.expires_at,
+            enabled: routine.enabled,
+        });
     }
-    let now = chrono::Utc::now();
-    let next = crate::automations::next_run_after(
-        &input.schedule_kind,
-        &input.schedule_value,
-        &input.timezone,
-        now,
-    )?;
-    if input.schedule_kind == "once" && input.enabled && next <= now {
-        return Err(AppError::msg("一次性计划时间已过"));
+    let kept_ids: std::collections::HashSet<&str> = routine_inputs
+        .iter()
+        .filter_map(|routine| routine.id.as_deref())
+        .collect();
+    for old_id in &existing_routine_ids {
+        if !kept_ids.contains(old_id.as_str()) && state.is_routine_running(old_id) {
+            return Err(AppError::msg("有日程正在运行，请等待完成后再保存"));
+        }
     }
-    let saved = state
-        .db
-        .save_automation(&input, &crate::automations::to_iso(next))?;
-    crate::automations::emit_updated(&app);
-    Ok(saved)
+    let providers = state.config.list_model_providers()?;
+    let mut models: Vec<ModelRef> = Vec::new();
+    for item in input.models {
+        let provider_id = item.provider_id.trim().to_string();
+        let model_id = item.model_id.trim().to_string();
+        if provider_id.is_empty() || model_id.is_empty() {
+            continue;
+        }
+        let provider = providers
+            .iter()
+            .find(|provider| provider.id == provider_id)
+            .ok_or_else(|| AppError::msg("绑定的模型服务商不存在或已被删除"))?;
+        if !provider.model_ids.iter().any(|id| id == &model_id) {
+            return Err(AppError::msg("绑定的模型不在该服务商的配置中"));
+        }
+        if provider
+            .model_configs
+            .get(&model_id)
+            .is_some_and(|config| config.kind_or_chat() != MODEL_KIND_CHAT)
+        {
+            return Err(AppError::msg("机器人只能绑定对话模型"));
+        }
+        if !models
+            .iter()
+            .any(|model| model.provider_id == provider_id && model.model_id == model_id)
+        {
+            models.push(ModelRef {
+                provider_id,
+                model_id,
+            });
+        }
+    }
+    let default_model = match input.default_model {
+        Some(model)
+            if !model.provider_id.trim().is_empty() && !model.model_id.trim().is_empty() =>
+        {
+            Some(ModelRef {
+                provider_id: model.provider_id.trim().to_string(),
+                model_id: model.model_id.trim().to_string(),
+            })
+        }
+        _ => None,
+    };
+    let default_model = default_model.ok_or_else(|| AppError::msg("请选择默认模型"))?;
+    if models.is_empty() {
+        return Err(AppError::msg("请为机器人至少绑定一个模型"));
+    }
+    if !models.iter().any(|model| {
+        model.provider_id == default_model.provider_id && model.model_id == default_model.model_id
+    }) {
+        return Err(AppError::msg("默认模型必须在已绑定的模型中"));
+    }
+    let cleaned = BotInput {
+        id: input.id,
+        name,
+        title: input.title.trim().to_string(),
+        icon: input.icon,
+        color: input.color,
+        persona: input.persona.trim().to_string(),
+        workspace_id,
+        abilities: input.abilities,
+        models,
+        default_model: Some(default_model),
+        enabled: input.enabled,
+        routines: routine_inputs,
+    };
+    let saved = state.db.save_bot(&cleaned, &next_runs)?;
+    crate::bots::emit_updated(&app);
+    schedule_git_auto_sync(&app, state.inner());
+    crate::bots::bot_view(&state, saved)
 }
 
 #[tauri::command]
-pub fn set_automation_enabled(
+pub fn set_bot_enabled(
     app: AppHandle,
     state: State<'_, AppState>,
-    id: String,
+    bot_id: String,
     enabled: bool,
-) -> AppResult<Automation> {
+) -> AppResult<BotView> {
+    let bot = state
+        .db
+        .get_bot(&bot_id)?
+        .ok_or_else(|| AppError::msg("机器人不存在"))?;
+    if enabled && !bot.enabled {
+        let now = chrono::Utc::now();
+        let mut updates: Vec<(String, bool, Option<String>)> = Vec::new();
+        for routine in state.db.list_bot_routines(&bot_id)? {
+            if !routine.enabled {
+                continue;
+            }
+            let next = crate::bots::next_run_after(
+                &routine.schedule_kind,
+                &routine.schedule_value,
+                &routine.timezone,
+                now,
+            )?;
+            if routine.schedule_kind == "once" && next <= now {
+                updates.push((routine.id, false, None));
+            } else {
+                updates.push((routine.id, true, Some(crate::bots::to_iso(next))));
+            }
+        }
+        state.db.apply_bot_routine_updates(&updates)?;
+    }
+    let updated = state.db.set_bot_enabled(&bot_id, enabled)?;
+    crate::bots::emit_updated(&app);
+    schedule_git_auto_sync(&app, state.inner());
+    crate::bots::bot_view(&state, updated)
+}
+
+#[tauri::command]
+pub fn set_bot_routine_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    routine_id: String,
+    enabled: bool,
+) -> AppResult<BotRoutine> {
     let current = state
         .db
-        .get_automation(&id)?
-        .ok_or_else(|| AppError::msg("自动化不存在"))?;
+        .get_bot_routine(&routine_id)?
+        .ok_or_else(|| AppError::msg("日程不存在"))?;
     let next = if enabled {
         let now = chrono::Utc::now();
-        let next_time = crate::automations::next_run_after(
+        let next_time = crate::bots::next_run_after(
             &current.schedule_kind,
             &current.schedule_value,
             &current.timezone,
             now,
         )?;
         if current.schedule_kind == "once" && next_time <= now {
-            return Err(AppError::msg("一次性计划时间已过，请编辑后重新设置"));
+            return Err(AppError::msg("一次性日程的时间已过，请编辑后重新设置"));
         }
-        Some(crate::automations::to_iso(next_time))
+        Some(crate::bots::to_iso(next_time))
     } else {
         None
     };
     let updated = state
         .db
-        .set_automation_enabled(&id, enabled, next.as_deref())?;
-    crate::automations::emit_updated(&app);
+        .set_bot_routine_enabled(&routine_id, enabled, next.as_deref())?;
+    crate::bots::emit_updated(&app);
+    schedule_git_auto_sync(&app, state.inner());
     Ok(updated)
 }
 
 #[tauri::command]
-pub fn run_automation_now(app: AppHandle, state: State<'_, AppState>, id: String) -> AppResult<()> {
-    let automation = state
+pub fn run_bot_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bot_id: String,
+    routine_id: Option<String>,
+) -> AppResult<()> {
+    let bot = state
         .db
-        .get_automation(&id)?
-        .ok_or_else(|| AppError::msg("自动化不存在"))?;
-    agent::provider_config(&state.config, &state.db)?;
-    if !state.try_begin_automation_run(&id) {
-        return Err(AppError::msg("该自动化正在运行"));
+        .get_bot(&bot_id)?
+        .ok_or_else(|| AppError::msg("机器人不存在"))?;
+    let routines = state.db.list_bot_routines(&bot_id)?;
+    let routine = match routine_id.filter(|id| !id.trim().is_empty()) {
+        Some(id) => routines
+            .into_iter()
+            .find(|routine| routine.id == id)
+            .ok_or_else(|| AppError::msg("日程不存在"))?,
+        None => {
+            let found = routines
+                .iter()
+                .find(|routine| routine.enabled)
+                .or_else(|| routines.first())
+                .cloned();
+            found.ok_or_else(|| AppError::msg("请先为机器人添加日程"))?
+        }
+    };
+    agent::bot_provider_config(&state.config, &state.db, &bot)?;
+    if !state.try_begin_routine_run(&routine.id) {
+        return Err(AppError::msg("该日程正在运行"));
     }
-    let _ = state.db.set_automation_status(&id, "运行中");
-    crate::automations::emit_updated(&app);
+    let _ = state.db.set_bot_routine_status(&routine.id, "运行中");
+    crate::bots::emit_updated(&app);
     let run_app = app.clone();
     let run_state = state.inner().clone();
     tauri::async_runtime::spawn(async move {
-        crate::automations::run_claimed(&run_app, &run_state, automation).await;
+        crate::bots::run_claimed(&run_app, &run_state, bot, routine).await;
     });
     Ok(())
 }
 
 #[tauri::command]
-pub fn delete_automation(
+pub fn delete_bot(app: AppHandle, state: State<'_, AppState>, bot_id: String) -> AppResult<()> {
+    state
+        .db
+        .get_bot(&bot_id)?
+        .ok_or_else(|| AppError::msg("机器人不存在"))?;
+    let routine_running = state
+        .db
+        .list_bot_routines(&bot_id)?
+        .iter()
+        .any(|routine| state.is_routine_running(&routine.id));
+    if routine_running || state.db.has_running_bot_task(&bot_id)? {
+        return Err(AppError::msg("机器人有任务正在运行，请等待完成后再删除"));
+    }
+    let sessions = state.db.list_bot_sessions(&bot_id, 10_000)?;
+    for session in &sessions {
+        if session.worktree_path.is_some() {
+            cleanup_session_worktree(state.inner(), session)?;
+        }
+    }
+    for session in &sessions {
+        let task_ids = state.db.task_ids_for_session(&session.id)?;
+        state.db.delete_session(&session.id)?;
+        snapshots::remove_task_snapshots(&state.snapshots_root, &task_ids);
+    }
+    state.db.delete_bot(&bot_id)?;
+    let memory_path = rules::bot_memory_path(&state.memory_root, &bot_id);
+    if memory_path.exists() {
+        let _ = std::fs::remove_file(&memory_path);
+    }
+    crate::bots::emit_updated(&app);
+    schedule_git_auto_sync(&app, state.inner());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_bot_chat(state: State<'_, AppState>, bot_id: String) -> AppResult<Session> {
+    let bot = state
+        .db
+        .get_bot(&bot_id)?
+        .ok_or_else(|| AppError::msg("机器人不存在"))?;
+    if let Some(session) = state.db.latest_bot_chat_session(&bot_id)? {
+        return Ok(session);
+    }
+    let title = format!("{} · 对话", crate::models::truncate_chars(bot.name.trim(), 30));
+    state
+        .db
+        .create_bot_session(&title, bot.workspace_id.as_deref(), &bot_id, None)
+}
+
+#[tauri::command]
+pub fn set_session_model(
     app: AppHandle,
     state: State<'_, AppState>,
-    id: String,
-) -> AppResult<()> {
-    state.db.delete_automation(&id)?;
-    crate::automations::emit_updated(&app);
-    Ok(())
+    session_id: String,
+    provider_id: String,
+    model_id: String,
+) -> AppResult<Session> {
+    let session = state
+        .db
+        .get_session(&session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let bot_id = session
+        .bot_id
+        .as_deref()
+        .ok_or_else(|| AppError::msg("仅机器人会话支持切换模型"))?;
+    let bot = state
+        .db
+        .get_bot(bot_id)?
+        .ok_or_else(|| AppError::msg("机器人不存在"))?;
+    let provider_id = provider_id.trim();
+    let model_id = model_id.trim();
+    if !bot
+        .models
+        .iter()
+        .any(|model| model.provider_id == provider_id && model.model_id == model_id)
+    {
+        return Err(AppError::msg("该模型未绑定到此机器人"));
+    }
+    agent::model_provider_config(&state.config, provider_id, model_id)?;
+    let is_default = bot.default_model.as_ref().is_some_and(|model| {
+        model.provider_id == provider_id && model.model_id == model_id
+    });
+    let updated = if is_default {
+        state.db.set_session_model(&session_id, None, None)?
+    } else {
+        state
+            .db
+            .set_session_model(&session_id, Some(provider_id), Some(model_id))?
+    };
+    emit_event(
+        &app,
+        AgentEvent::SessionUpdated {
+            session: updated.clone(),
+        },
+    );
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1189,7 +1635,12 @@ pub async fn compress_session(
     if transcript.trim().is_empty() {
         return Err(AppError::msg("当前对话没有可压缩的内容"));
     }
-    let mut provider = agent::provider_config(&state.config, &state.db)?;
+    let bot = match session.bot_id.as_deref() {
+        Some(bot_id) => state.db.get_bot(bot_id)?,
+        None => None,
+    };
+    let mut provider =
+        agent::session_provider_config(&state.config, &state.db, &session, bot.as_ref())?;
     provider.session_id = session_id.clone();
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -1223,7 +1674,6 @@ pub(crate) fn prepare_session_run(
     attachments: &[MessageAttachment],
 ) -> AppResult<SendMessageResult> {
     let content = content.trim();
-    agent::provider_config(&state.config, &state.db)?;
     if state.db.running_task_id(session_id)?.is_some() {
         return Err(AppError::msg(
             "当前会话还有任务正在运行，请等待完成或处理审批",
@@ -1233,6 +1683,11 @@ pub(crate) fn prepare_session_run(
         .db
         .get_session(session_id)?
         .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let bot = match existing.bot_id.as_deref() {
+        Some(bot_id) => state.db.get_bot(bot_id)?,
+        None => None,
+    };
+    agent::session_provider_config(&state.config, &state.db, &existing, bot.as_ref())?;
     let attachments = rebase_attachments_for_worktree(&existing, attachments);
     crate::attachments::validate_for_message(&attachments)?;
     agent::session_workspace_roots(&state.db, &existing)?;
@@ -1462,7 +1917,6 @@ pub async fn regenerate_message(
     state: State<'_, AppState>,
     session_id: String,
 ) -> AppResult<Task> {
-    agent::provider_config(&state.config, &state.db)?;
     if state.db.running_task_id(&session_id)?.is_some() {
         return Err(AppError::msg("当前会话还有任务正在运行，请等待完成或停止后再试"));
     }
@@ -1470,6 +1924,11 @@ pub async fn regenerate_message(
         .db
         .get_session(&session_id)?
         .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let bot = match session.bot_id.as_deref() {
+        Some(bot_id) => state.db.get_bot(bot_id)?,
+        None => None,
+    };
+    agent::session_provider_config(&state.config, &state.db, &session, bot.as_ref())?;
     agent::session_workspace_roots(&state.db, &session)?;
     let messages = state.db.list_messages(&session_id)?;
     let user_message = messages
@@ -1535,7 +1994,6 @@ pub async fn edit_message(
         return Err(AppError::msg("消息过长（上限 30000 字符）"));
     }
     crate::attachments::validate_for_message(&attachments)?;
-    agent::provider_config(&state.config, &state.db)?;
     if state.db.running_task_id(&session_id)?.is_some() {
         return Err(AppError::msg("当前会话还有任务正在运行，请等待完成或停止后再编辑"));
     }
@@ -1543,6 +2001,11 @@ pub async fn edit_message(
         .db
         .get_session(&session_id)?
         .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let bot = match session.bot_id.as_deref() {
+        Some(bot_id) => state.db.get_bot(bot_id)?,
+        None => None,
+    };
+    agent::session_provider_config(&state.config, &state.db, &session, bot.as_ref())?;
     agent::session_workspace_roots(&state.db, &session)?;
     let messages = state.db.list_messages(&session_id)?;
     let removed: Vec<Message> = messages
@@ -1664,10 +2127,15 @@ pub async fn resume_task(
     if matches!(task.status.as_str(), TASK_RUNNING | TASK_WAITING_APPROVAL) {
         return Err(AppError::msg("任务仍在运行中"));
     }
-    if state.db.get_session(&task.session_id)?.is_none() {
-        return Err(AppError::msg("会话不存在或已被删除"));
-    }
-    agent::provider_config(&state.config, &state.db)?;
+    let session = state
+        .db
+        .get_session(&task.session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let bot = match session.bot_id.as_deref() {
+        Some(bot_id) => state.db.get_bot(bot_id)?,
+        None => None,
+    };
+    agent::session_provider_config(&state.config, &state.db, &session, bot.as_ref())?;
     if let Some(running) = state.db.running_task_id(&task.session_id)?
         && running != task_id
     {
@@ -1797,6 +2265,32 @@ fn normalize_model_names(
     out
 }
 
+fn normalize_media_protocol(kind: &str, raw: &str) -> AppResult<String> {
+    let allowed: &[&str] = if kind == MODEL_KIND_IMAGE {
+        &[
+            PROTOCOL_OPENAI_IMAGES,
+            PROTOCOL_GOOGLE_IMAGES,
+            PROTOCOL_ARK_IMAGES,
+            PROTOCOL_DASHSCOPE_IMAGES,
+        ]
+    } else {
+        &[PROTOCOL_ARK_VIDEOS, PROTOCOL_DASHSCOPE_VIDEOS]
+    };
+    let trimmed = raw.trim();
+    if allowed.contains(&trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    Err(AppError::msg(format!("不支持的生成协议：{trimmed}")))
+}
+
+fn normalize_media_kind(raw: &str) -> AppResult<&'static str> {
+    match raw.trim() {
+        MODEL_KIND_IMAGE => Ok(MODEL_KIND_IMAGE),
+        MODEL_KIND_VIDEO => Ok(MODEL_KIND_VIDEO),
+        _ => Err(AppError::msg("不支持的生成模型类型")),
+    }
+}
+
 fn normalize_model_configs(
     model_ids: &[String],
     raw: &BTreeMap<String, ModelConfig>,
@@ -1867,6 +2361,8 @@ fn normalize_model_configs(
                 capabilities,
                 thinking_efforts,
                 thinking_effort,
+                kind: MODEL_KIND_CHAT.to_string(),
+                protocol: String::new(),
             },
         );
     }
@@ -1946,6 +2442,8 @@ async fn fetch_models_impl(
             request
                 .header("x-api-key", &api_key)
                 .header("anthropic-version", "2023-06-01")
+        } else if is_google_generative(&base_url) {
+            request.header("x-goog-api-key", &api_key)
         } else {
             request.bearer_auth(&api_key)
         };
@@ -1981,6 +2479,11 @@ async fn fetch_models_impl(
 }
 
 #[tauri::command]
+pub fn get_model_catalog() -> Vec<crate::catalog::CatalogProvider> {
+    crate::catalog::providers().to_vec()
+}
+
+#[tauri::command]
 pub fn list_model_providers(state: State<'_, AppState>) -> AppResult<Vec<PublicModelProvider>> {
     Ok(state
         .config
@@ -1988,6 +2491,14 @@ pub fn list_model_providers(state: State<'_, AppState>) -> AppResult<Vec<PublicM
         .into_iter()
         .map(ModelProvider::into_public)
         .collect())
+}
+
+#[tauri::command]
+pub async fn get_provider_balances(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::balance::ProviderBalance>> {
+    let providers = state.config.list_model_providers()?;
+    Ok(crate::balance::fetch_all(providers).await)
 }
 
 #[tauri::command]
@@ -2053,7 +2564,14 @@ pub fn save_model_provider(
                 &model_names,
                 &model_configs,
             )?;
-            state.config.set_active_model(&provider.id, &model_ids[0])?;
+            if let Some(chat_model_id) = model_ids.iter().find(|model_id| {
+                model_configs
+                    .get(*model_id)
+                    .map(|config| config.kind_or_chat() == MODEL_KIND_CHAT)
+                    .unwrap_or(true)
+            }) {
+                state.config.set_active_model(&provider.id, chat_model_id)?;
+            }
         }
     }
     state.config.reconcile_active_model()?;
@@ -2087,9 +2605,194 @@ pub fn set_active_model(
     if !provider.model_ids.iter().any(|id| id == &model_id) {
         return Err(AppError::msg("该 Model ID 不在当前配置中"));
     }
+    if provider
+        .model_configs
+        .get(&model_id)
+        .map(|config| config.kind_or_chat() != MODEL_KIND_CHAT)
+        .unwrap_or(false)
+    {
+        return Err(AppError::msg("生图/生视频模型不能作为对话模型"));
+    }
     state.config.set_active_model(&provider_id, &model_id)?;
     schedule_git_auto_sync(&app, state.inner());
     public_settings(&state.db, &state.config)
+}
+
+#[tauri::command]
+pub fn set_active_media_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    provider_id: String,
+    model_id: String,
+) -> AppResult<PublicSettings> {
+    state
+        .config
+        .set_active_media_model(&kind, &provider_id, &model_id)?;
+    schedule_git_auto_sync(&app, state.inner());
+    public_settings(&state.db, &state.config)
+}
+
+#[tauri::command]
+pub fn list_media_providers(state: State<'_, AppState>) -> AppResult<Vec<PublicMediaProvider>> {
+    Ok(state
+        .config
+        .list_media_providers()?
+        .into_iter()
+        .map(MediaProvider::into_public)
+        .collect())
+}
+
+#[tauri::command]
+pub fn save_media_provider(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: MediaProviderInput,
+) -> AppResult<PublicSettings> {
+    let kind = normalize_media_kind(&input.kind)?;
+    let protocol = normalize_media_protocol(kind, &input.protocol)?;
+    let base_url = normalize_base_url(&input.base_url)?;
+    let model_ids = normalize_model_ids(&input.model_ids);
+    if model_ids.is_empty() {
+        return Err(AppError::msg("请至少添加一个 Model ID"));
+    }
+    let model_names = normalize_model_names(&model_ids, &input.model_names);
+    let name = {
+        let trimmed = input.name.trim();
+        if trimmed.is_empty() {
+            "自定义模型".to_string()
+        } else {
+            truncate_chars(trimmed, 40)
+        }
+    };
+    let api_key_input = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let existing_id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match existing_id {
+        Some(id) => {
+            if state.config.get_media_provider(id)?.is_none() {
+                return Err(AppError::msg("生成模型配置不存在或已被删除"));
+            }
+            let key_update = if input.clear_api_key {
+                Some("")
+            } else {
+                api_key_input
+            };
+            state.config.update_media_provider(
+                id,
+                &name,
+                kind,
+                &protocol,
+                &base_url,
+                key_update,
+                &model_ids,
+                &model_names,
+            )?;
+        }
+        None => {
+            state.config.insert_media_provider(
+                &name,
+                kind,
+                &protocol,
+                &base_url,
+                api_key_input.unwrap_or(""),
+                &model_ids,
+                &model_names,
+            )?;
+        }
+    }
+    schedule_git_auto_sync(&app, state.inner());
+    public_settings(&state.db, &state.config)
+}
+
+#[tauri::command]
+pub fn delete_media_provider(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> AppResult<PublicSettings> {
+    state.config.delete_media_provider(&provider_id)?;
+    schedule_git_auto_sync(&app, state.inner());
+    public_settings(&state.db, &state.config)
+}
+
+#[tauri::command]
+pub async fn verify_media_provider(
+    state: State<'_, AppState>,
+    input: VerifyMediaProviderInput,
+) -> AppResult<()> {
+    let kind = normalize_media_kind(&input.kind)?;
+    let protocol = normalize_media_protocol(kind, &input.protocol)?;
+    let base_url = normalize_base_url(&input.base_url)?;
+    let stored = match input
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(id) => state.config.get_media_provider(id)?,
+        None => None,
+    };
+    let api_key = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            stored
+                .as_ref()
+                .map(|provider| provider.api_key.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_default();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let url = format!("{base_url}/models");
+    let mut request = client.get(&url).header("Accept", "application/json");
+    if !api_key.is_empty() {
+        request = if protocol == PROTOCOL_GOOGLE_IMAGES {
+            request.header("x-goog-api-key", &api_key)
+        } else {
+            request.bearer_auth(&api_key)
+        };
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| AppError::msg(format!("无法连接模型服务（{url}）：{error}")))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    if matches!(status.as_u16(), 401 | 403) {
+        let text = response.text().await.unwrap_or_default();
+        let detail = extract_error_detail(&text);
+        return Err(AppError::msg(format!(
+            "连通性验证失败（HTTP {}）：{}{}",
+            status.as_u16(),
+            detail,
+            "，请检查 API Key"
+        )));
+    }
+    // 生成接口按次计费，不做生成探测；服务可达且鉴权未报错即视为通过。
+    Ok(())
+}
+
+fn is_google_generative(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.ends_with("googleapis.com")))
+        .unwrap_or(false)
 }
 
 fn attach_provider_auth(
@@ -2193,6 +2896,14 @@ async fn verify_model_provider_impl(
     if model_ids.is_empty() {
         return Err(AppError::msg("请至少选择一个 Model ID"));
     }
+    let media_only = !input.model_configs.is_empty()
+        && model_ids.iter().all(|id| {
+            input
+                .model_configs
+                .get(id)
+                .map(|config| config.kind_or_chat() != MODEL_KIND_CHAT)
+                .unwrap_or(false)
+        });
     let api_key = input
         .api_key
         .as_deref()
@@ -2215,11 +2926,12 @@ async fn verify_model_provider_impl(
     } else {
         format!("{base_url}/models")
     };
-    let request = attach_provider_auth(
-        client.get(&models_url).header("Accept", "application/json"),
-        &api_type,
-        &api_key,
-    );
+    let request = client.get(&models_url).header("Accept", "application/json");
+    let request = if !api_key.is_empty() && is_google_generative(&base_url) {
+        request.header("x-goog-api-key", &api_key)
+    } else {
+        attach_provider_auth(request, &api_type, &api_key)
+    };
     let request = llm::with_provider_headers(request, &base_url, None);
     let response = request
         .send()
@@ -2240,6 +2952,10 @@ async fn verify_model_provider_impl(
             detail,
             "，请检查 API Key"
         )));
+    }
+    if media_only {
+        // 媒体生成接口不做对话探测（避免产生额外费用），服务可达且鉴权未报错即视为通过。
+        return Ok(());
     }
     // Some compatible services do not expose /models; fall back to probing the model endpoint.
     let probe_session = format!("verify-{}", uuid::Uuid::new_v4().simple());
@@ -2414,12 +3130,15 @@ pub fn schedule_git_auto_sync(app: &AppHandle, state: &AppState) {
     });
 }
 
-fn collect_sync_files(
-    config: &ConfigStore,
-    skills_root: &Path,
-) -> AppResult<Vec<(String, Vec<u8>)>> {
-    let mut files = config.export_sync_files()?;
-    files.extend(git_sync::collect_skill_files(skills_root)?);
+fn collect_sync_files(state: &AppState) -> AppResult<Vec<(String, Vec<u8>)>> {
+    let mut files = state.config.export_sync_files()?;
+    files.extend(git_sync::collect_skill_files(&state.skills_root)?);
+    files.extend(git_sync::collect_rule_files(&state.rules_root)?);
+    let bots = crate::bots::collect_bots_sync(&state.db)?;
+    files.push((
+        crate::config::BOTS_SYNC_FILE.to_string(),
+        crate::config::pretty_json_text(&bots)?.into_bytes(),
+    ));
     Ok(files)
 }
 
@@ -2441,12 +3160,15 @@ pub async fn test_git_sync(
 }
 
 #[tauri::command]
-pub async fn sync_git_config(state: State<'_, AppState>) -> AppResult<GitSyncResult> {
+pub async fn sync_git_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<GitSyncResult> {
     let saved = state.config.git_sync_config()?;
     let config = git_sync::validate_saved_config(&saved)?;
     git_sync::next_sync_generation();
     let _guard = git_sync::sync_lock().lock().await;
-    let outcome = reconcile_git_sync(None, &state, &config, true).await?;
+    let outcome = reconcile_git_sync(Some(&app), &state, &config, true).await?;
     if outcome.pushed && outcome.applied {
         state.config.reconcile_active_model()?;
     }
@@ -2458,15 +3180,14 @@ pub async fn sync_git_config(state: State<'_, AppState>) -> AppResult<GitSyncRes
     })
 }
 
-const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
-const LOCAL_SYNC_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const SYNC_RETRY_DELAY: Duration = Duration::from_millis(300);
 const CONFIG_BACKUP_KEEP: usize = 5;
 
 fn local_config_is_empty(files: &[(String, Vec<u8>)]) -> bool {
     files.iter().all(|(path, bytes)| match path.as_str() {
         "models.json" => serde_json::from_slice::<crate::config::ModelsFile>(bytes)
-            .map(|file| file.providers.is_empty())
+            .map(|file| file.providers.is_empty() && file.media_providers.is_empty())
             .unwrap_or(false),
         "mcp.json" => serde_json::from_slice::<crate::config::McpFile>(bytes)
             .map(|file| file.servers.is_empty())
@@ -2474,7 +3195,21 @@ fn local_config_is_empty(files: &[(String, Vec<u8>)]) -> bool {
         "skills.json" => serde_json::from_slice::<crate::config::SkillsFile>(bytes)
             .map(|file| file.disabled_skills.is_empty())
             .unwrap_or(false),
-        path if path.starts_with("skills/") => false,
+        "rules.json" => serde_json::from_slice::<crate::config::RulesFile>(bytes)
+            .map(|file| {
+                file.disabled_rules.is_empty()
+                    && file.custom_providers.is_empty()
+                    && file.memory_user_enabled
+                    && file.memory_project_enabled
+            })
+            .unwrap_or(false),
+        "memo.json" => serde_json::from_slice::<crate::config::MemoFile>(bytes)
+            .map(|file| file.items.is_empty())
+            .unwrap_or(false),
+        "bots.json" => serde_json::from_slice::<crate::config::BotsFile>(bytes)
+            .map(|file| file.bots.is_empty())
+            .unwrap_or(false),
+        path if path.starts_with("skills/") || path.starts_with("rules/") => false,
         _ => true,
     })
 }
@@ -2506,13 +3241,25 @@ fn backup_config_before_pull(state: &AppState) -> AppResult<()> {
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
     let dir = root.join(stamp);
     std::fs::create_dir_all(&dir)?;
-    for name in ["models.json", "mcp.json", "skills.json"] {
+    for name in [
+        "models.json",
+        "mcp.json",
+        "skills.json",
+        "rules.json",
+        "memo.json",
+    ] {
         let src = state.config.dir().join(name);
         if src.is_file() {
             std::fs::copy(&src, dir.join(name))?;
         }
     }
+    let bots = crate::bots::collect_bots_sync(&state.db)?;
+    std::fs::write(
+        dir.join(crate::config::BOTS_SYNC_FILE),
+        crate::config::pretty_json_text(&bots)?,
+    )?;
     copy_dir_entries(&state.skills_root, &dir.join("skills"))?;
+    copy_dir_entries(&state.rules_root, &dir.join("rules"))?;
     let mut backups: Vec<PathBuf> = std::fs::read_dir(&root)?
         .flatten()
         .map(|entry| entry.path())
@@ -2541,28 +3288,11 @@ fn emit_sync_outcome(app: &AppHandle, config: &GitSyncConfig, outcome: &SyncOutc
     if !outcome.pushed && !outcome.applied {
         return;
     }
-    let short = outcome.commit.chars().take(7).collect::<String>();
-    let base_message = match (outcome.pushed, outcome.applied) {
-        (true, true) => format!("已自动合并并同步配置（{}@{}）", config.branch, short),
-        (true, false) => format!(
-            "已自动同步 {} 个文件到 {}@{}",
-            outcome.files,
-            git_sync::repo_display(&config.repo),
-            config.branch
-        ),
-        (false, true) => format!("已从仓库同步配置更新（{}@{}）", config.branch, short),
-        _ => return,
-    };
-    let message = if outcome.conflicts > 0 {
-        format!("{base_message}，自动处理 {} 处冲突", outcome.conflicts)
-    } else {
-        base_message
-    };
     let _ = app.emit(
         "git-auto-sync",
         GitAutoSyncEvent {
             ok: true,
-            message,
+            message: "已完成".to_string(),
             full_name: Some(git_sync::repo_display(&config.repo)),
             branch: Some(config.branch.clone()),
             files: Some(outcome.files),
@@ -2615,7 +3345,7 @@ async fn reconcile_git_sync_once(
     force_local: bool,
 ) -> AppResult<SyncOutcome> {
     let saved = state.config.git_sync_config()?;
-    let local_files = collect_sync_files(&state.config, &state.skills_root)?;
+    let local_files = collect_sync_files(state)?;
     let local_digest = git_sync::sync_digest(&local_files);
     let Some(remote_head) = git_sync::remote_branch_head(config).await? else {
         let result = git_sync::sync_to_repo(config, &local_files, None).await?;
@@ -2676,8 +3406,9 @@ async fn reconcile_git_sync_once(
         });
     }
     let has_remote_config = snapshot.files.iter().any(|(path, _)| {
-        matches!(path.as_str(), "models.json" | "mcp.json" | "skills.json")
+        git_sync::SYNC_CONFIG_FILES.contains(&path.as_str())
             || path.starts_with("skills/")
+            || path.starts_with("rules/")
     });
     let local_empty = local_config_is_empty(&local_files);
     if !has_remote_config && local_empty {
@@ -2746,12 +3477,22 @@ async fn reconcile_git_sync_once(
         backup_config_before_pull(state)?;
         state.config.apply_sync_config_files(&merged_files)?;
         git_sync::apply_skill_files(&state.skills_root, &merged_files)?;
+        git_sync::apply_rule_files(&state.rules_root, &merged_files)?;
+        if let Some((_, bytes)) = merged_files
+            .iter()
+            .find(|(path, _)| path == crate::config::BOTS_SYNC_FILE)
+        {
+            let bots: crate::config::BotsFile = serde_json::from_slice(bytes)
+                .map_err(|error| AppError::msg(format!("bots.json 解析失败：{error}")))?;
+            crate::bots::apply_bots_sync(&state.db, &bots)?;
+        }
         let _ = state.config.reconcile_active_model();
         state
             .mcp_servers
             .clone()
             .connect_all(state.config.clone());
         if let Some(app) = app {
+            crate::bots::emit_updated(app);
             let _ = app.emit("git-config-updated", ());
         }
     }
@@ -2768,34 +3509,11 @@ async fn reconcile_git_sync_once(
     })
 }
 
-async fn check_background_sync(
-    app: &AppHandle,
-    state: &AppState,
-    last_attempt: &mut Option<tokio::time::Instant>,
-) {
+async fn check_remote_sync(app: &AppHandle, state: &AppState) {
     let Ok(saved) = state.config.git_sync_config() else {
         return;
     };
     if !saved.auto_sync {
-        return;
-    }
-    let Ok(files) = collect_sync_files(&state.config, &state.skills_root) else {
-        return;
-    };
-    let local_digest = git_sync::sync_digest(&files);
-    let local_changed = saved.last_sync_digest.is_empty() || local_digest != saved.last_sync_digest;
-    let remote_due = match last_attempt {
-        None => true,
-        Some(t) => t.elapsed() >= REMOTE_CHECK_INTERVAL,
-    };
-    if !local_changed && !remote_due {
-        return;
-    }
-    let retry_due = match last_attempt {
-        None => true,
-        Some(t) => t.elapsed() >= LOCAL_SYNC_POLL_INTERVAL,
-    };
-    if !remote_due && !retry_due {
         return;
     }
     let _guard = git_sync::sync_lock().lock().await;
@@ -2808,7 +3526,6 @@ async fn check_background_sync(
     let Ok(config) = git_sync::validate_saved_config(&saved) else {
         return;
     };
-    *last_attempt = Some(tokio::time::Instant::now());
     if let Ok(outcome) = reconcile_git_sync(Some(app), state, &config, false).await {
         emit_sync_outcome(app, &config, &outcome);
     }
@@ -2817,12 +3534,31 @@ async fn check_background_sync(
 pub fn spawn_remote_check_loop(app: AppHandle, state: AppState) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let mut last_attempt = None;
+        // 开发模式启动时跳过首次同步，后续定时检查与配置改动触发的自动同步照常运行
+        if !git_sync::is_dev_build() {
+            check_remote_sync(&app, &state).await;
+        }
         loop {
-            check_background_sync(&app, &state, &mut last_attempt).await;
-            tokio::time::sleep(LOCAL_SYNC_POLL_INTERVAL).await;
+            tokio::time::sleep(REMOTE_CHECK_INTERVAL).await;
+            check_remote_sync(&app, &state).await;
         }
     });
+}
+
+#[tauri::command]
+pub fn get_memo_board(state: State<'_, AppState>) -> AppResult<Vec<MemoItem>> {
+    state.config.memo_board()
+}
+
+#[tauri::command]
+pub fn save_memo_board(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    items: Vec<MemoItem>,
+) -> AppResult<Vec<MemoItem>> {
+    let saved = state.config.save_memo_board(&items)?;
+    schedule_git_auto_sync(&app, state.inner());
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -2882,9 +3618,21 @@ pub fn create_workspace(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("#3b82f6");
-    let workspace = state
-        .db
-        .create_workspace(&truncate_chars(name, 60), &folders, icon, color)?;
+    let specs = rules::provider_infos(&state.config);
+    let rule_providers = input
+        .rule_providers
+        .as_deref()
+        .map(|providers| rules::normalize_providers(providers, &specs))
+        .unwrap_or_else(|| vec!["openwork".to_string()]);
+    let include_agents = input.include_agents.unwrap_or(true);
+    let workspace = state.db.create_workspace(
+        &truncate_chars(name, 60),
+        &folders,
+        icon,
+        color,
+        &rule_providers,
+        include_agents,
+    )?;
     let roots = sync_workspace_roots(&state, &workspace)?;
     if roots.is_empty() {
         return Err(AppError::msg("工作区文件夹不可用"));
@@ -2935,12 +3683,20 @@ pub fn update_workspace(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(existing.color.as_str());
+    let specs = rules::provider_infos(&state.config);
+    let rule_providers = match input.rule_providers.as_deref() {
+        Some(providers) => rules::normalize_providers(providers, &specs),
+        None => existing.rule_providers.clone(),
+    };
+    let include_agents = input.include_agents.unwrap_or(existing.include_agents);
     let workspace = state.db.update_workspace(
         &existing.id,
         &truncate_chars(name, 60),
         &folders,
         icon,
         color,
+        &rule_providers,
+        include_agents,
     )?;
     let active_id = state.db.get_setting(KEY_ACTIVE_WORKSPACE)?;
     if active_id.as_deref() == Some(workspace.id.as_str()) {
@@ -2975,6 +3731,7 @@ pub fn delete_workspace(state: State<'_, AppState>, workspace_id: String) -> App
     let active_id = state.db.get_setting(KEY_ACTIVE_WORKSPACE)?;
     let was_active = active_id.as_deref() == Some(workspace.id.as_str());
     state.db.delete_workspace(&workspace.id)?;
+    state.db.detach_bots_workspace(&workspace.id)?;
     if was_active {
         match state.db.list_workspaces()?.into_iter().next() {
             Some(next) => {
@@ -3754,6 +4511,122 @@ fn emit_event(app: &AppHandle, event: AgentEvent) {
     if let Err(error) = app.emit(event.name(), event) {
         eprintln!("[openwork] failed to emit event: {error}");
     }
+}
+
+fn media_response_error(status: http::StatusCode, message: &str) -> http::Response<Vec<u8>> {
+    http::Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(message.as_bytes().to_vec())
+        .unwrap_or_else(|_| http::Response::new(Vec::new()))
+}
+
+fn parse_http_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let spec = spec.split(',').next()?.trim();
+    let (start, end) = spec.split_once('-')?;
+    if total == 0 {
+        return None;
+    }
+    if start.trim().is_empty() {
+        let suffix = end.trim().parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start = start.trim().parse::<u64>().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = end
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|value| value.min(total - 1))
+        .unwrap_or(total - 1);
+    (end >= start).then_some((start, end))
+}
+
+/// Serves an artifact's local file to the webview for `<video>` playback with Range support.
+pub fn media_protocol_response(
+    app: &AppHandle,
+    request: http::Request<Vec<u8>>,
+) -> http::Response<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let state = app.state::<AppState>();
+    let raw_path = request.uri().path().trim_start_matches('/');
+    let artifact_id = raw_path.split('/').next().unwrap_or("");
+    if artifact_id.is_empty() {
+        return media_response_error(http::StatusCode::NOT_FOUND, "缺少产物 ID");
+    }
+    let artifact = match state.db.get_artifact(artifact_id) {
+        Ok(Some(artifact)) => artifact,
+        Ok(None) => return media_response_error(http::StatusCode::NOT_FOUND, "产物记录不存在"),
+        Err(error) => return media_response_error(http::StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let path = PathBuf::from(&artifact.path);
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(_) => return media_response_error(http::StatusCode::NOT_FOUND, "产物文件不存在"),
+    };
+    let total = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(_) => return media_response_error(http::StatusCode::BAD_REQUEST, "无法读取产物信息"),
+    };
+    let mime = if artifact.mime.starts_with("video/")
+        || artifact.mime.starts_with("image/")
+        || artifact.mime.starts_with("audio/")
+        || artifact.mime == "application/pdf"
+    {
+        artifact.mime.clone()
+    } else {
+        let guessed = crate::attachments::mime_for_name(&artifact.name);
+        if guessed == "application/octet-stream" {
+            "application/octet-stream".to_string()
+        } else {
+            guessed.to_string()
+        }
+    };
+    let range = request
+        .headers()
+        .get(http::header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| parse_http_range(value, total));
+    let (status, start, end) = match range {
+        Some((start, end)) => (http::StatusCode::PARTIAL_CONTENT, start, end),
+        None => {
+            if total == 0 {
+                (http::StatusCode::OK, 0, 0)
+            } else {
+                (http::StatusCode::OK, 0, total - 1)
+            }
+        }
+    };
+    let length = if total == 0 { 0 } else { end - start + 1 };
+    let mut bytes = vec![0u8; length as usize];
+    if length > 0 {
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut bytes).is_err() {
+            return media_response_error(http::StatusCode::INTERNAL_SERVER_ERROR, "读取产物失败");
+        }
+    }
+    let mut builder = http::Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, mime)
+        .header(http::header::ACCEPT_RANGES, "bytes")
+        .header(http::header::CONTENT_LENGTH, length.to_string())
+        .header(http::header::CACHE_CONTROL, "no-store");
+    if status == http::StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(
+            http::header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total}"),
+        );
+    }
+    builder
+        .body(bytes)
+        .unwrap_or_else(|_| media_response_error(http::StatusCode::INTERNAL_SERVER_ERROR, "响应构造失败"))
 }
 
 #[cfg(test)]

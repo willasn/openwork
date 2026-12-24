@@ -25,6 +25,7 @@
 - 产物面板：内置预览 Markdown / 文本 / CSV 表格 / 图片 / HTML / PDF / Word / Excel / PPT，支持系统程序打开、定位与还原到生成前
 - 会话导出：导出 Markdown、HTML（可打印为 PDF）或复制为 Markdown
 - 独立 Git 工作树：单文件夹 Git 仓库工作区可让会话在独立工作树与分支中运行，工作树菜单支持打开目录、打开终端与移除；文件面板、终端与修改还原自动跟随当前会话工作树
+- 模型服务余额：侧栏左下角显示当前模型服务额度，随当前使用的服务商自动切换；支持 DeepSeek / Kimi / 硅基流动 / 阶跃星辰 / OpenRouter / OpenCode Go 及 New API / Sub2API 等兼容中转站，点击可查看全部已配置服务并刷新
 - 三栏工作台：会话侧栏、Markdown 对话区、任务 / 产物 / 记录侧栏、设置与审批弹窗
 
 完整功能清单、验证记录、已知缺口与下一步见 [PROGRESS.md](./PROGRESS.md)。

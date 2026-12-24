@@ -18,9 +18,10 @@ import { SearchDialog } from "./components/SearchDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { TerminalPanel } from "./components/TerminalPanel";
+import { MemoBoard } from "./components/MemoBoard";
 import { Toast } from "./components/Toast";
 import { SyncNotice } from "./components/SyncNotice";
-import { AutomationView } from "./components/AutomationView";
+import { BotLegionView } from "./components/BotLegionView";
 import { DiffReviewDialog } from "./components/DiffReviewDialog";
 
 function BootScreen() {
@@ -82,8 +83,8 @@ export default function App() {
   );
   const activeSessionId = useAppStore((state) => state.activeSessionId);
   const theme = useAppStore((state) => state.bootstrap?.settings.theme ?? null);
+  const botsOpen = useAppStore((state) => state.botsOpen);
   const [sidebarWidth, setSidebarWidth] = useState(268);
-  const [automationsOpen, setAutomationsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [rightPanelWidth, setRightPanelWidth] = useState(360);
   const [rightPanelMaximized, setRightPanelMaximized] = useState(false);
@@ -103,6 +104,7 @@ export default function App() {
     let unlistenAutoSync: (() => void) | undefined;
     let unlistenConfigUpdated: (() => void) | undefined;
     let unlistenNotificationOpen: (() => void) | undefined;
+    let unlistenBotUpdated: (() => void) | undefined;
     api
       .listenAgentEvents((event) => useAppStore.getState().handleEvent(event))
       .then((stop) => {
@@ -145,6 +147,17 @@ export default function App() {
       .catch((error) => {
         console.error("failed to subscribe to notification open events", error);
       });
+    api
+      .listenBotUpdated(() => {
+        void useAppStore.getState().refreshBots();
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlistenBotUpdated = stop;
+      })
+      .catch((error) => {
+        console.error("failed to subscribe to bot updates", error);
+      });
     void useAppStore.getState().init();
     return () => {
       disposed = true;
@@ -152,6 +165,7 @@ export default function App() {
       unlistenAutoSync?.();
       unlistenConfigUpdated?.();
       unlistenNotificationOpen?.();
+      unlistenBotUpdated?.();
     };
   }, []);
 
@@ -265,10 +279,14 @@ export default function App() {
       <Sidebar
         collapsed={sidebarCollapsed}
         resizing={resizing === "sidebar"}
+        botsOpen={botsOpen}
+        onHome={() => {
+          useAppStore.getState().startDraft();
+        }}
         onToggle={() => setSidebarCollapsed((value) => !value)}
         onOpenSearch={() => setSearchOpen(true)}
-        onOpenAutomations={() => setAutomationsOpen(true)}
-        onCloseAutomations={() => setAutomationsOpen(false)}
+        onOpenBots={() => useAppStore.getState().openBotsView()}
+        onCloseBots={() => useAppStore.getState().closeBotsView()}
       />
       {!sidebarCollapsed && (
         <div
@@ -302,8 +320,8 @@ export default function App() {
         data-tauri-drag-region
         className="flex min-w-0 flex-1 px-[10px] pb-[10px]"
       >
-        {automationsOpen ? (
-          <AutomationView />
+        {botsOpen ? (
+          <BotLegionView />
         ) : (
           <>
             {!rightPanelMaximized && (
@@ -359,6 +377,7 @@ export default function App() {
       {workspaceDialogOpen && <CreateWorkspaceDialog />}
       <ApprovalDialog />
       <DiffReviewDialog />
+      <MemoBoard />
       <Toast />
       <SyncNotice />
     </div>

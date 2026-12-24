@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import {
-  CalendarClock,
+  Bot,
   ChevronDown,
   ChevronRight,
   Ellipsis,
   FolderKanban,
   FolderPlus,
   History,
+  House,
   Pencil,
   Pin,
   Plus,
@@ -18,6 +19,7 @@ import type { Session, Workspace } from "../lib/types";
 import { useScrollFade } from "../lib/useScrollFade";
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
+import { BalanceWidget } from "./BalanceWidget";
 import { Modal } from "./Modal";
 import { PanelIcon } from "./PanelIcon";
 import { WorkspaceIcon } from "./WorkspaceIcon";
@@ -315,19 +317,27 @@ function SessionRow({
 export function Sidebar({
   collapsed,
   resizing,
+  botsOpen,
+  onHome,
   onToggle,
   onOpenSearch,
-  onOpenAutomations,
-  onCloseAutomations,
+  onOpenBots,
+  onCloseBots,
 }: {
   collapsed: boolean;
   resizing: boolean;
+  botsOpen: boolean;
+  onHome: () => void;
   onToggle: () => void;
   onOpenSearch: () => void;
-  onOpenAutomations: () => void;
-  onCloseAutomations: () => void;
+  onOpenBots: () => void;
+  onCloseBots: () => void;
 }) {
   const sessions = useAppStore((state) => state.sessions);
+  const visibleSessions = useMemo(
+    () => sessions.filter((session) => !session.botId),
+    [sessions],
+  );
   const runningTasks = useAppStore((state) => state.runningTasks);
   const activeSessionId = useAppStore((state) => state.activeSessionId);
   const bootstrap = useAppStore((state) => state.bootstrap);
@@ -344,6 +354,7 @@ export function Sidebar({
 
   const [deletingWorkspace, setDeletingWorkspace] = useState<Workspace | null>(null);
   const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Set<string>>(new Set());
+  const [view, setView] = useState<"workspaces" | "recent">("workspaces");
   const { scrollRef: recentScrollRef, fadeRef: recentFadeRef } = useScrollFade<HTMLDivElement>();
 
   const toggleWorkspaceCollapsed = (id: string) => {
@@ -371,14 +382,14 @@ export function Sidebar({
       new Map(
         workspaces.map((workspace) => [
           workspace.id,
-          sessions.filter((session) => session.workspaceId === workspace.id),
+          visibleSessions.filter((session) => session.workspaceId === workspace.id),
         ]),
       ),
-    [sessions, workspaces],
+    [visibleSessions, workspaces],
   );
   const unassignedSessions = useMemo(
-    () => sessions.filter((session) => !session.workspaceId),
-    [sessions],
+    () => visibleSessions.filter((session) => !session.workspaceId),
+    [visibleSessions],
   );
 
   return (
@@ -393,6 +404,20 @@ export function Sidebar({
       <div data-tauri-drag-region className="relative h-10 shrink-0">
         <button
           type="button"
+          onClick={onHome}
+          aria-label="主页"
+          title={botsOpen ? "返回主页" : "主页"}
+          aria-current={botsOpen ? "page" : undefined}
+          className={cn(
+            "absolute right-9 top-1 flex size-8 items-center justify-center rounded-lg transition hover:bg-surface/70 hover:text-ink",
+            botsOpen ? "bg-rail text-ink" : "text-muted",
+            collapsed && "hidden",
+          )}
+        >
+          <House className="size-4" strokeWidth={1.8} />
+        </button>
+        <button
+          type="button"
           onClick={onToggle}
           aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"}
           title={collapsed ? "展开侧边栏" : "收起侧边栏"}
@@ -401,55 +426,101 @@ export function Sidebar({
           <PanelIcon side="left" />
         </button>
       </div>
-      {!collapsed && (
-        <div className="space-y-0.5 px-3 pt-1">
-        <button
-          type="button"
-          onClick={() => {
-            startDraft();
-            onCloseAutomations();
-          }}
-          className="flex h-[34px] w-full items-center gap-2 rounded-[10px] px-2 text-[13px] font-semibold text-ink transition hover:bg-rail"
-        >
-          <Plus className="size-4 shrink-0 text-muted" strokeWidth={2} />
-          <span className="flex-1 text-left">新建任务</span>
-          <span className="text-[10.5px] font-medium tracking-wide text-faint">⌘N</span>
-        </button>
 
-        <button
-          type="button"
-          onClick={onOpenSearch}
-          className="flex h-[34px] w-full items-center gap-2 rounded-[10px] px-2 text-[13px] font-medium text-ink-soft transition hover:bg-rail hover:text-ink"
-        >
-          <Search className="size-4 shrink-0 text-muted" strokeWidth={1.8} />
-          <span className="flex-1 text-left">搜索</span>
-        </button>
-        <button
-          type="button"
-          onClick={onOpenAutomations}
-          className="flex h-[34px] w-full items-center gap-2 rounded-[10px] px-2 text-[13px] font-medium text-ink-soft transition hover:bg-rail hover:text-ink"
-        >
-          <CalendarClock className="size-4 shrink-0 text-muted" strokeWidth={1.8} />
-          <span className="flex-1 text-left">自动化</span>
-        </button>
+      <div
+        className={cn(
+          "mt-1.5 flex items-center justify-between px-4 pb-1.5",
+          collapsed && "hidden",
+        )}
+      >
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setView("workspaces")}
+            aria-label="本地工作区"
+            title="本地工作区"
+            aria-pressed={view === "workspaces"}
+            className={cn(
+              "flex size-7 items-center justify-center rounded-lg transition",
+              view === "workspaces"
+                ? "bg-rail text-ink"
+                : "text-faint hover:bg-rail/60 hover:text-ink",
+            )}
+          >
+            <FolderKanban className="size-3.5" strokeWidth={1.9} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setView("recent")}
+            aria-label="最近任务"
+            title="最近任务"
+            aria-pressed={view === "recent"}
+            className={cn(
+              "flex size-7 items-center justify-center rounded-lg transition",
+              view === "recent"
+                ? "bg-rail text-ink"
+                : "text-faint hover:bg-rail/60 hover:text-ink",
+            )}
+          >
+            <History className="size-3.5" strokeWidth={1.9} />
+          </button>
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            aria-label="搜索"
+            title="搜索"
+            className="flex size-7 items-center justify-center rounded-lg text-faint transition hover:bg-rail/60 hover:text-ink"
+          >
+            <Search className="size-3.5" strokeWidth={1.9} />
+          </button>
+          <button
+            type="button"
+            onClick={() => (botsOpen ? onCloseBots() : onOpenBots())}
+            aria-label="机器人军团"
+            title="机器人军团"
+            aria-pressed={botsOpen}
+            className={cn(
+              "flex size-7 items-center justify-center rounded-lg transition",
+              botsOpen
+                ? "bg-rail text-ink"
+                : "text-faint hover:bg-rail/60 hover:text-ink",
+            )}
+          >
+            <Bot className="size-3.5" strokeWidth={1.9} />
+          </button>
         </div>
-      )}
-
-      <div className={cn("mt-5 border-b border-line/80 px-3 pb-3", collapsed && "hidden")}>
-        <div className="flex items-center justify-between px-2 pb-1">
-          <span className="text-[10.5px] font-semibold uppercase tracking-[0.14em] text-faint">
-            本机工作区
-          </span>
+        {view === "workspaces" ? (
           <button
             type="button"
             onClick={openWorkspaceDialog}
             aria-label="新建工作区"
             title="新建工作区"
-            className="flex size-6 shrink-0 items-center justify-center rounded-lg text-faint transition hover:bg-surface/60 hover:text-ink"
+            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-faint transition hover:bg-surface/60 hover:text-ink"
           >
             <Plus className="size-3.5" strokeWidth={2} />
           </button>
-        </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              startDraft();
+              onCloseBots();
+            }}
+            aria-label="新建临时任务"
+            title="新建临时任务"
+            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-faint transition hover:bg-surface/60 hover:text-ink"
+          >
+            <Plus className="size-3.5" strokeWidth={2} />
+          </button>
+        )}
+      </div>
+
+      <div ref={recentFadeRef} className={cn("relative min-h-0 flex-1", collapsed && "hidden")}>
+      <div
+        ref={recentScrollRef}
+        className="scroll-thin h-full overflow-y-auto px-3 pb-3 pt-1"
+      >
+      {view === "workspaces" && (
         <div className="space-y-0.5">
           {workspaces.map((workspace) => {
             const active = workspace.id === activeWorkspaceId;
@@ -551,7 +622,7 @@ export function Sidebar({
                         active={session.id === activeSessionId}
                         running={Boolean(runningTasks[session.id])}
                         onOpen={() => {
-                          onCloseAutomations();
+                          onCloseBots();
                           if (!active) void switchWorkspace(workspace.id);
                           void openSession(session.id);
                         }}
@@ -577,79 +648,55 @@ export function Sidebar({
             </>
           )}
         </div>
-      </div>
-
-      <div className={cn("mt-5 flex items-center justify-between px-5 pb-2", collapsed && "hidden")}>
-        <span className="text-[10.5px] font-semibold uppercase tracking-[0.14em] text-faint">
-          最近任务
-        </span>
-        <div className="flex items-center gap-1">
-          {unassignedSessions.length > 0 && (
-            <span className="text-[10.5px] font-medium text-faint">{unassignedSessions.length}</span>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              startDraft();
-              onCloseAutomations();
-            }}
-            aria-label="新建临时任务"
-            title="新建临时任务"
-            className="flex size-6 shrink-0 items-center justify-center rounded-lg text-faint transition hover:bg-surface/60 hover:text-ink"
-          >
-            <Plus className="size-3.5" strokeWidth={2} />
-          </button>
-        </div>
-      </div>
-
-      <div ref={recentFadeRef} className={cn("relative min-h-0 flex-1", collapsed && "hidden")}>
-      <div
-        ref={recentScrollRef}
-        className="scroll-thin h-full space-y-1 overflow-y-auto px-3 pb-3"
-      >
-        <div className="space-y-0.5 pl-2">
-          {unassignedSessions.map((session) => (
-            <SessionRow
-              key={session.id}
-              session={session}
-              active={session.id === activeSessionId}
-              running={Boolean(runningTasks[session.id])}
-              onOpen={() => {
-                onCloseAutomations();
-                void openSession(session.id);
-              }}
-              onDelete={() => void removeSession(session.id)}
-            />
-          ))}
-        </div>
-
-        {unassignedSessions.length === 0 && (
-          <div className="px-3 pt-6 text-center text-[12px] text-faint">
-            没有最近任务
+      )}
+      {view === "recent" && (
+        <>
+          <div className="space-y-0.5 pl-2">
+            {unassignedSessions.map((session) => (
+              <SessionRow
+                key={session.id}
+                session={session}
+                active={session.id === activeSessionId}
+                running={Boolean(runningTasks[session.id])}
+                onOpen={() => {
+                  onCloseBots();
+                  void openSession(session.id);
+                }}
+                onDelete={() => void removeSession(session.id)}
+              />
+            ))}
           </div>
-        )}
+
+          {unassignedSessions.length === 0 && (
+            <div className="px-3 pt-6 text-center text-[12px] text-faint">
+              没有最近任务
+            </div>
+          )}
+        </>
+      )}
       </div>
       <div aria-hidden="true" className="scroll-fade-top" />
       <div aria-hidden="true" className="scroll-fade-bottom" />
       </div>
 
-      <div className={cn("p-2", collapsed && "hidden")}>
+      <div className={cn("flex items-center gap-1 p-2", collapsed && "hidden")}>
         <button
           type="button"
           onClick={openSettings}
           aria-label="设置"
           title="设置"
-          className="flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface/60 hover:text-ink"
+          className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted transition hover:bg-surface/60 hover:text-ink"
         >
           <Settings className="size-4" strokeWidth={1.8} />
         </button>
+        <BalanceWidget collapsed={false} />
       </div>
 
       {collapsed && (
         <div className="pointer-events-none absolute inset-0 z-10">
           <div
             aria-hidden="true"
-            className="absolute bottom-[74px] left-1/2 top-[276px] w-px -translate-x-1/2 border-l border-dashed border-line-strong/80"
+            className="absolute bottom-[110px] left-1/2 top-[276px] w-px -translate-x-1/2 border-l border-dashed border-line-strong/80"
           />
           <nav
             aria-label="快捷入口"
@@ -657,9 +704,22 @@ export function Sidebar({
           >
             <button
               type="button"
+              onClick={onHome}
+              aria-label="主页"
+              title={botsOpen ? "返回主页" : "主页"}
+              aria-current={botsOpen ? "page" : undefined}
+              className={cn(
+                "flex size-9 items-center justify-center rounded-xl transition hover:bg-canvas hover:text-ink",
+                botsOpen ? "bg-rail text-ink" : "text-muted",
+              )}
+            >
+              <House className="size-[18px]" strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 startDraft();
-                onCloseAutomations();
+                onCloseBots();
               }}
               aria-label="新建任务"
               title="新建任务"
@@ -678,12 +738,15 @@ export function Sidebar({
             </button>
             <button
               type="button"
-              onClick={onOpenAutomations}
-              aria-label="自动化"
-              title="自动化"
-              className="flex size-9 items-center justify-center rounded-xl text-muted transition hover:bg-canvas hover:text-ink"
+              onClick={onOpenBots}
+              aria-label="机器人军团"
+              title="机器人军团"
+              className={cn(
+                "flex size-9 items-center justify-center rounded-xl transition hover:bg-canvas hover:text-ink",
+                botsOpen ? "bg-rail text-ink" : "text-muted",
+              )}
             >
-              <CalendarClock className="size-[18px]" strokeWidth={1.8} />
+              <Bot className="size-[18px]" strokeWidth={1.8} />
             </button>
             <button
               type="button"
@@ -702,14 +765,15 @@ export function Sidebar({
               className="relative flex size-9 items-center justify-center rounded-xl text-muted transition hover:bg-canvas hover:text-ink"
             >
               <History className="size-[18px]" strokeWidth={1.8} />
-              {sessions.length > 0 && (
+              {visibleSessions.length > 0 && (
                 <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 text-[9.5px] font-semibold leading-none text-white ring-2 ring-surface">
-                  {sessions.length > 99 ? "99+" : sessions.length}
+                  {visibleSessions.length > 99 ? "99+" : visibleSessions.length}
                 </span>
               )}
             </button>
           </nav>
           <div className="pointer-events-auto absolute bottom-3 left-1.5 flex w-11 flex-col items-center rounded-[22px] border border-line bg-surface p-1 shadow-[0_10px_26px_-20px_rgba(15,23,42,0.45),0_1px_2px_rgba(15,23,42,0.04)]">
+            <BalanceWidget collapsed />
             <button
               type="button"
               onClick={openSettings}

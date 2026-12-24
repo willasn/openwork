@@ -90,14 +90,16 @@ fn transform_secret_map(parent: &mut Value, key: &str, seal_mode: bool) {
 }
 
 fn transform_models(value: &mut Value, seal_mode: bool) {
-    let Some(providers) = value.get_mut("providers").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for provider in providers {
-        if seal_mode {
-            seal_field(provider, "apiKey");
-        } else {
-            open_field(provider, "apiKey");
+    for key in ["providers", "mediaProviders"] {
+        let Some(providers) = value.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for provider in providers {
+            if seal_mode {
+                seal_field(provider, "apiKey");
+            } else {
+                open_field(provider, "apiKey");
+            }
         }
     }
 }
@@ -330,6 +332,22 @@ mod tests {
             "sk-plain-123456"
         );
         assert_eq!(value["providers"][1]["apiKey"].as_str().unwrap(), "");
+    }
+
+    #[test]
+    fn transform_models_seals_media_provider_api_key() {
+        let mut value = json!({
+            "providers": [],
+            "mediaProviders": [{"id": "m1", "apiKey": "sk-media-123456"}]
+        });
+        transform_config_value("models.json", &mut value, true);
+        let stored = value["mediaProviders"][0]["apiKey"].as_str().unwrap().to_string();
+        assert_ne!(stored, "sk-media-123456");
+        transform_config_value("models.json", &mut value, false);
+        assert_eq!(
+            value["mediaProviders"][0]["apiKey"].as_str().unwrap(),
+            "sk-media-123456"
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ type MockWindow = Window & {
 
 test.beforeEach(async ({ page }) => {
   await page.goto("/");
-  await expect(page.getByRole("button", { name: /新建任务/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: "主页" })).toBeVisible();
 });
 
 test("启动后渲染会话、消息与右侧工作台", async ({ page }) => {
@@ -27,8 +27,16 @@ test("启动后渲染会话、消息与右侧工作台", async ({ page }) => {
   await processToggle.click();
   await expect(processToggle).toHaveAttribute("aria-expanded", "true");
   await expect(page.getByText("已思考", { exact: true })).toBeVisible();
-  await expect(page.getByText("先列出工作区目录，再读取关键文件确认内容，最后给出摘要。")).toBeHidden();
-  await page.getByRole("button", { name: "展开思考过程" }).click();
+  const reasoningToggle = page.getByRole("button", { name: "展开思考过程" });
+  await expect(reasoningToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(
+    page.getByTitle("先列出工作区目录，再读取关键文件确认内容，最后给出摘要。"),
+  ).toBeVisible();
+  await reasoningToggle.click();
+  await expect(page.getByRole("button", { name: "收起思考过程" })).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
   await expect(page.getByText("先列出工作区目录，再读取关键文件确认内容，最后给出摘要。")).toBeVisible();
   await expect(page.getByText("我先看一下工作区里的资料。")).toBeVisible();
   await expect(page.locator("section").getByText("查看目录")).toBeVisible();
@@ -81,7 +89,7 @@ test("收起侧边栏后显示竖排快捷入口并可展开搜索与设置", as
   await page.getByRole("button", { name: "收起侧边栏" }).click();
   const rail = page.getByRole("navigation", { name: "快捷入口" });
   await expect(rail).toBeVisible();
-  for (const name of ["新建任务", "搜索", "自动化", "工作区", "最近任务"]) {
+  for (const name of ["新建任务", "搜索", "机器人军团", "工作区", "最近任务"]) {
     await expect(rail.getByRole("button", { name })).toBeVisible();
   }
   await expect(rail.getByRole("button", { name: "最近任务" })).toContainText("2");
@@ -99,11 +107,13 @@ test("收起侧边栏后显示竖排快捷入口并可展开搜索与设置", as
   await expect(page.getByRole("heading", { name: "常规", exact: true })).toBeVisible();
 });
 
-test("收起侧边栏后可直接进入自动化与新建任务", async ({ page }) => {
+test("收起侧边栏后可直接进入机器人军团与新建任务", async ({ page }) => {
   await page.getByRole("button", { name: "收起侧边栏" }).click();
   const rail = page.getByRole("navigation", { name: "快捷入口" });
-  await rail.getByRole("button", { name: "自动化" }).click();
-  await expect(page.getByRole("heading", { name: "自动化", exact: true })).toBeVisible();
+  await rail.getByRole("button", { name: "机器人军团" }).click();
+  await expect(
+    page.getByRole("heading", { name: "机器人军团", exact: true }),
+  ).toBeVisible();
 
   await rail.getByRole("button", { name: "新建任务" }).click();
   await expect(
@@ -111,8 +121,37 @@ test("收起侧边栏后可直接进入自动化与新建任务", async ({ page 
   ).toBeVisible();
 });
 
+test("机器人军团可创建机器人、立即执行并对话", async ({ page }) => {
+  await page.getByRole("button", { name: "机器人军团" }).click();
+  await expect(
+    page.getByRole("heading", { name: "机器人军团", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("小图", { exact: true }).first()).toBeVisible();
+
+  await page.getByRole("button", { name: "新建机器人" }).first().click();
+  await expect(page.getByRole("heading", { name: "新建机器人" })).toBeVisible();
+  await page.getByRole("button", { name: "资讯研究员", exact: true }).click();
+  await expect(page.getByLabel("机器人名称")).toHaveValue("知更");
+  await page.getByRole("button", { name: "创建", exact: true }).click();
+
+  await expect(page.getByRole("heading", { name: "知更", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "工作记录", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "立即执行", exact: true }).click();
+  await expect(page.getByText("已完成「行业晨报」（模拟运行结果）。").first()).toBeVisible();
+  await expect(page.getByText("已完成", { exact: true }).first()).toBeVisible();
+
+  await page.getByRole("button", { name: "对话", exact: true }).first().click();
+  const backToBot = page.getByRole("button", { name: "回到机器人" });
+  await expect(backToBot).toBeVisible();
+  await expect(page.locator("aside").getByText("知更 · 对话")).toHaveCount(0);
+
+  await backToBot.click();
+  await expect(page.getByRole("heading", { name: "知更", exact: true })).toBeVisible();
+  await expect(page.getByText("已完成「行业晨报」（模拟运行结果）。").first()).toBeVisible();
+});
+
 test("新建任务并发送消息后收到流式回复", async ({ page }) => {
-  await page.getByRole("button", { name: /新建任务/ }).click();
+  await page.getByRole("button", { name: "主页" }).click();
   await expect(
     page.getByRole("heading", { name: "Create with Openwork" }),
   ).toBeVisible();
@@ -122,7 +161,7 @@ test("新建任务并发送消息后收到流式回复", async ({ page }) => {
 
   await expect(page.getByText("帮我整理本周的会议纪要", { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/这是本地模拟回复/)).toBeVisible({ timeout: 5000 });
-  await expect(page.getByText("mock-model", { exact: true })).toBeVisible();
+  await expect(page.getByTitle("mock-model")).toBeVisible();
   await expect(page.getByText("128 tok/s")).toBeVisible();
   const tokens = page.getByRole("button", { name: "Token 用量 1.3K" });
   await expect(tokens).toBeVisible();
@@ -142,7 +181,7 @@ test("新建任务并发送消息后收到流式回复", async ({ page }) => {
 });
 
 test("输入框斜杠呼出分类菜单并可用键盘切换与选择", async ({ page }) => {
-  await page.getByRole("button", { name: /新建任务/ }).click();
+  await page.getByRole("button", { name: "主页" }).click();
   const input = page.getByLabel("输入任务内容");
 
   await input.fill("/");
@@ -195,7 +234,7 @@ test("输入框斜杠呼出分类菜单并可用键盘切换与选择", async ({
 });
 
 test("对话进行中可点击停止中断", async ({ page }) => {
-  await page.getByRole("button", { name: /新建任务/ }).click();
+  await page.getByRole("button", { name: "主页" }).click();
   await page.getByLabel("输入任务内容").fill("整理季度复盘");
   await page.getByRole("button", { name: "发送" }).click();
 
@@ -209,7 +248,7 @@ test("对话进行中可点击停止中断", async ({ page }) => {
 });
 
 test("新建任务默认不指定工作区，可在输入框选择工作区", async ({ page }) => {
-  await page.getByRole("button", { name: /新建任务/ }).click();
+  await page.getByRole("button", { name: "主页" }).click();
   const picker = page.getByRole("button", { name: "选择工作区", exact: true });
   await expect(picker).toBeVisible();
 
@@ -235,7 +274,8 @@ test("新建任务默认不指定工作区，可在输入框选择工作区", as
   expect(workspaceId).toBe("ws-demo");
 });
 
-test("最近任务可从标题栏新建临时任务", async ({ page }) => {
+test("最近任务可从侧边栏新建临时任务", async ({ page }) => {
+  await page.getByRole("button", { name: "最近任务" }).click();
   await page.getByRole("button", { name: "新建临时任务" }).click();
   await expect(
     page.getByRole("heading", { name: "Create with Openwork" }),
@@ -308,6 +348,52 @@ test("审批弹窗允许执行后关闭并记录审计", async ({ page }) => {
   expect(auditDecision).toBe("allowed");
 });
 
+test("可配置图视频生成模型并选择默认生成模型", async ({ page }) => {
+  await page.getByRole("button", { name: /^设置/ }).click();
+  await page
+    .getByRole("navigation", { name: "设置导航" })
+    .getByRole("button", { name: "图视频生成" })
+    .click();
+
+  // 生图模型
+  await page.getByRole("button", { name: "新建", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "新建生成模型" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "生图模型接口协议" })).toContainText(
+    "OpenAI Images",
+  );
+  await page.getByRole("combobox", { name: "生图模型接口协议" }).click();
+  await page.getByRole("option", { name: "火山方舟 Seedream" }).click();
+  await expect(page.getByLabel("接口地址（Base URL）")).toHaveValue(
+    "https://ark.cn-beijing.volces.com/api/v3",
+  );
+  await page.getByLabel("API Key", { exact: true }).fill("sk-media");
+  await page.getByLabel("Model ID", { exact: true }).fill("doubao-seedream-4-0");
+  await page.getByRole("button", { name: "添加 Model ID" }).click();
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByText("生成模型已添加")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "新建生成模型" })).toBeHidden();
+  await expect(page.getByLabel("默认生图模型")).toBeVisible();
+
+  // 生视频模型
+  await page.getByRole("button", { name: "新建", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "新建生成模型" })).toBeVisible();
+  await page.getByRole("button", { name: "生视频", exact: true }).click();
+  await expect(page.getByRole("combobox", { name: "生视频模型接口协议" })).toContainText(
+    "火山方舟 Seedance",
+  );
+  await page.getByLabel("API Key", { exact: true }).fill("sk-media");
+  await page.getByLabel("Model ID", { exact: true }).fill("doubao-seedance-1-0");
+  await page.getByRole("button", { name: "添加 Model ID" }).click();
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "新建生成模型" })).toBeHidden();
+  await expect(page.getByLabel("默认生视频模型")).toBeVisible();
+  await expect(page.getByText("doubao-seedream-4-0", { exact: true })).toBeVisible();
+  await expect(page.getByText("doubao-seedance-1-0", { exact: true })).toBeVisible();
+
+  await page.getByLabel("默认生视频模型").selectOption({ label: "火山方舟 Seedance" });
+  await expect(page.getByText("默认生视频模型已更新")).toBeVisible();
+});
+
 test("设置弹窗通过添加模型弹窗保存模型配置", async ({ page }) => {
   await page.getByRole("button", { name: /^设置/ }).click();
   await page.getByRole("navigation", { name: "设置导航" }).getByRole("button", { name: "模型" }).click();
@@ -347,8 +433,10 @@ test("设置弹窗通过添加模型弹窗保存模型配置", async ({ page }) 
 
   await expect(page.getByText("模型已添加")).toBeVisible();
   await expect(page.getByRole("heading", { name: "添加模型" })).toBeHidden();
-  await expect(page.getByText("自定义模型")).toBeVisible();
   const settingsDialog = page.getByRole("dialog", { name: "设置" });
+  await expect(
+    settingsDialog.getByRole("button", { name: "编辑 本地模型 等 2 个模型" }),
+  ).toBeVisible();
   await expect(settingsDialog.getByText("本地模型", { exact: true })).toBeVisible();
   await expect(settingsDialog.getByText("GPT-4o Mini", { exact: true })).toBeVisible();
   await expect(settingsDialog.getByText("my-local-model", { exact: true })).toBeVisible();
@@ -376,6 +464,8 @@ test("设置弹窗通过添加模型弹窗保存模型配置", async ({ page }) 
       capabilities: ["vision", "thinking"],
       thinkingEfforts: ["medium", "high"],
       thinkingEffort: "medium",
+      kind: "chat",
+      protocol: "",
     },
     "gpt-4o-mini": {
       contextWindows: ["200K", "400K", "600K", "800K", "1M"],
@@ -383,6 +473,8 @@ test("设置弹窗通过添加模型弹窗保存模型配置", async ({ page }) 
       capabilities: [],
       thinkingEfforts: [],
       thinkingEffort: "",
+      kind: "chat",
+      protocol: "",
     },
   });
   expect(saved.model).toBe("my-local-model");
@@ -487,8 +579,8 @@ test("添加模型弹窗支持 DeepSeek 预设并默认开启思考模式", asyn
     apiType: "chat_completions",
     baseUrl: "https://api.deepseek.com",
     modelIds: ["deepseek-flash"],
-    capabilities: ["thinking"],
-    thinkingEffort: "medium",
+    capabilities: ["vision", "thinking"],
+    thinkingEffort: "high",
   });
 
   await page.getByRole("button", { name: "编辑 DeepSeek" }).click();
@@ -496,12 +588,12 @@ test("添加模型弹窗支持 DeepSeek 预设并默认开启思考模式", asyn
   await page.getByRole("button", { name: "关闭编辑模型" }).click();
 });
 
-test("添加模型弹窗支持 OpenCodeGo 预设与 Anthropic 协议并可编辑模型服务", async ({ page }) => {
+test("添加模型弹窗支持 OpenCode Go 预设与 Anthropic 协议并可编辑模型服务", async ({ page }) => {
   await page.getByRole("button", { name: /^设置/ }).click();
   await page.getByRole("navigation", { name: "设置导航" }).getByRole("button", { name: "模型" }).click();
   await page.getByRole("button", { name: "添加模型", exact: true }).click();
   await page.getByRole("combobox", { name: "供应商" }).click();
-  await page.getByRole("option", { name: "OpenCodeGo" }).click();
+  await page.getByRole("option", { name: "OpenCode Go" }).click();
   await expect(page.getByLabel("接口地址（Base URL）")).toHaveValue(
     "https://opencode.ai/inference/go/openai/v1",
   );
@@ -514,7 +606,7 @@ test("添加模型弹窗支持 OpenCodeGo 预设与 Anthropic 协议并可编辑
   await page.getByRole("checkbox", { name: "claude-sonnet-4-5" }).check();
   await page.getByRole("button", { name: "完成" }).click();
   await page.getByRole("button", { name: "保存", exact: true }).click();
-  await expect(page.getByText("OpenCodeGo")).toBeVisible();
+  await expect(page.getByRole("button", { name: "编辑 OpenCode Go" })).toBeVisible();
   await expect(page.getByRole("button", { name: "设为当前" })).toHaveCount(0);
 
   const countBefore = await page.evaluate(
@@ -523,11 +615,11 @@ test("添加模型弹窗支持 OpenCodeGo 预设与 Anthropic 协议并可编辑
   const openCodeId = await page.evaluate(
     () =>
       (window as MockWindow).__openworkMock.state.modelProviders.find(
-        (provider) => provider.name === "OpenCodeGo",
+        (provider) => provider.name === "OpenCode Go",
       )?.id,
   );
 
-  await page.getByRole("button", { name: "编辑 OpenCodeGo" }).click();
+  await page.getByRole("button", { name: "编辑 OpenCode Go" }).click();
   await expect(page.getByRole("heading", { name: "编辑模型" })).toBeVisible();
   await expect(page.getByLabel("接口地址（Base URL）")).toHaveValue("https://api.anthropic.com");
   const displayNameInput = page.getByLabel("claude-sonnet-4-5 的显示名称");
@@ -538,7 +630,7 @@ test("添加模型弹窗支持 OpenCodeGo 预设与 Anthropic 协议并可编辑
 
   const afterEdit = await page.evaluate(() => {
     const state = (window as MockWindow).__openworkMock.state;
-    const provider = state.modelProviders.find((item) => item.name === "OpenCodeGo");
+    const provider = state.modelProviders.find((item) => item.name === "OpenCode Go");
     return {
       count: state.modelProviders.length,
       id: provider?.id,
@@ -551,7 +643,7 @@ test("添加模型弹窗支持 OpenCodeGo 预设与 Anthropic 协议并可编辑
   expect(afterEdit.modelIds).toEqual(["claude-sonnet-4-5"]);
   expect(afterEdit.modelNames?.["claude-sonnet-4-5"]).toBe("Claude Sonnet");
 
-  await page.getByRole("button", { name: "编辑 演示模型服务" }).click();
+  await page.getByRole("button", { name: "编辑 mock-model 等 2 个模型" }).click();
   await expect(page.getByRole("heading", { name: "编辑模型" })).toBeVisible();
   await expect(page.getByLabel("接口地址（Base URL）")).toHaveValue("https://api.openai.com/v1");
   await expect(page.getByLabel("API Key", { exact: true })).toHaveAttribute(
@@ -743,7 +835,7 @@ test("输入框底部显示上下文使用率并可压缩上下文", async ({ pa
 });
 
 test("输入框工作区右侧可切换权限模式", async ({ page }) => {
-  await page.getByRole("button", { name: /新建任务/ }).click();
+  await page.getByRole("button", { name: "主页" }).click();
 
   const trigger = page.getByRole("button", { name: "权限模式：每次询问" });
   await expect(trigger).toBeVisible();
@@ -816,6 +908,11 @@ test("点击加号新建工作区后可切换并显示空任务列表", async ({
   await expect(page.getByLabel("工作区名称")).toHaveValue("project-a");
 
   await page.getByLabel("工作区名称").fill("项目 A");
+  await expect(page.getByLabel("AGENTS 规则")).toBeChecked();
+  await expect(page.getByLabel("AGENTS 规则")).toBeEnabled();
+  await expect(page.getByLabel("规则类型 OpenWork")).toBeChecked();
+  await page.getByLabel("规则类型 Qoder").check();
+  await expect(page.getByText(".qoder/rules", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "选择图标 机器人" }).click();
   await page.getByRole("button", { name: "选择颜色 蓝色" }).click();
   await page.getByRole("button", { name: "创建", exact: true }).click();
@@ -823,7 +920,7 @@ test("点击加号新建工作区后可切换并显示空任务列表", async ({
   await expect(page.getByRole("heading", { name: "新建工作区" })).toBeHidden();
   const workspaceButton = page.getByRole("button", { name: /项目 A/ }).first();
   await expect(workspaceButton).toBeVisible();
-  await expect(page.getByText("还没有任务。")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Create with Openwork" })).toBeVisible();
   await expect(page.getByRole("button", { name: /项目 A/ }).last()).toBeVisible();
 
   const saved = await page.evaluate(() => (window as MockWindow).__openworkMock.state.workspaces.at(-1));
@@ -831,9 +928,43 @@ test("点击加号新建工作区后可切换并显示空任务列表", async ({
   expect(saved?.folders).toEqual(["/Users/demo/project-a"]);
   expect(saved?.icon).toBe("bot");
   expect(saved?.color).toBe("#3b82f6");
+  expect(saved?.ruleProviders).toEqual(["openwork", "qoder"]);
+  expect(saved?.includeAgents).toBe(true);
 
   await page.getByRole("button", { name: "演示工作区" }).click();
   await expect(page.getByRole("button", { name: /整理工作区资料/ }).first()).toBeVisible();
+});
+
+test("新建规则类型后可在工作区弹窗中选择", async ({ page }) => {
+  await page.getByRole("button", { name: /^设置/ }).click();
+  await page.getByRole("button", { name: "规则与记忆" }).click();
+  await expect(page.getByLabel("编辑 OpenWork")).toHaveCount(0);
+  await page.getByRole("button", { name: "新建规则类型" }).click();
+  await page.getByLabel("类型名称").fill("Cursor");
+  await page.getByLabel("规则路径").fill(".cursor/rules");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByLabel("类型名称")).toBeHidden();
+  await page.getByRole("button", { name: "编辑 Cursor" }).click();
+  await page.getByLabel("规则路径").fill(".cursor/rules2");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByLabel("类型名称")).toBeHidden();
+  const providers = await page.evaluate(
+    () => (window as unknown as MockWindow).__openworkMock.state.ruleProviders,
+  );
+  const custom = providers.find((item) => item.label === "Cursor");
+  expect(custom?.directory).toBe(".cursor/rules2");
+
+  await page.getByRole("button", { name: "返回应用" }).click();
+  await page.getByRole("button", { name: "新建工作区" }).click();
+  await page.getByRole("button", { name: /点击添加可读写文件夹/ }).click();
+  await page.getByLabel("规则类型 Cursor").check();
+  await expect(page.getByText(".cursor/rules2", { exact: true })).toBeVisible();
+  await page.getByLabel("工作区名称").fill("项目 B");
+  await page.getByRole("button", { name: "创建", exact: true }).click();
+  const saved = await page.evaluate(
+    () => (window as unknown as MockWindow).__openworkMock.state.workspaces.at(-1),
+  );
+  expect(saved?.ruleProviders).toEqual(["openwork", custom?.id]);
 });
 
 test("工具标签可切换、收起并保护未保存的修改", async ({ page }) => {
@@ -951,8 +1082,8 @@ test("设置按四组导航，搜索可直接加载并保存权限", async ({ pa
   const nav = dialog.getByRole("navigation", { name: "设置导航" });
   const groups = {
     基础设置: ["常规"],
-    智能体: ["模型", "规则与记忆"],
-    工具与扩展: ["内置工具", "MCP连接器", "skill技能"],
+    智能体: ["模型", "图视频生成", "规则与记忆"],
+    工具与扩展: ["内置工具", "MCP连接器", "SKILL技能"],
     安全与系统: ["权限", "运行环境"],
   };
   await expect(dialog.getByRole("heading", { level: 2 })).toHaveText("常规");
@@ -968,9 +1099,9 @@ test("设置按四组导航，搜索可直接加载并保存权限", async ({ pa
   await search.fill("终端与进程");
   await expect(dialog.getByRole("heading", { level: 2 })).toHaveText("权限");
   await expect(dialog.getByRole("heading", { level: 3 })).toHaveText([
-    "文件操作", "终端与进程", "网络访问", "电脑控制", "外部工具", "命令规则",
+    "文件操作", "终端与进程", "网络访问", "浏览器", "电脑控制", "内容生成", "外部工具", "命令规则",
   ]);
-  await expect(dialog.getByRole("combobox", { name: / 权限$/ })).toHaveCount(16);
+  await expect(dialog.getByRole("combobox", { name: / 权限$/ })).toHaveCount(21);
   const permission = dialog.getByLabel("terminal_run 权限");
   await permission.selectOption("ask");
   await dialog.getByRole("button", { name: "保存权限规则" }).click();
@@ -979,7 +1110,7 @@ test("设置按四组导航，搜索可直接加载并保存权限", async ({ pa
   await search.fill("Python");
   await expect(dialog.getByRole("heading", { name: "运行环境" })).toBeInViewport();
   await search.clear();
-  await expect(nav.getByRole("group")).toHaveCount(4);
+  await expect(nav.getByRole("group")).toHaveCount(5);
 });
 
 test("常规设置可按主题和本地历史搜索并切换主题", async ({ page }) => {
@@ -1027,29 +1158,28 @@ test("常规设置中可查看本地历史缓存并清理历史", async ({ page 
   await expect(page.getByRole("button", { name: /写一份周报/ })).toHaveCount(0);
 });
 
-test("设置中可切换规则类型并编辑记忆", async ({ page }) => {
+test("设置中可编辑规则与记忆", async ({ page }) => {
   await page.getByRole("button", { name: /^设置/ }).click();
   await page.getByRole("button", { name: "规则与记忆" }).click();
   await expect(page.getByRole("heading", { name: "规则与记忆" })).toBeVisible();
+  await expect(page.getByLabel("规则类型")).toHaveCount(0);
 
-  const provider = page.getByLabel("规则类型");
-  await expect(provider).toHaveValue("openwork");
-  await provider.selectOption("qoder");
-  await expect(provider).toHaveValue("qoder");
-  await expect(page.getByText(".qoder/rules", { exact: true })).toBeVisible();
-  const updatedProvider = await page.evaluate(
-    () =>
-      (window as unknown as MockWindow).__openworkMock.state.workspaces.find(
-        (item) => item.id === "ws-demo",
-      )?.ruleProvider,
-  );
-  expect(updatedProvider).toBe("qoder");
-
-  await page.getByRole("button", { name: "新建规则" }).click();
-  await expect(page.getByLabel("规则内容")).toBeVisible();
-  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "新建规则", exact: true }).click();
+  await page.getByPlaceholder("规则名称，例如 project_rules").fill("global_style");
+  await page.getByLabel("规则内容").fill("---\ntrigger: always_on\n---\n全局规则正文");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.getByLabel("规则内容")).toBeHidden();
-  await expect(page.getByRole("heading", { name: "规则与记忆", exact: true })).toBeVisible();
+  await expect(page.getByText("global_style", { exact: true })).toBeVisible();
+  const globalRules = await page.evaluate(
+    () => (window as unknown as MockWindow).__openworkMock.state.globalRules,
+  );
+  expect(globalRules).toHaveLength(1);
+  expect(globalRules[0]?.scope).toBe("global");
+  await page.getByRole("switch", { name: "启用规则 global_style" }).click();
+  await expect(page.getByRole("switch", { name: "启用规则 global_style" })).toHaveAttribute(
+    "aria-checked",
+    "false",
+  );
 
   await page.getByRole("button", { name: "编辑用户记忆" }).click();
   await page.getByLabel("记忆内容").fill("## 摘要\n回答保持简洁");
@@ -1083,7 +1213,7 @@ test("设置中可测试 Git 仓库并同步配置，测试通过前禁用同步
   await expect(syncButton).toBeEnabled();
 
   await syncButton.click();
-  await expect(page.getByText(/已同步 4 个文件到 git\.example\.com\/acme\/openwork-config@sync/)).toBeVisible();
+  await expect(page.getByText("已完成", { exact: true }).first()).toBeVisible();
   const calls = await page.evaluate(() =>
     (window as unknown as MockWindow).__openworkMock.state.calls
       .filter((call) => call.command === "test_git_sync" || call.command === "sync_git_config")
@@ -1105,12 +1235,10 @@ test("设置中可测试 Git 仓库并同步配置，测试通过前禁用同步
   await page.evaluate(() =>
     (window as unknown as MockWindow).__openworkMock.emitGitAutoSync({
       ok: true,
-      message: "已自动同步 4 个文件到 git.example.com/acme/openwork-config@sync",
+      message: "已完成",
     }),
   );
-  const autoSyncNotice = page.getByText(
-    "已自动同步 4 个文件到 git.example.com/acme/openwork-config@sync",
-  );
+  const autoSyncNotice = page.getByRole("button", { name: "已完成", exact: true });
   await expect(autoSyncNotice).toBeVisible();
   await expect(autoSyncNotice).toBeHidden({ timeout: 3500 });
 
@@ -1266,4 +1394,44 @@ test("会话可导出 Markdown、HTML 并复制 Markdown", async ({ page, contex
   const copied = await page.evaluate(() => navigator.clipboard.readText());
   expect(copied).toContain("# 整理工作区资料");
   expect(copied).toContain("## 用户");
+});
+
+test("左下角显示当前模型服务余额并随模型切换", async ({ page }) => {
+  await page.getByRole("button", { name: /^设置/ }).click();
+  await page.getByRole("navigation", { name: "设置导航" }).getByRole("button", { name: "模型" }).click();
+  await page.getByRole("button", { name: "添加模型", exact: true }).click();
+  await page.getByRole("combobox", { name: "供应商" }).click();
+  await page.getByRole("option", { name: "DeepSeek" }).click();
+  await page.getByLabel("API Key", { exact: true }).fill("sk-deepseek-1234");
+  await page.getByRole("button", { name: "选择 Model ID" }).click();
+  await page.getByRole("checkbox", { name: "deepseek-flash" }).check();
+  await page.getByRole("button", { name: "完成" }).click();
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "添加模型" })).toBeHidden();
+  await page.getByRole("button", { name: "返回应用" }).click();
+
+  const badge = page.getByRole("button", { name: "模型余额：DeepSeek" });
+  await expect(badge).toBeVisible();
+  await expect(badge).toContainText("¥28.60");
+
+  await badge.click();
+  const panel = page.getByRole("dialog", { name: "模型余额" });
+  await expect(panel).toBeVisible();
+  await expect(panel.getByText("DeepSeek", { exact: true })).toBeVisible();
+  await expect(panel.getByText("¥28.60", { exact: true })).toBeVisible();
+  await expect(panel.getByText("—", { exact: true }).first()).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+
+  await page.getByRole("button", { name: /^选择模型：/ }).click();
+  await page.getByRole("option", { name: "mock-model", exact: true }).click();
+  const unsupportedBadge = page.getByRole("button", { name: "模型余额：演示模型服务" });
+  await expect(unsupportedBadge).toBeVisible();
+  await expect(unsupportedBadge).toContainText("—");
+
+  await page.getByRole("button", { name: "收起侧边栏" }).click();
+  const wallet = page.getByRole("button", { name: "查看模型余额" });
+  await expect(wallet).toBeVisible();
+  await wallet.click();
+  await expect(page.getByRole("dialog", { name: "模型余额" })).toBeVisible();
 });

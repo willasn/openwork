@@ -11,6 +11,7 @@ import {
   GitBranch,
   Globe,
   History,
+  Image as ImageIcon,
   Loader2,
   Monitor,
   Moon,
@@ -32,10 +33,17 @@ import {
 } from "lucide-react";
 import { AddModelDialog } from "./AddModelDialog";
 import { McpImportDialog } from "./McpImportDialog";
+import { MediaModelDialog } from "./MediaModelDialog";
 import { McpServerDialog } from "./McpServerDialog";
 import { RulesPanel } from "./RulesPanel";
 import { api } from "../lib/api";
-import { THINKING_EFFORT_OPTIONS, resolveModelConfig } from "../lib/modelConfig";
+import {
+  THINKING_EFFORT_OPTIONS,
+  modelDisplayName,
+  protocolLabel,
+  providerModelLabel,
+  resolveModelConfig,
+} from "../lib/modelConfig";
 import type {
   ConfigFileName,
   ConfigFilesView,
@@ -43,6 +51,7 @@ import type {
   HistoryStats,
   McpServerInput,
   McpServerView,
+  MediaProvider,
   ModelConfig,
   ModelProvider,
   PermissionAction,
@@ -94,6 +103,13 @@ const SECTION_GROUPS = [
     items: [
       { id: "model", label: "模型", keywords: "模型服务 模型参数 接口 base url api key 上下文窗口 思考强度", icon: Cpu },
       {
+        id: "media",
+        label: "图视频生成",
+        keywords:
+          "图视频生成 内容生成 生图 生视频 图像生成 视频生成 图片 视频 生成模型 默认生图模型 默认生视频模型 seedream seedance qwen-image 万相 火山方舟 豆包 阿里云百炼 openai google",
+        icon: ImageIcon,
+      },
+      {
         id: "rules",
         label: "规则与记忆",
         keywords: "规则 记忆 rule rules memory agents trae qoder opencode codebuddy claude 约束",
@@ -111,7 +127,7 @@ const SECTION_GROUPS = [
         icon: SlidersHorizontal,
       },
       { id: "mcp", label: "MCP连接器", keywords: "MCP 服务 连接器 外部服务 工具 server stdio http", icon: Plug },
-      { id: "skills", label: "skill技能", keywords: "skill skills 技能库 模板", icon: Sparkles },
+      { id: "skills", label: "SKILL技能", keywords: "skill skills 技能库 模板", icon: Sparkles },
     ],
   },
   {
@@ -205,6 +221,13 @@ const PERMISSION_GROUPS = [
       { key: "window_focus", label: "激活窗口" },
       { key: "key_press", label: "键盘按键" },
       { key: "type_text", label: "输入文本" },
+    ],
+  },
+  {
+    title: "内容生成",
+    rows: [
+      { key: "generate_image", label: "生成图片" },
+      { key: "generate_video", label: "生成视频" },
     ],
   },
   { title: "外部工具", rows: [{ key: "mcp:*", label: "外部 MCP 工具（通配）" }] },
@@ -339,9 +362,12 @@ function SettingRow({
 export function SettingsDialog() {
   const bootstrap = useAppStore((state) => state.bootstrap);
   const modelProviders = useAppStore((state) => state.modelProviders);
+  const mediaProviders = useAppStore((state) => state.mediaProviders);
   const loadModelProviders = useAppStore((state) => state.loadModelProviders);
   const deleteModelProvider = useAppStore((state) => state.deleteModelProvider);
   const saveModelProvider = useAppStore((state) => state.saveModelProvider);
+  const deleteMediaProvider = useAppStore((state) => state.deleteMediaProvider);
+  const setActiveMediaModel = useAppStore((state) => state.setActiveMediaModel);
   const closeSettings = useAppStore((state) => state.closeSettings);
   const clearHistory = useAppStore((state) => state.clearHistory);
   const saveSettings = useAppStore((state) => state.saveSettings);
@@ -350,6 +376,25 @@ export function SettingsDialog() {
   const showToast = useAppStore((state) => state.showToast);
   const settings = bootstrap?.settings;
   const theme = settings?.theme ?? "light";
+  const mediaModelEntries = mediaProviders.flatMap((provider) =>
+    provider.modelIds.map((modelId) => ({
+      key: `${provider.id}:${modelId}`,
+      providerId: provider.id,
+      modelId,
+      kind: provider.kind,
+      label: modelDisplayName(provider, modelId),
+    })),
+  );
+  const imageModelEntries = mediaModelEntries.filter((item) => item.kind === "image");
+  const videoModelEntries = mediaModelEntries.filter((item) => item.kind === "video");
+  const activeImageKey =
+    settings?.activeImageProviderId && settings?.activeImageModelId
+      ? `${settings.activeImageProviderId}:${settings.activeImageModelId}`
+      : "";
+  const activeVideoKey =
+    settings?.activeVideoProviderId && settings?.activeVideoModelId
+      ? `${settings.activeVideoProviderId}:${settings.activeVideoModelId}`
+      : "";
 
   const [webSearchEnabled, setWebSearchEnabled] = useState(settings?.webSearchEnabled ?? false);
   const [computerControlEnabled, setComputerControlEnabled] = useState(
@@ -380,6 +425,11 @@ export function SettingsDialog() {
   const [addOpen, setAddOpen] = useState(false);
   const [editingProvider, setEditingProvider] = useState<ModelProvider | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [mediaDialog, setMediaDialog] = useState<{
+    kind: "image" | "video";
+    provider: MediaProvider | null;
+  } | null>(null);
+  const [deletingMediaId, setDeletingMediaId] = useState<string | null>(null);
   const [contextDrafts, setContextDrafts] = useState<Record<string, string>>({});
   const [thinkingDrafts, setThinkingDrafts] = useState<Record<string, string>>({});
   const [mcpServers, setMcpServers] = useState<McpServerView[]>([]);
@@ -655,14 +705,10 @@ export function SettingsDialog() {
   const runGitSync = async () => {
     if (!gitTested || gitTesting || gitSyncing) return;
     setGitSyncing(true);
-    setGitMessage(null);
+    setGitMessage({ tone: "ok", text: "同步中" });
     try {
-      const result = await api.syncGitConfig();
-      setGitMessage({
-        tone: "ok",
-        text: `已同步 ${result.files} 个文件到 ${result.fullName}@${result.branch}（${result.commit.slice(0, 7)}）`,
-      });
-      showToast("Git 同步完成", "info");
+      await api.syncGitConfig();
+      setGitMessage({ tone: "ok", text: "已完成" });
     } catch (caught) {
       setGitMessage({ tone: "error", text: errorMessage(caught) });
     } finally {
@@ -812,6 +858,7 @@ export function SettingsDialog() {
       });
       if (name === "models") {
         await loadModelProviders();
+        void useAppStore.getState().refreshProviderBalances();
       } else {
         if (name === "mcp") {
           setMcpServers(await api.listMcpServers());
@@ -868,6 +915,7 @@ export function SettingsDialog() {
         !saving &&
         !addOpen &&
         !editingProvider &&
+        !mediaDialog &&
         !mcpDialogOpen &&
         !mcpImportOpen &&
         !editingMcp
@@ -877,7 +925,7 @@ export function SettingsDialog() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeSettings, saving, addOpen, editingProvider, mcpDialogOpen, mcpImportOpen, editingMcp]);
+  }, [closeSettings, saving, addOpen, editingProvider, mediaDialog, mcpDialogOpen, mcpImportOpen, editingMcp]);
 
   useEffect(() => {
     if (activeSection !== "general") return;
@@ -947,7 +995,7 @@ export function SettingsDialog() {
       useAppStore.getState().modelProviders.find((item) => item.id === provider.id) ?? provider;
     const modelConfigs: Record<string, ModelConfig> = {};
     for (const id of latest.modelIds) {
-      modelConfigs[id] = resolveModelConfig(latest.modelConfigs[id]);
+      modelConfigs[id] = resolveModelConfig(latest.modelConfigs[id], latest.baseUrl);
     }
     modelConfigs[modelId] = { ...modelConfigs[modelId], defaultContextWindow: value };
     try {
@@ -986,7 +1034,7 @@ export function SettingsDialog() {
       useAppStore.getState().modelProviders.find((item) => item.id === provider.id) ?? provider;
     const modelConfigs: Record<string, ModelConfig> = {};
     for (const id of latest.modelIds) {
-      modelConfigs[id] = resolveModelConfig(latest.modelConfigs[id]);
+      modelConfigs[id] = resolveModelConfig(latest.modelConfigs[id], latest.baseUrl);
     }
     const config = modelConfigs[modelId];
     if (!config.capabilities.includes("thinking") || !config.thinkingEfforts.includes(value)) {
@@ -1164,14 +1212,9 @@ export function SettingsDialog() {
                           >
                             <div className="flex items-start justify-between gap-3 px-4 py-3.5">
                               <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-[13px] font-semibold text-ink">
-                                    {provider.name}
-                                  </span>
-                                  <span className="rounded-full bg-canvas px-2 py-0.5 text-[10.5px] font-medium text-muted">
-                                    {API_TYPE_LABELS[provider.apiType] ?? provider.apiType}
-                                  </span>
-                                </div>
+                                <span className="inline-block rounded-full bg-canvas px-2 py-0.5 text-[10.5px] font-medium text-muted">
+                                  {API_TYPE_LABELS[provider.apiType] ?? provider.apiType}
+                                </span>
                                 <div
                                   className="mt-1 break-all font-mono text-[11.5px] leading-[1.6] text-muted"
                                   title={provider.baseUrl}
@@ -1209,7 +1252,7 @@ export function SettingsDialog() {
                                   <button
                                     type="button"
                                     onClick={() => setEditingProvider(provider)}
-                                    aria-label={`编辑 ${provider.name}`}
+                                    aria-label={`编辑 ${providerModelLabel(provider)}`}
                                     title="编辑"
                                     className="rounded-lg p-1.5 text-faint transition hover:bg-canvas hover:text-ink"
                                   >
@@ -1218,7 +1261,7 @@ export function SettingsDialog() {
                                   <button
                                     type="button"
                                     onClick={() => setDeletingId(provider.id)}
-                                    aria-label={`删除 ${provider.name}`}
+                                    aria-label={`删除 ${providerModelLabel(provider)}`}
                                     title="删除"
                                     className="rounded-lg p-1.5 text-faint transition hover:bg-danger-soft hover:text-danger"
                                   >
@@ -1229,10 +1272,10 @@ export function SettingsDialog() {
                             </div>
                             <div className="divide-y divide-line/60 border-t border-line/70">
                               {provider.modelIds.map((modelId) => {
-                                const displayName =
-                                  provider.modelNames[modelId]?.trim() || modelId;
+                                const displayName = modelDisplayName(provider, modelId);
                                 const baseConfig = resolveModelConfig(
                                   provider.modelConfigs[modelId],
+                                  provider.baseUrl,
                                 );
                                 const contextKey = `${provider.id}:${modelId}`;
                                 const contextConfig = {
@@ -1245,15 +1288,17 @@ export function SettingsDialog() {
                                 };
                                 return (
                                   <div key={modelId} className="px-4 py-2.5">
-                                    <div className="min-w-0">
-                                      <div className="truncate text-[12.5px] text-ink">
-                                        {displayName}
-                                      </div>
-                                      {displayName !== modelId && (
-                                        <div className="mt-0.5 truncate font-mono text-[11px] text-muted">
-                                          {modelId}
+                                    <div className="flex items-start justify-between gap-3">
+                                      <div className="min-w-0">
+                                        <div className="truncate text-[13px] font-semibold text-ink">
+                                          {displayName}
                                         </div>
-                                      )}
+                                        {displayName !== modelId && (
+                                          <div className="mt-0.5 truncate font-mono text-[11px] text-muted">
+                                            {modelId}
+                                          </div>
+                                        )}
+                                      </div>
                                     </div>
                                     <ContextWindowSlider
                                       modelLabel={displayName}
@@ -1310,6 +1355,173 @@ export function SettingsDialog() {
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {activeSection === "media" && (
+                <section className="mt-7">
+                  <div className="mb-2.5 flex items-center justify-between gap-3">
+                    <h3 className="text-[13px] font-semibold text-ink">服务</h3>
+                    <button
+                      type="button"
+                      onClick={() => setMediaDialog({ kind: "image", provider: null })}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+                    >
+                      <Plus className="size-3.5" strokeWidth={2} />
+                      新建
+                    </button>
+                  </div>
+
+                  {mediaProviders.length === 0 ? (
+                    <div className="overflow-hidden rounded-2xl border border-line bg-surface">
+                      <SettingRow
+                        icon={ImageIcon}
+                        title="还没有配置生成模型"
+                        description="点击右上角「新建」配置接口协议与 Model ID。"
+                      />
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {mediaProviders.map((provider) => {
+                        const deleting = deletingMediaId === provider.id;
+                        const kindLabel = provider.kind === "image" ? "生图" : "生视频";
+                        const protocol = protocolLabel(provider.protocol);
+                        return (
+                          <div
+                            key={provider.id}
+                            className="overflow-hidden rounded-2xl border border-line bg-surface"
+                          >
+                            <div className="flex items-start justify-between gap-3 px-4 py-3.5">
+                              <div className="min-w-0">
+                                <span className="inline-block rounded-full bg-canvas px-2 py-0.5 text-[10.5px] font-medium text-muted">
+                                  {protocol ? `${kindLabel} · ${protocol}` : kindLabel}
+                                </span>
+                                <div
+                                  className="mt-1 break-all font-mono text-[11.5px] leading-[1.6] text-muted"
+                                  title={provider.baseUrl}
+                                >
+                                  {provider.baseUrl}
+                                </div>
+                                <div className="mt-1 text-[11px] text-faint">
+                                  {provider.hasApiKey
+                                    ? `API Key ${provider.apiKeyHint ?? "已保存"}`
+                                    : "未设置 API Key"}
+                                </div>
+                              </div>
+                              {deleting ? (
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeletingMediaId(null)}
+                                    className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-muted transition hover:bg-canvas hover:text-ink"
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDeletingMediaId(null);
+                                      void deleteMediaProvider(provider.id);
+                                    }}
+                                    className="rounded-lg bg-danger px-2 py-1 text-[11.5px] font-medium text-white transition hover:brightness-95"
+                                  >
+                                    删除
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex shrink-0 items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setMediaDialog({ kind: provider.kind, provider })
+                                    }
+                                    aria-label={`编辑 ${providerModelLabel(provider)}`}
+                                    title="编辑"
+                                    className="rounded-lg p-1.5 text-faint transition hover:bg-canvas hover:text-ink"
+                                  >
+                                    <Pencil className="size-3.5" strokeWidth={1.8} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeletingMediaId(provider.id)}
+                                    aria-label={`删除 ${providerModelLabel(provider)}`}
+                                    title="删除"
+                                    className="rounded-lg p-1.5 text-faint transition hover:bg-danger-soft hover:text-danger"
+                                  >
+                                    <Trash2 className="size-3.5" strokeWidth={1.8} />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                            <div className="divide-y divide-line/60 border-t border-line/70">
+                              {provider.modelIds.map((modelId) => {
+                                const displayName = modelDisplayName(provider, modelId);
+                                return (
+                                  <div key={modelId} className="px-4 py-2.5">
+                                    <div className="truncate text-[13px] font-semibold text-ink">
+                                      {displayName}
+                                    </div>
+                                    {displayName !== modelId && (
+                                      <div className="mt-0.5 truncate font-mono text-[11px] text-muted">
+                                        {modelId}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {imageModelEntries.length + videoModelEntries.length > 0 && (
+                    <div className="mt-2.5 divide-y divide-line/70 overflow-hidden rounded-2xl border border-line bg-surface">
+                      {[
+                        {
+                          kind: "image" as const,
+                          entries: imageModelEntries,
+                          activeKey: activeImageKey,
+                          selectLabel: "默认生图模型",
+                        },
+                        {
+                          kind: "video" as const,
+                          entries: videoModelEntries,
+                          activeKey: activeVideoKey,
+                          selectLabel: "默认生视频模型",
+                        },
+                      ]
+                        .filter((item) => item.entries.length > 0)
+                        .map((item) => (
+                          <div
+                            key={item.kind}
+                            className="flex items-center justify-between gap-4 px-4 py-3"
+                          >
+                            <div className="text-[12.5px] font-medium text-ink">
+                              {item.selectLabel}
+                            </div>
+                            <select
+                              aria-label={item.selectLabel}
+                              value={item.activeKey}
+                              onChange={(event) => {
+                                const [providerId, modelId] = event.target.value.split(":");
+                                if (providerId && modelId) {
+                                  void setActiveMediaModel(item.kind, providerId, modelId);
+                                }
+                              }}
+                              className="min-w-0 max-w-[320px] shrink rounded-lg border border-line bg-surface px-2 py-1.5 text-[12px] text-ink outline-none transition focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                            >
+                              {item.entries.map((entry) => (
+                                <option key={entry.key} value={entry.key}>
+                                  {entry.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        ))}
                     </div>
                   )}
                 </section>
@@ -1853,7 +2065,7 @@ export function SettingsDialog() {
                   )}
 
                   <p className="mt-2 px-1 text-[11.5px] leading-[1.65] text-muted">
-                    同步内容：models.json、mcp.json、skills.json 与 skills/ 目录，建议使用私有仓库。
+                    同步内容：模型与图视频生成、MCP、技能、规则、留言板、机器人配置及对应文件，必须使用私有仓库。
                   </p>
                 </section>
               )}
@@ -2624,6 +2836,13 @@ export function SettingsDialog() {
         <AddModelDialog
           provider={editingProvider}
           onClose={() => setEditingProvider(null)}
+        />
+      )}
+      {mediaDialog && (
+        <MediaModelDialog
+          kind={mediaDialog.kind}
+          provider={mediaDialog.provider}
+          onClose={() => setMediaDialog(null)}
         />
       )}
     </>

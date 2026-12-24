@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::config::{McpFile, ModelsFile, SkillsFile};
+use crate::config::{
+    BotsFile, BotRoutineSync, BotSync, McpFile, MemoFile, ModelsFile, RulesFile, SkillsFile,
+};
 use crate::error::{AppError, AppResult};
-use crate::models::{McpServer, ModelProvider};
+use crate::models::{McpServer, MediaProvider, ModelProvider};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MergeStats {
@@ -37,6 +39,12 @@ pub fn merge_sync_files(
             "mcp.json" => merge_mcp(b, l, r, &mut stats)
                 .or_else(|| merge_generic(b, l, r, &mut stats)),
             "skills.json" => merge_skills(b, l, r, &mut stats)
+                .or_else(|| merge_generic(b, l, r, &mut stats)),
+            "rules.json" => merge_rules(b, l, r, &mut stats)
+                .or_else(|| merge_generic(b, l, r, &mut stats)),
+            "bots.json" => merge_bots(b, l, r, &mut stats)
+                .or_else(|| merge_generic(b, l, r, &mut stats)),
+            "memo.json" => merge_memo(b, l, r, &mut stats)
                 .or_else(|| merge_generic(b, l, r, &mut stats)),
             _ => merge_generic(b, l, r, &mut stats),
         };
@@ -89,12 +97,28 @@ fn parse_present<T: serde::de::DeserializeOwned>(
     Some((base, local, remote))
 }
 
+fn parse_with_empty_base<T: serde::de::DeserializeOwned + Default>(
+    base: Option<&[u8]>,
+    local: Option<&[u8]>,
+    remote: Option<&[u8]>,
+) -> Option<(T, T, T)> {
+    let local = serde_json::from_slice(local?).ok()?;
+    let remote = serde_json::from_slice(remote?).ok()?;
+    let base = base
+        .and_then(|bytes| serde_json::from_slice(bytes).ok())
+        .unwrap_or_default();
+    Some((base, local, remote))
+}
+
 fn same<T: Serialize>(a: &T, b: &T) -> bool {
     serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
 }
 
 fn encode<T: Serialize>(value: &T) -> AppResult<Vec<u8>> {
-    let mut text = serde_json::to_string_pretty(value)
+    // 与配置落盘保持一致：先转成 Value 再序列化，保证同内容得到相同字节，同步摘要才不会抖动
+    let value = serde_json::to_value(value)
+        .map_err(|error| AppError::msg(format!("合并配置序列化失败：{error}")))?;
+    let mut text = serde_json::to_string_pretty(&value)
         .map_err(|error| AppError::msg(format!("合并配置序列化失败：{error}")))?;
     text.push('\n');
     Ok(text.into_bytes())
@@ -193,6 +217,10 @@ fn provider_newer(local: &ModelProvider, remote: &ModelProvider) -> bool {
     local.updated_at >= remote.updated_at
 }
 
+fn media_provider_newer(local: &MediaProvider, remote: &MediaProvider) -> bool {
+    local.updated_at >= remote.updated_at
+}
+
 fn mcp_newer(local: &McpServer, remote: &McpServer) -> bool {
     local.updated_at >= remote.updated_at
 }
@@ -212,6 +240,14 @@ fn merge_models(
         provider_newer,
         stats,
     );
+    let media_providers = merge_keyed(
+        &base.media_providers,
+        &local.media_providers,
+        &remote.media_providers,
+        |provider| provider.id.clone(),
+        media_provider_newer,
+        stats,
+    );
     let merged = ModelsFile {
         version: local.version.max(remote.version),
         active_provider_id: merge_pref(
@@ -224,7 +260,28 @@ fn merge_models(
             local.active_model_id.as_deref(),
             remote.active_model_id.as_deref(),
         ),
+        active_image_provider_id: merge_pref(
+            base.active_image_provider_id.as_deref(),
+            local.active_image_provider_id.as_deref(),
+            remote.active_image_provider_id.as_deref(),
+        ),
+        active_image_model_id: merge_pref(
+            base.active_image_model_id.as_deref(),
+            local.active_image_model_id.as_deref(),
+            remote.active_image_model_id.as_deref(),
+        ),
+        active_video_provider_id: merge_pref(
+            base.active_video_provider_id.as_deref(),
+            local.active_video_provider_id.as_deref(),
+            remote.active_video_provider_id.as_deref(),
+        ),
+        active_video_model_id: merge_pref(
+            base.active_video_model_id.as_deref(),
+            local.active_video_model_id.as_deref(),
+            remote.active_video_model_id.as_deref(),
+        ),
         providers,
+        media_providers,
     };
     encode(&merged).ok()
 }
@@ -251,16 +308,10 @@ fn merge_mcp(
     encode(&merged).ok()
 }
 
-fn merge_skills(
-    base: Option<&[u8]>,
-    local: Option<&[u8]>,
-    remote: Option<&[u8]>,
-    _stats: &mut MergeStats,
-) -> Option<Vec<u8>> {
-    let (base, local, remote) = parse_present::<SkillsFile>(base, local, remote)?;
-    let base_set: BTreeSet<&str> = base.disabled_skills.iter().map(String::as_str).collect();
-    let local_set: BTreeSet<&str> = local.disabled_skills.iter().map(String::as_str).collect();
-    let remote_set: BTreeSet<&str> = remote.disabled_skills.iter().map(String::as_str).collect();
+fn merge_disabled_set(base: &[String], local: &[String], remote: &[String]) -> Vec<String> {
+    let base_set: BTreeSet<&str> = base.iter().map(String::as_str).collect();
+    let local_set: BTreeSet<&str> = local.iter().map(String::as_str).collect();
+    let remote_set: BTreeSet<&str> = remote.iter().map(String::as_str).collect();
     let disabled = |id: &str| -> bool {
         let b = base_set.contains(id);
         let l = local_set.contains(id);
@@ -275,18 +326,141 @@ fn merge_skills(
     };
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for id in local
-        .disabled_skills
-        .iter()
-        .chain(remote.disabled_skills.iter())
-    {
+    for id in local.iter().chain(remote.iter()) {
         if seen.insert(id.as_str()) && disabled(id) {
             out.push(id.clone());
         }
     }
+    out
+}
+
+fn merge_flag(base: bool, local: bool, remote: bool) -> bool {
+    if local == remote {
+        local
+    } else if local == base {
+        remote
+    } else {
+        local
+    }
+}
+
+fn merge_skills(
+    base: Option<&[u8]>,
+    local: Option<&[u8]>,
+    remote: Option<&[u8]>,
+    _stats: &mut MergeStats,
+) -> Option<Vec<u8>> {
+    let (base, local, remote) = parse_present::<SkillsFile>(base, local, remote)?;
     let merged = SkillsFile {
         version: local.version.max(remote.version),
-        disabled_skills: out,
+        disabled_skills: merge_disabled_set(
+            &base.disabled_skills,
+            &local.disabled_skills,
+            &remote.disabled_skills,
+        ),
+    };
+    encode(&merged).ok()
+}
+
+fn merge_rules(
+    base: Option<&[u8]>,
+    local: Option<&[u8]>,
+    remote: Option<&[u8]>,
+    stats: &mut MergeStats,
+) -> Option<Vec<u8>> {
+    let (base, local, remote) = parse_with_empty_base::<RulesFile>(base, local, remote)?;
+    let custom_providers = merge_keyed(
+        &base.custom_providers,
+        &local.custom_providers,
+        &remote.custom_providers,
+        |provider| provider.id.clone(),
+        |_, _| true,
+        stats,
+    );
+    let merged = RulesFile {
+        version: local.version.max(remote.version),
+        disabled_rules: merge_disabled_set(
+            &base.disabled_rules,
+            &local.disabled_rules,
+            &remote.disabled_rules,
+        ),
+        memory_user_enabled: merge_flag(
+            base.memory_user_enabled,
+            local.memory_user_enabled,
+            remote.memory_user_enabled,
+        ),
+        memory_project_enabled: merge_flag(
+            base.memory_project_enabled,
+            local.memory_project_enabled,
+            remote.memory_project_enabled,
+        ),
+        custom_providers,
+    };
+    encode(&merged).ok()
+}
+
+fn bot_newer(local: &BotSync, remote: &BotSync) -> bool {
+    local.updated_at >= remote.updated_at
+}
+
+fn routine_newer(local: &BotRoutineSync, remote: &BotRoutineSync) -> bool {
+    local.updated_at >= remote.updated_at
+}
+
+fn merge_memo(
+    base: Option<&[u8]>,
+    local: Option<&[u8]>,
+    remote: Option<&[u8]>,
+    stats: &mut MergeStats,
+) -> Option<Vec<u8>> {
+    let (base, local, remote) = parse_with_empty_base::<MemoFile>(base, local, remote)?;
+    let items = merge_keyed(
+        &base.items,
+        &local.items,
+        &remote.items,
+        |item| item.id.clone(),
+        |_, _| true,
+        stats,
+    );
+    let merged = MemoFile {
+        version: local.version.max(remote.version),
+        items,
+    };
+    encode(&merged).ok()
+}
+
+fn merge_bots(
+    base: Option<&[u8]>,
+    local: Option<&[u8]>,
+    remote: Option<&[u8]>,
+    stats: &mut MergeStats,
+) -> Option<Vec<u8>> {
+    let (base, local, remote) = parse_with_empty_base::<BotsFile>(base, local, remote)?;
+    let mut bots = merge_keyed(
+        &base.bots,
+        &local.bots,
+        &remote.bots,
+        |bot| bot.id.clone(),
+        bot_newer,
+        stats,
+    );
+    for bot in &mut bots {
+        let base_bot = base.bots.iter().find(|item| item.id == bot.id);
+        let local_bot = local.bots.iter().find(|item| item.id == bot.id);
+        let remote_bot = remote.bots.iter().find(|item| item.id == bot.id);
+        let routines = merge_keyed(
+            base_bot.map(|item| item.routines.as_slice()).unwrap_or(&[]),
+            local_bot.map(|item| item.routines.as_slice()).unwrap_or(&[]),
+            remote_bot.map(|item| item.routines.as_slice()).unwrap_or(&[]),
+            |routine| routine.id.clone(),
+            routine_newer,
+            stats,
+        );
+        bot.routines = routines;
+    }
+    let merged = BotsFile {
+        version: local.version.max(remote.version),
+        bots,
     };
     encode(&merged).ok()
 }
@@ -316,7 +490,12 @@ mod tests {
             version: 1,
             active_provider_id: Some(active.to_string()),
             active_model_id: Some("m".to_string()),
+            active_image_provider_id: None,
+            active_image_model_id: None,
+            active_video_provider_id: None,
+            active_video_model_id: None,
             providers,
+            media_providers: Vec::new(),
         })
         .unwrap()
     }
@@ -378,5 +557,134 @@ mod tests {
         let (files, _) = merge_sync_files(&base, &local, &remote).unwrap();
         let merged: SkillsFile = serde_json::from_slice(&files[0].1).unwrap();
         assert_eq!(merged.disabled_skills, vec!["b", "c"]);
+    }
+
+    #[test]
+    fn merges_rules_and_memo_three_way() {
+        let rules = |disabled: &[&str], memory_user: bool, providers: &[&str]| {
+            encode(&RulesFile {
+                version: 1,
+                disabled_rules: disabled.iter().map(|x| x.to_string()).collect(),
+                memory_user_enabled: memory_user,
+                memory_project_enabled: true,
+                custom_providers: providers
+                    .iter()
+                    .map(|id| crate::config::CustomRuleProvider {
+                        id: id.to_string(),
+                        name: id.to_string(),
+                        path: format!("/{id}"),
+                    })
+                    .collect(),
+            })
+            .unwrap()
+        };
+        let memo = |items: &[(&str, &str, bool)]| {
+            encode(&MemoFile {
+                version: 1,
+                items: items
+                    .iter()
+                    .map(|(id, text, done)| crate::models::MemoItem {
+                        id: id.to_string(),
+                        text: text.to_string(),
+                        done: *done,
+                    })
+                    .collect(),
+            })
+            .unwrap()
+        };
+        let base = vec![
+            ("rules.json".to_string(), rules(&["a"], true, &["p1"])),
+            ("memo.json".to_string(), memo(&[("m1", "one", false), ("m2", "two", false)])),
+        ];
+        let local = vec![
+            ("rules.json".to_string(), rules(&["a", "b"], false, &["p1"])),
+            ("memo.json".to_string(), memo(&[("m1", "one", true), ("m2", "two", false)])),
+        ];
+        let remote = vec![
+            ("rules.json".to_string(), rules(&["a", "c"], true, &["p1", "p2"])),
+            ("memo.json".to_string(), memo(&[("m2", "two", false), ("m3", "three", false)])),
+        ];
+        let (files, _) = merge_sync_files(&base, &local, &remote).unwrap();
+        let map: BTreeMap<_, _> = files.into_iter().collect();
+        let merged_rules: RulesFile = serde_json::from_slice(map.get("rules.json").unwrap()).unwrap();
+        assert_eq!(merged_rules.disabled_rules, vec!["a", "b", "c"]);
+        assert!(!merged_rules.memory_user_enabled);
+        assert!(merged_rules.memory_project_enabled);
+        let provider_ids: Vec<&str> = merged_rules
+            .custom_providers
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(provider_ids, vec!["p1", "p2"]);
+        let merged_memo: MemoFile = serde_json::from_slice(map.get("memo.json").unwrap()).unwrap();
+        let memo_ids: Vec<&str> = merged_memo.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(memo_ids, vec!["m1", "m2", "m3"]);
+        assert!(merged_memo.items[0].done);
+    }
+
+    #[test]
+    fn merges_bots_and_routines_by_updated_at() {
+        let routine = |id: &str, updated: &str| BotRoutineSync {
+            id: id.to_string(),
+            name: id.to_string(),
+            prompt: "p".to_string(),
+            schedule_kind: "daily".to_string(),
+            schedule_value: "09:00".to_string(),
+            timezone: "Asia/Shanghai".to_string(),
+            expires_at: None,
+            enabled: true,
+            created_at: "1".to_string(),
+            updated_at: updated.to_string(),
+        };
+        let bot = |id: &str, name: &str, updated: &str, routines: Vec<BotRoutineSync>| BotSync {
+            id: id.to_string(),
+            name: name.to_string(),
+            title: String::new(),
+            icon: "bot".to_string(),
+            color: "#3b82f6".to_string(),
+            persona: String::new(),
+            workspace_id: None,
+            abilities: crate::models::BotAbilities::default(),
+            models: Vec::new(),
+            default_model: None,
+            enabled: true,
+            created_at: "1".to_string(),
+            updated_at: updated.to_string(),
+            routines,
+        };
+        let make = |bots: Vec<BotSync>| encode(&BotsFile { version: 1, bots }).unwrap();
+        let base = vec![(
+            "bots.json".to_string(),
+            make(vec![
+                bot("b1", "old", "1", vec![routine("r1", "1")]),
+                bot("b2", "old", "1", vec![routine("r2", "1")]),
+            ]),
+        )];
+        let local = vec![(
+            "bots.json".to_string(),
+            make(vec![
+                bot("b1", "local", "2", vec![routine("r1", "1")]),
+                bot("b2", "old", "1", vec![routine("r2", "1")]),
+            ]),
+        )];
+        let remote = vec![(
+            "bots.json".to_string(),
+            make(vec![bot(
+                "b1",
+                "remote",
+                "3",
+                vec![routine("r1", "1"), routine("r3", "3")],
+            )]),
+        )];
+        let (files, _) = merge_sync_files(&base, &local, &remote).unwrap();
+        let merged: BotsFile = serde_json::from_slice(&files[0].1).unwrap();
+        assert_eq!(merged.bots.len(), 1);
+        assert_eq!(merged.bots[0].name, "remote");
+        let routine_ids: Vec<&str> = merged.bots[0]
+            .routines
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(routine_ids, vec!["r1", "r3"]);
     }
 }

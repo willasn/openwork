@@ -335,6 +335,11 @@ impl SkillRegistry {
         }
     }
 
+    /// Keeps only the skills selected for a bot session.
+    pub fn retain_ids(&mut self, allowed: &HashSet<String>) {
+        self.entries.retain(|entry| allowed.contains(&entry.id));
+    }
+
     pub fn infos(&self) -> Vec<SkillInfo> {
         self.entries
             .iter()

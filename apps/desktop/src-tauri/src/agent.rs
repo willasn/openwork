@@ -31,10 +31,24 @@ const REPEATED_TOOL_ROUND_LIMIT: u32 = 3;
 const COMPACT_SYSTEM_PROMPT: &str = "你是对话上下文压缩助手。请将用户与助手的对话（含工具结果）压缩为简洁、准确、可继续工作的中文摘要。保留目标与约束、关键结论与数据、重要文件路径和命令、已完成事项与待办。只输出摘要正文，不要寒暄，不要编造未出现的信息。";
 const AUTO_COMPACT_CONTINUE_PROMPT: &str =
     "对话上下文已自动压缩，此前内容见系统提示中的摘要。请继续完成当前任务。";
+const LAST_STEP_PROMPT: &str = "\n\n[最后一步] 工具已停用，请不要再调用工具：直接总结已完成的内容、尚未完成的事项和建议的下一步，供用户决定是否继续。";
 const TERMINAL_TIMEOUT: Duration = Duration::from_secs(120);
 const MODEL_TOOL_OUTPUT_CHARS: usize = 12_000;
 const STEP_OUTPUT_CHARS: usize = 4_000;
-const MAX_EXTERNAL_TOOLS: usize = 120;
+const MCP_LIST_MAX_ITEMS: usize = 100;
+const BUILTIN_TOOL_SERVER: &str = "builtin";
+const DEFERRED_BUILTIN_TOOLS: &[&str] = &[
+    "process_start",
+    "process_output",
+    "process_input",
+    "process_signal",
+    "process_stop",
+    "process_list",
+];
+
+fn is_deferred_builtin_tool(name: &str) -> bool {
+    DEFERRED_BUILTIN_TOOLS.contains(&name)
+}
 const EXPLORE_MAX_ROUNDS: usize = 8;
 const EXPLORE_TOOL_OUTPUT_CHARS: usize = 8_000;
 const MENTION_MAX_FILES: usize = 3;
@@ -67,6 +81,129 @@ fn read_setting(db: &crate::db::Db, key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+fn config_for_provider(provider: &ModelProvider, model: &str) -> ProviderConfig {
+    let model = model.trim().to_string();
+    let model_display_name = provider.display_name_for(&model);
+    let thinking_effort = provider
+        .model_configs
+        .get(&model)
+        .filter(|config| config.capabilities.iter().any(|cap| cap == "thinking"))
+        .map(|config| config.thinking_effort.trim().to_string())
+        .filter(|effort| !effort.is_empty());
+    let vision = provider
+        .model_configs
+        .get(&model)
+        .is_some_and(|config| config.capabilities.iter().any(|cap| cap == "vision"));
+    ProviderConfig {
+        api_type: provider.api_type.clone(),
+        base_url: provider.base_url.trim().trim_end_matches('/').to_string(),
+        api_key: provider.api_key.trim().to_string(),
+        model,
+        model_display_name,
+        session_id: String::new(),
+        thinking_effort,
+        vision,
+    }
+}
+
+pub fn model_provider_config(
+    config: &crate::config::ConfigStore,
+    provider_id: &str,
+    model_id: &str,
+) -> AppResult<ProviderConfig> {
+    let provider = config
+        .get_model_provider(provider_id)?
+        .ok_or_else(|| AppError::msg("模型服务商不存在或已被删除"))?;
+    if !provider.model_ids.iter().any(|id| id == model_id) {
+        return Err(AppError::msg("该模型不在服务商的配置中"));
+    }
+    if provider
+        .model_configs
+        .get(model_id)
+        .is_some_and(|config| config.kind_or_chat() != MODEL_KIND_CHAT)
+    {
+        return Err(AppError::msg("所选模型不是对话模型"));
+    }
+    let output = config_for_provider(&provider, model_id);
+    if output.base_url.is_empty() {
+        return Err(AppError::msg("模型服务商缺少接口地址"));
+    }
+    Ok(output)
+}
+
+pub fn bot_provider_config(
+    config: &crate::config::ConfigStore,
+    db: &crate::db::Db,
+    bot: &Bot,
+) -> AppResult<ProviderConfig> {
+    if let Some(model) = &bot.default_model {
+        return model_provider_config(config, &model.provider_id, &model.model_id)
+            .map_err(|error| AppError::msg(format!("机器人绑定的默认模型不可用：{error}")));
+    }
+    provider_config(config, db)
+}
+
+fn session_override_ref(session: &Session) -> Option<(String, String)> {
+    let (provider_id, model_id) = (
+        session.model_provider_id.as_deref()?,
+        session.model_id.as_deref()?,
+    );
+    if provider_id.trim().is_empty() || model_id.trim().is_empty() {
+        return None;
+    }
+    Some((provider_id.to_string(), model_id.to_string()))
+}
+
+fn bot_binds_model(bot: &Bot, provider_id: &str, model_id: &str) -> bool {
+    bot.models
+        .iter()
+        .any(|model| model.provider_id == provider_id && model.model_id == model_id)
+}
+
+pub fn session_model_ref(session: &Session, bot: Option<&Bot>) -> Option<(String, String)> {
+    let override_ref = session_override_ref(session);
+    match bot {
+        Some(bot) => {
+            if let Some((provider_id, model_id)) = override_ref
+                && bot_binds_model(bot, &provider_id, &model_id)
+            {
+                return Some((provider_id, model_id));
+            }
+            bot.default_model
+                .as_ref()
+                .map(|model| (model.provider_id.clone(), model.model_id.clone()))
+        }
+        None => override_ref,
+    }
+}
+
+pub fn session_provider_config(
+    config: &crate::config::ConfigStore,
+    db: &crate::db::Db,
+    session: &Session,
+    bot: Option<&Bot>,
+) -> AppResult<ProviderConfig> {
+    let override_ref = session_override_ref(session);
+    match bot {
+        Some(bot) => {
+            if let Some((provider_id, model_id)) = override_ref
+                && bot_binds_model(bot, &provider_id, &model_id)
+            {
+                return model_provider_config(config, &provider_id, &model_id)
+                    .map_err(|error| AppError::msg(format!("会话所选模型不可用：{error}")));
+            }
+            bot_provider_config(config, db, bot)
+        }
+        None => {
+            if let Some((provider_id, model_id)) = override_ref {
+                return model_provider_config(config, &provider_id, &model_id)
+                    .map_err(|error| AppError::msg(format!("会话所选模型不可用：{error}")));
+            }
+            provider_config(config, db)
+        }
+    }
+}
+
 pub fn provider_config(
     config: &crate::config::ConfigStore,
     db: &crate::db::Db,
@@ -74,34 +211,7 @@ pub fn provider_config(
     if let Some((provider, model)) = config.active_model_provider()? {
         let base_url = provider.base_url.trim().trim_end_matches('/').to_string();
         if !base_url.is_empty() && !model.trim().is_empty() {
-            let model = model.trim().to_string();
-            let model_display_name = provider
-                .model_names
-                .get(&model)
-                .map(|name| name.trim())
-                .filter(|name| !name.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| model.clone());
-            let thinking_effort = provider
-                .model_configs
-                .get(&model)
-                .filter(|config| config.capabilities.iter().any(|cap| cap == "thinking"))
-                .map(|config| config.thinking_effort.trim().to_string())
-                .filter(|effort| !effort.is_empty());
-            let vision = provider
-                .model_configs
-                .get(&model)
-                .is_some_and(|config| config.capabilities.iter().any(|cap| cap == "vision"));
-            return Ok(ProviderConfig {
-                api_type: provider.api_type,
-                base_url,
-                api_key: provider.api_key.trim().to_string(),
-                model,
-                model_display_name,
-                session_id: String::new(),
-                thinking_effort,
-                vision,
-            });
+            return Ok(config_for_provider(&provider, &model));
         }
     }
     // Legacy single-model settings kept as a fallback for older databases.
@@ -237,6 +347,19 @@ fn context_window_limit(config: &crate::config::ConfigStore) -> u64 {
         return parse_context_window_tokens(&model_config.default_context_window);
     }
     200_000
+}
+
+fn model_context_window_limit(
+    config: &crate::config::ConfigStore,
+    provider_id: &str,
+    model_id: &str,
+) -> u64 {
+    if let Ok(Some(provider)) = config.get_model_provider(provider_id)
+        && let Some(model_config) = provider.model_configs.get(model_id)
+    {
+        return parse_context_window_tokens(&model_config.default_context_window);
+    }
+    context_window_limit(config)
 }
 
 fn estimate_request_tokens(messages: &[Value], tools: &[Value]) -> u64 {
@@ -619,7 +742,7 @@ fn system_prompt_base(
         steps.len() + 1
     ));
     steps.push(format!(
-        "{}. 同一轮里可以并行发起多个独立的只读检索（grep/glob/file_read/explore）；用户消息里的 @路径 是工作区文件提及，会自动附带文件内容；回答「架构是什么」「项目是干嘛的」这类问题时，先用 glob/grep 收集关键证据，信息足够就直接给出结论；不要写临时脚本验证已经能直接读到的内容，也不要在问题已能回答时继续扩展调查。",
+        "{}. 同一轮里可以并行发起多个独立的只读检索（grep/glob/file_read/explore）；用户消息里的 @路径 是工作区文件提及，会自动附带文件内容，@机器人名 是机器人提及，会自动附带该机器人的角色设定与工作记忆；回答「架构是什么」「项目是干嘛的」这类问题时，先用 glob/grep 收集关键证据，信息足够就直接给出结论；不要写临时脚本验证已经能直接读到的内容，也不要在问题已能回答时继续扩展调查。",
         steps.len() + 1
     ));
     steps.push(format!(
@@ -768,6 +891,147 @@ fn expand_file_mentions(roots: &[WorkspaceRoot], messages: &mut [Value]) {
             continue;
         }
         let expanded = format!("{text}\n\n[用户 @ 提及的文件]\n{}", sections.join("\n\n"));
+        if content.is_string() {
+            message["content"] = Value::String(expanded);
+        } else if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut)
+            && let Some(part) = parts
+                .iter_mut()
+                .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            part["text"] = Value::String(expanded);
+        }
+    }
+}
+
+const MENTION_MAX_BOTS: usize = 3;
+const MENTION_BOT_PERSONA_CHARS: usize = 2_000;
+const MENTION_BOT_MEMORY_CHARS: usize = 1_500;
+
+fn mention_boundary_char(c: char) -> bool {
+    !c.is_ascii_alphanumeric() && c != '_' && c != '@'
+}
+
+fn mention_boundary_before(text: &str, index: usize) -> bool {
+    text[..index].chars().next_back().map_or(true, mention_boundary_char)
+}
+
+fn mention_boundary_after(text: &str, index: usize) -> bool {
+    text[index..].chars().next().map_or(true, mention_boundary_char)
+}
+
+fn extract_bot_mentions(content: &str, bots: &[Bot]) -> Vec<Bot> {
+    let mut matched: Vec<(usize, &Bot)> = Vec::new();
+    for bot in bots {
+        let name = bot.name.trim();
+        if name.is_empty() || matched.iter().any(|(_, item)| item.id == bot.id) {
+            continue;
+        }
+        let needle = format!("@{name}");
+        let mut from = 0;
+        while let Some(pos) = content[from..].find(&needle) {
+            let start = from + pos;
+            let end = start + needle.len();
+            if mention_boundary_before(content, start) && mention_boundary_after(content, end) {
+                matched.push((start, bot));
+                break;
+            }
+            from = end;
+        }
+    }
+    matched.sort_by_key(|(start, _)| *start);
+    matched.into_iter().map(|(_, bot)| bot.clone()).collect()
+}
+
+fn bot_mention_section(bot: &Bot, memory_root: &Path) -> String {
+    let title = bot.title.trim();
+    let heading = if title.is_empty() {
+        bot.name.trim().to_string()
+    } else {
+        format!("{}（{}）", bot.name.trim(), title)
+    };
+    let mut parts = vec![format!("### {heading}")];
+    let persona = bot.persona.trim();
+    if !persona.is_empty() {
+        parts.push(format!(
+            "角色设定：\n{}",
+            truncate_chars(persona, MENTION_BOT_PERSONA_CHARS)
+        ));
+    }
+    let mut abilities: Vec<&str> = Vec::new();
+    if bot.abilities.image {
+        abilities.push("生图");
+    }
+    if bot.abilities.video {
+        abilities.push("生视频");
+    }
+    if bot.abilities.web {
+        abilities.push("联网搜索");
+    }
+    if bot.abilities.browser {
+        abilities.push("浏览器");
+    }
+    if bot.abilities.computer {
+        abilities.push("电脑控制");
+    }
+    if !bot.abilities.skills.is_empty() {
+        abilities.push("技能");
+    }
+    if !bot.abilities.connectors.is_empty() {
+        abilities.push("连接器");
+    }
+    if !abilities.is_empty() {
+        parts.push(format!("已开启能力：{}", abilities.join("、")));
+    }
+    let memory = std::fs::read_to_string(rules::bot_memory_path(memory_root, &bot.id))
+        .unwrap_or_default();
+    let memory = memory.trim();
+    if !memory.is_empty() {
+        parts.push(format!(
+            "工作记忆：\n{}",
+            truncate_chars(memory, MENTION_BOT_MEMORY_CHARS)
+        ));
+    }
+    parts.join("\n\n")
+}
+
+/// Expands `@机器人名` mentions in user messages into the referenced bot's profile and memory.
+fn expand_bot_mentions(bots: &[Bot], memory_root: &Path, messages: &mut [Value]) {
+    if bots.is_empty() {
+        return;
+    }
+    for message in messages.iter_mut() {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(content) = message.get("content") else {
+            continue;
+        };
+        let text = match content {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                .and_then(|part| part.get("text").and_then(Value::as_str))
+                .map(str::to_string)
+                .unwrap_or_default(),
+            _ => continue,
+        };
+        if text.trim().is_empty() || text.contains("[用户 @ 提及的机器人]") {
+            continue;
+        }
+        let mentions = extract_bot_mentions(&text, bots);
+        if mentions.is_empty() {
+            continue;
+        }
+        let sections: Vec<String> = mentions
+            .iter()
+            .take(MENTION_MAX_BOTS)
+            .map(|bot| bot_mention_section(bot, memory_root))
+            .collect();
+        let expanded = format!(
+            "{text}\n\n[用户 @ 提及的机器人]\n{}",
+            sections.join("\n\n")
+        );
         if content.is_string() {
             message["content"] = Value::String(expanded);
         } else if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut)
@@ -998,7 +1262,16 @@ fn mime_for_path(path: &Path) -> &'static str {
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
         "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
         "zip" => "application/zip",
         _ => "application/octet-stream",
     }
@@ -1220,7 +1493,7 @@ async fn run_terminal(
             if state.is_unattended(task_id) {
                 state.abort_task(
                     task_id,
-                    format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                    format!("无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
                 );
             }
             return ToolOutcome {
@@ -1453,6 +1726,8 @@ struct ExternalToolRoute {
     server_name: String,
     original_name: String,
     approval_policy: String,
+    description: String,
+    schema: Value,
 }
 
 #[derive(Clone)]
@@ -1494,6 +1769,7 @@ struct TaskTools {
     provider: ProviderConfig,
     web_search_enabled: bool,
     external: Vec<ExternalToolRoute>,
+    deferred_builtin: Arc<Vec<Value>>,
     skills: Arc<SkillRegistry>,
     skill_tools_enabled: bool,
     rules: Arc<RuleRegistry>,
@@ -1504,6 +1780,8 @@ struct TaskTools {
     depth: u8,
     reads: Arc<Mutex<HashMap<String, (u64, u128)>>>,
     background: Arc<Mutex<HashMap<String, BackgroundTaskState>>>,
+    bot_id: Option<String>,
+    bot_abilities: Option<BotAbilities>,
 }
 
 impl TaskTools {
@@ -1512,30 +1790,40 @@ impl TaskTools {
         child.depth = depth;
         child
     }
+
+    fn bot_ability(&self, check: impl FnOnce(&BotAbilities) -> bool) -> bool {
+        self.bot_abilities.as_ref().is_some_and(check)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct TaskBudget {
-    max_rounds: u32,
-    max_wall_seconds: u64,
-    max_total_tokens: u64,
+    max_rounds: Option<u32>,
+    max_wall_seconds: Option<u64>,
+    max_total_tokens: Option<u64>,
 }
 
 impl TaskBudget {
-    fn exceeded(&self, rounds: u32, elapsed: Duration, tokens: u64) -> bool {
-        rounds >= self.max_rounds
-            || elapsed.as_secs() > self.max_wall_seconds
-            || (self.max_total_tokens > 0 && tokens > self.max_total_tokens)
+    fn exhausted(&self, rounds: u32, elapsed: Duration, tokens: u64) -> bool {
+        self.max_rounds.is_some_and(|max| rounds >= max)
+            || self
+                .max_wall_seconds
+                .is_some_and(|max| elapsed.as_secs() > max)
+            || self.max_total_tokens.is_some_and(|max| tokens > max)
     }
 
     fn near_limit(&self, rounds: u32, elapsed: Duration, tokens: u64) -> bool {
-        rounds * 10 >= self.max_rounds * 8
-            || elapsed.as_secs() * 10 >= self.max_wall_seconds * 8
-            || (self.max_total_tokens > 0 && tokens * 10 >= self.max_total_tokens * 8)
+        self.max_rounds.is_some_and(|max| rounds * 10 >= max * 8)
+            || self
+                .max_wall_seconds
+                .is_some_and(|max| elapsed.as_secs() * 10 >= max * 8)
+            || self
+                .max_total_tokens
+                .is_some_and(|max| tokens * 10 >= max * 8)
     }
 }
 
-fn task_budget(db: &crate::db::Db, context_limit: u64) -> TaskBudget {
+fn task_budget(db: &crate::db::Db) -> TaskBudget {
     let parse = |key: &str| -> Option<u64> {
         db.get_setting(key)
             .ok()
@@ -1544,9 +1832,9 @@ fn task_budget(db: &crate::db::Db, context_limit: u64) -> TaskBudget {
             .filter(|value| *value > 0)
     };
     TaskBudget {
-        max_rounds: parse("task_max_rounds").unwrap_or(40).min(500) as u32,
-        max_wall_seconds: parse("task_max_wall_seconds").unwrap_or(600),
-        max_total_tokens: parse("task_max_total_tokens").unwrap_or_else(|| context_limit.saturating_mul(4)),
+        max_rounds: parse("task_max_rounds").map(|value| value.min(500) as u32),
+        max_wall_seconds: parse("task_max_wall_seconds"),
+        max_total_tokens: parse("task_max_total_tokens"),
     }
 }
 
@@ -1736,6 +2024,8 @@ fn is_read_only_tool(name: &str) -> bool {
             | "session_search"
             | "session_read"
             | "render_preview"
+            | "mcp_list"
+            | "mcp_get"
             | SKILL_TOOL_READ
             | SKILL_TOOL_LIST_FILES
             | RULE_TOOL_READ
@@ -1854,6 +2144,370 @@ fn render_preview_tool_definition() -> Value {
                     "pages": {"type": "integer", "description": "渲染前几页，默认 2，最多 5"}
                 },
                 "required": ["path"]
+            }
+        }
+    })
+}
+
+fn mcp_lazy_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_list",
+                "description": "查看按需加载的工具清单（只返回工具名与简短用途，不含参数格式）。server 填 \"builtin\" 查看内置按需工具；省略 server 时列出内置按需工具数量和已连接的外部 MCP 服务器；指定服务器名时列出其工具，可用 query 按关键词过滤。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": {"type": "string", "description": "服务器名称（外部 MCP 服务器名或 id；内置按需工具填 \"builtin\"），省略时列出来源与数量"},
+                        "query": {"type": "string", "description": "按工具名或描述过滤的关键词，省略时列出该来源全部工具"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_get",
+                "description": "读取某个按需加载工具（内置按需工具或外部 MCP 工具）的完整说明和参数 JSON Schema。调用前先获取参数格式。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": {"type": "string", "description": "服务器名称；内置按需工具填 \"builtin\""},
+                        "tool": {"type": "string", "description": "工具名（来自提示词或 mcp_list）"}
+                    },
+                    "required": ["server", "tool"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_call",
+                "description": "调用按需加载的工具（内置按需工具或外部 MCP 工具）。先用 mcp_get 读取参数格式，再把参数对象传给 arguments。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server": {"type": "string", "description": "服务器名称；内置按需工具填 \"builtin\""},
+                        "tool": {"type": "string", "description": "工具名（来自提示词或 mcp_list）"},
+                        "arguments": {"type": "object", "description": "传给该工具的参数对象，需符合 mcp_get 返回的 schema"}
+                    },
+                    "required": ["server", "tool"]
+                }
+            }
+        }),
+    ]
+}
+
+fn is_builtin_tool_server(server: &str) -> bool {
+    server.eq_ignore_ascii_case(BUILTIN_TOOL_SERVER) || server == "内置"
+}
+
+fn find_external_route<'a>(
+    tools: &'a TaskTools,
+    server: &str,
+    tool: &str,
+) -> Option<&'a ExternalToolRoute> {
+    let server = server.trim();
+    let tool = tool.trim();
+    tools
+        .external
+        .iter()
+        .find(|route| {
+            (route.server_name.eq_ignore_ascii_case(server) || route.server_id == server)
+                && route.original_name == tool
+        })
+        .or_else(|| {
+            tools.external.iter().find(|route| {
+                (route.server_name.eq_ignore_ascii_case(server) || route.server_id == server)
+                    && route.original_name.eq_ignore_ascii_case(tool)
+            })
+        })
+}
+
+fn deferred_builtin_name(def: &Value) -> &str {
+    def["function"]["name"].as_str().unwrap_or("")
+}
+
+fn find_deferred_builtin<'a>(tools: &'a TaskTools, tool: &str) -> Option<&'a Value> {
+    let tool = tool.trim();
+    tools
+        .deferred_builtin
+        .iter()
+        .find(|def| deferred_builtin_name(def) == tool)
+        .or_else(|| {
+            tools
+                .deferred_builtin
+                .iter()
+                .find(|def| deferred_builtin_name(def).eq_ignore_ascii_case(tool))
+        })
+}
+
+fn mcp_server_summary(tools: &TaskTools) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for route in &tools.external {
+        match counts.iter_mut().find(|(name, _)| name == &route.server_name) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((route.server_name.clone(), 1)),
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(name, count)| format!("{name}（{count} 个工具）"))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+fn mcp_lazy_prompt(tools: &TaskTools) -> Option<String> {
+    let mut lines = Vec::new();
+    if !tools.deferred_builtin.is_empty() {
+        let names: Vec<&str> = tools
+            .deferred_builtin
+            .iter()
+            .filter_map(|def| def["function"]["name"].as_str())
+            .collect();
+        lines.push(format!(
+            "- 内置按需工具：{}。调用前先 mcp_get(server=\"builtin\", tool=\"工具名\") 读取参数格式，再用 mcp_call 调用。",
+            names.join("、")
+        ));
+    }
+    if !tools.external.is_empty() {
+        lines.push(format!(
+            "- 外部 MCP：{}。先用 mcp_list(server=\"服务器名\", query=\"关键词\") 查看工具名与用途，再用 mcp_get 读取参数格式、mcp_call 调用。",
+            mcp_server_summary(tools)
+        ));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\n\n## 按需加载的工具\n以下工具未随请求附带参数格式，需要时再加载；与任务无关时不要调用。\n{}",
+        lines.join("\n")
+    ))
+}
+
+fn run_mcp_list(tools: &TaskTools, args: &Value) -> ToolOutcome {
+    let server = args
+        .get("server")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if server.is_empty() {
+        let mut lines = Vec::new();
+        if !tools.deferred_builtin.is_empty() {
+            lines.push(format!(
+                "- {BUILTIN_TOOL_SERVER}：{} 个内置按需工具",
+                tools.deferred_builtin.len()
+            ));
+        }
+        let mut names: Vec<(String, usize)> = Vec::new();
+        for route in &tools.external {
+            match names.iter_mut().find(|(name, _)| name == &route.server_name) {
+                Some((_, count)) => *count += 1,
+                None => names.push((route.server_name.clone(), 1)),
+            }
+        }
+        for (name, count) in names {
+            lines.push(format!("- {name}：{count} 个工具"));
+        }
+        if lines.is_empty() {
+            return ToolOutcome::success(
+                "当前没有按需加载的工具。".to_string(),
+                "无按需工具".to_string(),
+            );
+        }
+        lines.insert(0, "按需加载的工具来源：".to_string());
+        lines.push("用 mcp_list(server=\"builtin\" 或服务器名, query=\"关键词\") 查看工具名与用途。".to_string());
+        return ToolOutcome::success(lines.join("\n"), "已列出工具来源".to_string());
+    }
+    if is_builtin_tool_server(server) {
+        let matched: Vec<&Value> = tools
+            .deferred_builtin
+            .iter()
+            .filter(|def| {
+                let name = def["function"]["name"].as_str().unwrap_or("");
+                let description = def["function"]["description"].as_str().unwrap_or("");
+                query.is_empty()
+                    || name.to_ascii_lowercase().contains(&query)
+                    || description.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+        if matched.is_empty() {
+            return ToolOutcome::failed(
+                format!("内置按需工具中没有匹配「{query}」的工具，可去掉 query 查看全部。"),
+                "failed",
+            );
+        }
+        let mut lines = vec![format!("{BUILTIN_TOOL_SERVER} 的内置按需工具（{} 个）：", matched.len())];
+        for def in matched {
+            let name = def["function"]["name"].as_str().unwrap_or("");
+            let summary = truncate_chars(def["function"]["description"].as_str().unwrap_or(""), 80);
+            if summary.is_empty() {
+                lines.push(format!("- {name}"));
+            } else {
+                lines.push(format!("- {name}：{summary}"));
+            }
+        }
+        lines.push("选定工具后用 mcp_get(server=\"builtin\", tool) 读取参数格式。".to_string());
+        let text = lines.join("\n");
+        return ToolOutcome::success(
+            truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+            truncate_text(&text, STEP_OUTPUT_CHARS),
+        );
+    }
+    let matched: Vec<&ExternalToolRoute> = tools
+        .external
+        .iter()
+        .filter(|route| {
+            route.server_name.eq_ignore_ascii_case(server) || route.server_id == server
+        })
+        .filter(|route| {
+            query.is_empty()
+                || route.original_name.to_ascii_lowercase().contains(&query)
+                || route.description.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+    if matched.is_empty() {
+        let found_server = tools
+            .external
+            .iter()
+            .any(|route| route.server_name.eq_ignore_ascii_case(server) || route.server_id == server);
+        let message = if found_server {
+            format!("服务器 {server} 没有匹配「{query}」的工具，可去掉 query 查看全部。")
+        } else {
+            format!("未找到 MCP 服务器：{server}。可用服务器：{}", mcp_server_summary(tools))
+        };
+        return ToolOutcome::failed(message, "failed");
+    }
+    let total = matched.len();
+    let mut lines = vec![format!("{server} 的工具（{total} 个）：")];
+    for route in matched.iter().take(MCP_LIST_MAX_ITEMS) {
+        let summary = truncate_chars(&route.description, 80);
+        if summary.is_empty() {
+            lines.push(format!("- {}", route.original_name));
+        } else {
+            lines.push(format!("- {}：{}", route.original_name, summary));
+        }
+    }
+    if total > MCP_LIST_MAX_ITEMS {
+        lines.push(format!(
+            "（仅显示前 {MCP_LIST_MAX_ITEMS} 个，还有 {} 个匹配；可用 query 缩小范围）",
+            total - MCP_LIST_MAX_ITEMS
+        ));
+    }
+    lines.push("选定工具后用 mcp_get(server, tool) 读取参数格式。".to_string());
+    let text = lines.join("\n");
+    ToolOutcome::success(
+        truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+        truncate_text(&text, STEP_OUTPUT_CHARS),
+    )
+}
+
+fn run_mcp_get(tools: &TaskTools, args: &Value) -> ToolOutcome {
+    let server = args
+        .get("server")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let tool = args.get("tool").and_then(Value::as_str).unwrap_or("").trim();
+    if server.is_empty() || tool.is_empty() {
+        return ToolOutcome::failed("mcp_get 需要 server 和 tool 参数，可先用 mcp_list 查看。".to_string(), "failed");
+    }
+    if is_builtin_tool_server(server) {
+        let Some(def) = find_deferred_builtin(tools, tool) else {
+            return ToolOutcome::failed(
+                format!("未找到内置按需工具：{tool}。可先用 mcp_list(server=\"builtin\") 确认工具名。"),
+                "failed",
+            );
+        };
+        let function = &def["function"];
+        let name = function["name"].as_str().unwrap_or(tool);
+        let description = function["description"].as_str().unwrap_or("").trim();
+        let description = if description.is_empty() { "（无描述）" } else { description };
+        let params = function.get("parameters").cloned().unwrap_or_else(|| json!({}));
+        let text = format!(
+            "{BUILTIN_TOOL_SERVER}/{name}：{description}\n\n参数 Schema：\n{}\n\n调用方式：mcp_call(server=\"{BUILTIN_TOOL_SERVER}\", tool=\"{name}\", arguments={{...}})",
+            serde_json::to_string_pretty(&params).unwrap_or_else(|_| "{}".to_string())
+        );
+        return ToolOutcome::success(
+            truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+            truncate_text(&text, STEP_OUTPUT_CHARS),
+        );
+    }
+    let Some(route) = find_external_route(tools, server, tool) else {
+        return ToolOutcome::failed(
+            format!("未找到 MCP 工具：{server}/{tool}。先用 mcp_list 确认服务器和工具名。"),
+            "failed",
+        );
+    };
+    let description = if route.description.trim().is_empty() {
+        "（无描述）"
+    } else {
+        route.description.trim()
+    };
+    let text = format!(
+        "{}/{}：{description}\n\n参数 Schema：\n{}\n\n调用方式：mcp_call(server=\"{}\", tool=\"{}\", arguments={{...}})",
+        route.server_name,
+        route.original_name,
+        serde_json::to_string_pretty(&route.schema).unwrap_or_else(|_| "{}".to_string()),
+        route.server_name,
+        route.original_name
+    );
+    ToolOutcome::success(
+        truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+        truncate_text(&text, STEP_OUTPUT_CHARS),
+    )
+}
+
+fn generate_image_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": "使用已配置的默认生图模型生成图片（文生图/参考图编辑）。可用于配图、海报、封面等。生成结果会保存到工作区 generated/ 目录并登记为产物，返回文件路径；支持视觉的模型会直接收到生成的图片。需要用户审批，可能产生费用，未明确需要时不要批量生成。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "画面描述/编辑指令，尽量具体"},
+                    "images": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选，参考图或待编辑图片的工作区相对路径（如 assets/ref.png），最多 10 张"
+                    },
+                    "size": {"type": "string", "description": "可选，输出尺寸，如 1024x1024 或服务商档位 2K；与 aspect_ratio 二选一即可"},
+                    "aspect_ratio": {"type": "string", "description": "可选，宽高比，如 1:1、16:9、9:16、4:3"},
+                    "count": {"type": "integer", "description": "生成张数，默认 1，最多 4"},
+                    "seed": {"type": "integer", "description": "可选，随机种子"}
+                },
+                "required": ["prompt"]
+            }
+        }
+    })
+}
+
+fn generate_video_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "generate_video",
+            "description": "使用已配置的默认生视频模型生成短视频（文生视频或以工作区图片为首帧的图生视频）。生成通常需要 1-5 分钟，结果会保存到工作区 generated/ 目录并登记为产物，可在右侧「产物」面板播放。需要用户审批，按条计费，未明确需要时不要调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "视频画面与动作描述"},
+                    "image": {"type": "string", "description": "可选，首帧图片的工作区相对路径（图生视频）"},
+                    "aspect_ratio": {"type": "string", "description": "可选，宽高比，如 16:9、9:16、1:1"},
+                    "duration": {"type": "integer", "description": "可选，时长（秒），以所选模型支持范围为准，常见 5 或 10"},
+                    "resolution": {"type": "string", "description": "可选，分辨率档位，如 480P、720P、1080P"},
+                    "seed": {"type": "integer", "description": "可选，随机种子"}
+                },
+                "required": ["prompt"]
             }
         }
     })
@@ -2422,6 +3076,7 @@ async fn run_general_subagent(
                         !roots.is_empty()
                     }
                 })
+                .filter(|tool| !is_deferred_builtin_tool(tool.name.as_ref()))
                 .collect();
             if !visible.is_empty() {
                 sub_tools.extend(openai_tools(&visible));
@@ -2433,6 +3088,9 @@ async fn run_general_subagent(
     }
     if !roots.is_empty() {
         sub_tools.push(todo_tool_definition());
+    }
+    if !tools.external.is_empty() || !tools.deferred_builtin.is_empty() {
+        sub_tools.extend(mcp_lazy_tool_definitions());
     }
     if tools.skill_tools_enabled && !roots.is_empty() {
         sub_tools.extend(skills::skill_tool_definitions());
@@ -2447,6 +3105,9 @@ async fn run_general_subagent(
     }
     if let Some(decision) = tools.rules.model_decision_prompt() {
         system_prompt.push_str(&decision);
+    }
+    if let Some(section) = mcp_lazy_prompt(tools) {
+        system_prompt.push_str(&section);
     }
     let user_content = if description.trim().is_empty() {
         prompt.to_string()
@@ -2527,7 +3188,7 @@ async fn run_general_subagent(
         messages.push(assistant_message);
         for call in &outcome.tool_calls {
             let tool_outcome =
-                execute_tool(sink, state, &child_tools, session_id, task_id, call).await;
+                execute_tool(sink, state, &child_tools, session_id, task_id, call.clone()).await;
             usage.input += tool_outcome.usage.input;
             usage.output += tool_outcome.usage.output;
             usage.cached += tool_outcome.usage.cached;
@@ -2774,7 +3435,7 @@ async fn run_process_tool(
                     if state.is_unattended(task_id) {
                         state.abort_task(
                             task_id,
-                            format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                            format!("无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
                         );
                     }
                     return ToolOutcome {
@@ -3120,9 +3781,378 @@ fn is_web_tool(name: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn human_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn allow_by_bot_ability(
+    state: &AppState,
+    task_id: &str,
+    decision: Decision,
+    allowed: bool,
+) -> Decision {
+    if allowed
+        && state.is_unattended(task_id)
+        && let Decision::Ask { .. } = decision
+    {
+        return Decision::Allow {
+            rule_source: "bot:ability".to_string(),
+        };
+    }
+    decision
+}
+
+async fn run_generation_tool(
+    sink: &EventSink,
+    state: &AppState,
+    tools: &TaskTools,
+    session_id: &str,
+    task_id: &str,
+    step_id: &str,
+    kind: &str,
+    raw_args: &Value,
+) -> ToolOutcome {
+    let is_image = kind == MODEL_KIND_IMAGE;
+    let tool_name = if is_image { "generate_image" } else { "generate_video" };
+    let fail = |message: String| ToolOutcome::failed(message, "failed");
+    let prompt = raw_args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if is_image && prompt.is_empty() {
+        return fail("generate_image 缺少 prompt 参数".to_string());
+    }
+    let (provider, model_id) = match state.config.active_media_model(kind) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return fail(format!(
+                "尚未配置{}模型：请在「设置 → 图视频生成」中添加{}模型，再选择为默认{}模型",
+                if is_image { "生图" } else { "生视频" },
+                if is_image { "生图" } else { "生视频" },
+                if is_image { "生图" } else { "生视频" }
+            ));
+        }
+        Err(error) => return fail(format!("读取生成模型配置失败：{error}")),
+    };
+    let media = match crate::generation::media_config(&provider, &model_id) {
+        Ok(media) => media,
+        Err(error) => return fail(error.to_string()),
+    };
+    let model_display = provider.display_name_for(&model_id);
+
+    let mut raw_paths: Vec<String> = Vec::new();
+    if let Some(items) = raw_args.get("images").and_then(Value::as_array) {
+        for item in items {
+            if let Some(path) = item.as_str().map(str::trim).filter(|value| !value.is_empty()) {
+                raw_paths.push(path.to_string());
+            }
+        }
+    }
+    if let Some(path) = raw_args
+        .get("image")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        raw_paths.push(path.to_string());
+    }
+    let mut reference_images = Vec::new();
+    for raw in &raw_paths {
+        match mcp::resolve_existing(&tools.workspace, raw) {
+            Ok((path, _)) if path.is_file() => reference_images.push(path),
+            Ok(_) => return fail(format!("参考图不是文件：{raw}")),
+            Err(message) => return fail(format!("参考图不可用：{message}")),
+        }
+    }
+    if reference_images.len() > 10 {
+        return fail("参考图最多 10 张".to_string());
+    }
+    if !is_image && prompt.is_empty() && reference_images.is_empty() {
+        return fail("generate_video 需要提供 prompt 或首帧图片".to_string());
+    }
+    let request = crate::generation::GenerateRequest {
+        prompt,
+        reference_images,
+        size: raw_args.get("size").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string),
+        aspect_ratio: raw_args.get("aspect_ratio").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string),
+        count: raw_args
+            .get("count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 4) as u32,
+        duration: raw_args
+            .get("duration")
+            .and_then(Value::as_u64)
+            .map(|value| value.clamp(1, 60) as u32),
+        resolution: raw_args.get("resolution").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string),
+        seed: raw_args.get("seed").and_then(Value::as_i64),
+    };
+
+    let kind_label = if is_image { "图片" } else { "视频" };
+    let command = format!(
+        "生成{kind_label} · {model_display} · {}",
+        truncate_chars(&request.prompt, 80)
+    );
+    let cwd = if is_image { "图像生成" } else { "视频生成" }.to_string();
+    let reason = Some(format!(
+        "调用 {}/{} 生成{kind_label}（按次计费，可能产生费用）",
+        provider.name, model_display
+    ));
+    let mode = approval_mode(&state.db);
+    let decision = state.permissions.decide(tool_name, raw_args, mode);
+    let ability_allowed = if is_image {
+        tools.bot_ability(|a| a.image)
+    } else {
+        tools.bot_ability(|a| a.video)
+    };
+    let decision = allow_by_bot_ability(state, task_id, decision, ability_allowed);
+    let (approved, rule_source) = match decision {
+        Decision::Allow { rule_source } => (true, rule_source),
+        Decision::Deny {
+            reason: deny_reason,
+            rule_source,
+        } => {
+            let audit_id = state
+                .db
+                .insert_audit(NewAudit {
+                    session_id,
+                    task_id: Some(task_id),
+                    tool: tool_name,
+                    command: &command,
+                    cwd: &cwd,
+                    decision: "denied",
+                    rule_source: Some(&rule_source),
+                })
+                .unwrap_or_default();
+            if !audit_id.is_empty() {
+                let _ = state
+                    .db
+                    .update_audit_result(&audit_id, None, 0, &truncate_chars(&deny_reason, 400));
+            }
+            let _ = state
+                .db
+                .set_step_status(step_id, "denied", Some(&deny_reason));
+            let _ = emit_task(sink, state, task_id);
+            if state.is_unattended(task_id) {
+                state.abort_task(
+                    task_id,
+                    format!("无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                );
+            }
+            return ToolOutcome {
+                model_text: format!(
+                    "该生成操作被安全规则禁止：{deny_reason}。不要尝试绕过；请向用户说明或改用其他方案。"
+                ),
+                step_status: "denied".to_string(),
+                step_output: deny_reason,
+                attachments: Vec::new(),
+                usage: TokenUsage::default(),
+            };
+        }
+        Decision::Ask {
+            reason: decide_reason,
+            rule_source,
+        } => {
+            let (allowed, remember) = request_approval(
+                sink,
+                state,
+                session_id,
+                task_id,
+                step_id,
+                "generation",
+                tool_name,
+                command.clone(),
+                cwd.clone(),
+                reason.or(Some(decide_reason)),
+                Some(rule_source.clone()),
+                None,
+            )
+            .await;
+            let rule_source = if allowed {
+                match remember_scope(&remember) {
+                    Some(scope) => state
+                        .permissions
+                        .remember(tool_name, None, scope)
+                        .unwrap_or(rule_source),
+                    None => rule_source,
+                }
+            } else {
+                rule_source
+            };
+            (allowed, rule_source)
+        }
+    };
+    let audit_id = state
+        .db
+        .insert_audit(NewAudit {
+            session_id,
+            task_id: Some(task_id),
+            tool: tool_name,
+            command: &command,
+            cwd: &cwd,
+            decision: if approved { "allowed" } else { "denied" },
+            rule_source: Some(&rule_source),
+        })
+        .unwrap_or_default();
+    if !approved {
+        let _ = state.db.set_task_status(task_id, TASK_RUNNING, None);
+        let _ = state
+            .db
+            .set_step_status(step_id, "denied", Some("用户拒绝执行"));
+        let _ = emit_task(sink, state, task_id);
+        return ToolOutcome {
+            model_text: format!(
+                "用户拒绝了这次{kind_label}生成请求。不要重复相同调用；请向用户说明情况，或在用户确认后再试。"
+            ),
+            step_status: "denied".to_string(),
+            step_output: "用户拒绝执行".to_string(),
+            attachments: Vec::new(),
+            usage: TokenUsage::default(),
+        };
+    }
+    let _ = state.db.set_task_status(task_id, TASK_RUNNING, None);
+    let _ = state.db.set_step_status(step_id, "running", None);
+    let _ = emit_task(sink, state, task_id);
+    let started = Instant::now();
+    let result: AppResult<Vec<crate::generation::GeneratedMedia>> = if is_image {
+        crate::generation::generate_image(&tools.client, &media, &request).await
+    } else {
+        let cancel_state = state.clone();
+        let cancel_task = task_id.to_string();
+        let is_cancelled = move || cancel_state.is_task_cancelled(&cancel_task);
+        crate::generation::generate_video(&tools.client, &media, &request, &is_cancelled)
+            .await
+            .map(|item| vec![item])
+    };
+    let duration_ms = started.elapsed().as_millis() as i64;
+    match result {
+        Ok(items) => {
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+            let saved = (|| -> Result<Vec<(String, PathBuf, usize)>, String> {
+                let mut out = Vec::new();
+                for (index, item) in items.iter().enumerate() {
+                    let suffix = if items.len() > 1 {
+                        format!("-{}", index + 1)
+                    } else {
+                        String::new()
+                    };
+                    let short: String = crate::models::new_id().chars().take(8).collect();
+                    let stem = if is_image { "image" } else { "video" };
+                    let relative = format!(
+                        "generated/{stem}-{stamp}-{short}{suffix}.{}",
+                        item.extension
+                    );
+                    let (path, resolved_relative) =
+                        mcp::resolve_for_write(&tools.workspace, &relative)?;
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|error| format!("创建输出目录失败：{error}"))?;
+                    }
+                    std::fs::write(&path, &item.bytes)
+                        .map_err(|error| format!("写入生成文件失败：{error}"))?;
+                    register_artifact(
+                        sink,
+                        state,
+                        &tools.workspace,
+                        session_id,
+                        task_id,
+                        &resolved_relative,
+                    );
+                    out.push((resolved_relative, path, item.bytes.len()));
+                }
+                Ok(out)
+            })();
+            match saved {
+                Ok(saved) => {
+                    let mut lines = Vec::new();
+                    let mut attachments = Vec::new();
+                    for (relative, path, size) in &saved {
+                        lines.push(format!("- {relative}（{}）", human_bytes(*size)));
+                        if is_image && tools.provider.vision && attachments.len() < 2 {
+                            let mime = crate::attachments::mime_for_name(relative).to_string();
+                            attachments.push(MessageAttachment {
+                                mime,
+                                path: path.to_string_lossy().to_string(),
+                            });
+                        }
+                    }
+                    let mut text = format!(
+                        "已用 {model_display} 生成{}：\n{}",
+                        if is_image { "图片" } else { "视频" },
+                        lines.join("\n")
+                    );
+                    if is_image && !attachments.is_empty() {
+                        text.push_str("\n已作为附件提供，可直接查看图片内容。");
+                    }
+                    if !is_image {
+                        text.push_str("\n文件已登记为产物，用户可在右侧「产物」面板播放。");
+                    }
+                    if !audit_id.is_empty() {
+                        let _ = state.db.update_audit_result(
+                            &audit_id,
+                            Some(0),
+                            duration_ms,
+                            &truncate_chars(&text, 400),
+                        );
+                    }
+                    let _ = emit_task(sink, state, task_id);
+                    ToolOutcome::success_with_attachments(
+                        truncate_text(&text, MODEL_TOOL_OUTPUT_CHARS),
+                        truncate_text(&text, STEP_OUTPUT_CHARS),
+                        attachments,
+                    )
+                }
+                Err(message) => {
+                    if !audit_id.is_empty() {
+                        let _ = state.db.update_audit_result(
+                            &audit_id,
+                            Some(1),
+                            duration_ms,
+                            &truncate_chars(&message, 400),
+                        );
+                    }
+                    let _ = emit_task(sink, state, task_id);
+                    fail(format!("保存生成结果失败：{message}"))
+                }
+            }
+        }
+        Err(error) => {
+            let cancelled = state.is_task_cancelled(task_id);
+            let message = if cancelled {
+                format!("已取消{kind_label}生成")
+            } else {
+                format!("{kind_label}生成失败：{error}")
+            };
+            if !audit_id.is_empty() {
+                let _ = state.db.update_audit_result(
+                    &audit_id,
+                    Some(1),
+                    duration_ms,
+                    &truncate_chars(&message, 400),
+                );
+            }
+            let _ = emit_task(sink, state, task_id);
+            ToolOutcome::failed(
+                truncate_text(&message, MODEL_TOOL_OUTPUT_CHARS),
+                if cancelled { "cancelled" } else { "failed" },
+            )
+        }
+    }
+}
+
 async fn run_browser_tool(
     sink: &EventSink,
     state: &AppState,
+    tools: &TaskTools,
     session_id: &str,
     task_id: &str,
     step_id: &str,
@@ -3133,6 +4163,12 @@ async fn run_browser_tool(
     let cwd = "内置浏览器".to_string();
     let mode = approval_mode(&state.db);
     let decision = state.permissions.decide(tool, raw_args, mode);
+    let decision = allow_by_bot_ability(
+        state,
+        task_id,
+        decision,
+        tools.bot_ability(|a| a.browser),
+    );
     let (approved, rule_source) = match decision {
         Decision::Allow { rule_source } => (true, rule_source),
         Decision::Deny {
@@ -3163,7 +4199,7 @@ async fn run_browser_tool(
             if state.is_unattended(task_id) {
                 state.abort_task(
                     task_id,
-                    format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                    format!("无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
                 );
             }
             return ToolOutcome {
@@ -3298,6 +4334,12 @@ async fn run_computer_tool(
     let cwd = "本机桌面".to_string();
     let mode = approval_mode(&state.db);
     let decision = state.permissions.decide(tool, raw_args, mode);
+    let decision = allow_by_bot_ability(
+        state,
+        task_id,
+        decision,
+        tools.bot_ability(|a| a.computer),
+    );
     let (approved, rule_source) = match decision {
         Decision::Allow { rule_source } => (true, rule_source),
         Decision::Deny {
@@ -3331,7 +4373,7 @@ async fn run_computer_tool(
             if state.is_unattended(task_id) {
                 state.abort_task(
                     task_id,
-                    format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                    format!("无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
                 );
             }
             return ToolOutcome {
@@ -3548,6 +4590,7 @@ fn run_rule_read(rules: &RuleRegistry, args: &Value) -> ToolOutcome {
 fn resolve_memory_path(
     state: &AppState,
     roots: &[WorkspaceRoot],
+    bot_id: Option<&str>,
     scope: &str,
     root_label: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
@@ -3556,6 +4599,13 @@ fn resolve_memory_path(
             rules::user_memory_path(&state.memory_root),
             "用户记忆".to_string(),
         )),
+        "bot" => match bot_id {
+            Some(id) => Ok((
+                rules::bot_memory_path(&state.memory_root, id),
+                "工作记忆".to_string(),
+            )),
+            None => Err("当前会话不是机器人会话，没有工作记忆".to_string()),
+        },
         "project" => {
             let root = match root_label.map(str::trim).filter(|label| !label.is_empty()) {
                 Some(label) => roots
@@ -3603,7 +4653,24 @@ async fn run_memory_tool(
                 );
             }
             let mut parts: Vec<String> = Vec::new();
-            if scope == "user" || scope.is_empty() {
+            if scope == "bot" {
+                let Some(bot_id) = tools.bot_id.as_deref() else {
+                    return ToolOutcome::failed(
+                        "当前会话不是机器人会话，无法读取工作记忆".to_string(),
+                        "failed",
+                    );
+                };
+                let path = rules::bot_memory_path(&state.memory_root, bot_id);
+                let content = std::fs::read_to_string(&path).unwrap_or_default();
+                parts.push(format!(
+                    "【工作记忆】\n{}",
+                    if content.trim().is_empty() {
+                        "（空）"
+                    } else {
+                        content.trim()
+                    }
+                ));
+            } else if scope == "user" || scope.is_empty() {
                 let path = rules::user_memory_path(&state.memory_root);
                 let content = std::fs::read_to_string(&path).unwrap_or_default();
                 parts.push(format!(
@@ -3653,10 +4720,11 @@ async fn run_memory_tool(
             if content.is_empty() {
                 return ToolOutcome::failed("缺少 content 参数".to_string(), "failed");
             }
-            let (path, label) = match resolve_memory_path(state, roots, scope, root_label) {
-                Ok(found) => found,
-                Err(error) => return ToolOutcome::failed(error, "failed"),
-            };
+            let (path, label) =
+                match resolve_memory_path(state, roots, tools.bot_id.as_deref(), scope, root_label) {
+                    Ok(found) => found,
+                    Err(error) => return ToolOutcome::failed(error, "failed"),
+                };
             let result = if action == "append" {
                 rules::append_memory(&path, content)
             } else {
@@ -3732,6 +4800,7 @@ fn record_touched_paths(tools: &TaskTools, tool_name: &str, args: &Value) {
 async fn run_external_tool(
     sink: &EventSink,
     state: &AppState,
+    tools: &TaskTools,
     route: &ExternalToolRoute,
     session_id: &str,
     task_id: &str,
@@ -3748,6 +4817,12 @@ async fn run_external_tool(
         &route.approval_policy,
         raw_args,
         mode,
+    );
+    let decision = allow_by_bot_ability(
+        state,
+        task_id,
+        decision,
+        tools.bot_ability(|a| a.connectors.contains(&route.server_id)),
     );
     let (approved, rule_source) = match decision {
         Decision::Allow { rule_source } => (true, rule_source),
@@ -3782,7 +4857,7 @@ async fn run_external_tool(
             if state.is_unattended(task_id) {
                 state.abort_task(
                     task_id,
-                    format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                    format!("无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
                 );
             }
             return ToolOutcome {
@@ -3954,11 +5029,11 @@ async fn request_approval(
 ) -> (bool, Option<String>) {
     if state.is_unattended(task_id) {
         let reason = format!(
-            "自动化无人值守运行：{tool_name}（{}）需要人工审批，已终止本次运行。可在权限设置中把它设为 allow 后重试。",
+            "无人值守运行：{tool_name}（{}）需要人工审批，已终止本次运行。可在权限设置中把它设为 allow 后重试。",
             truncate_chars(&command, 60)
         );
         state.abort_task(task_id, reason);
-        return (false, Some("automation:unattended".to_string()));
+        return (false, Some("unattended".to_string()));
     }
     let approval_id = new_id();
     let (sender, receiver) =
@@ -4113,7 +5188,7 @@ async fn run_file_delete(
             if state.is_unattended(task_id) {
                 state.abort_task(
                     task_id,
-                    format!("自动化无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
+                    format!("无人值守运行：操作被安全规则禁止（{deny_reason}），已终止本次运行。"),
                 );
             }
             return ToolOutcome {
@@ -4285,7 +5360,7 @@ fn execute_tool<'a>(
     tools: &'a TaskTools,
     session_id: &'a str,
     task_id: &'a str,
-    call: &'a ToolCall,
+    call: ToolCall,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolOutcome> + Send + 'a>> {
     Box::pin(async move {
     let parsed_args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| json!({}));
@@ -4392,10 +5467,111 @@ fn execute_tool<'a>(
             )
         }
         "render_preview" => run_render_preview(state, tools, &parsed_args).await,
+        "mcp_list" => run_mcp_list(tools, &parsed_args),
+        "mcp_get" => run_mcp_get(tools, &parsed_args),
+        "mcp_call" => {
+            let server = parsed_args
+                .get("server")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let tool = parsed_args
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if server.is_empty() || tool.is_empty() {
+                ToolOutcome::failed(
+                    "mcp_call 需要 server 和 tool 参数，可先用 mcp_list 查看。".to_string(),
+                    "failed",
+                )
+            } else {
+                let call_args = match parsed_args.get("arguments") {
+                    None | Some(Value::Null) => Ok(json!({})),
+                    Some(Value::Object(map)) => Ok(Value::Object(map.clone())),
+                    Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                        .ok()
+                        .filter(Value::is_object)
+                        .ok_or_else(|| "arguments 需要是合法的 JSON 对象".to_string()),
+                    Some(_) => Err("arguments 需要是 JSON 对象".to_string()),
+                };
+                match call_args {
+                    Err(message) => ToolOutcome::failed(message, "failed"),
+                    Ok(call_args) if is_builtin_tool_server(server) => {
+                        if find_deferred_builtin(tools, tool).is_none() {
+                            ToolOutcome::failed(
+                                format!("未找到内置按需工具：{tool}。可先用 mcp_list(server=\"builtin\") 确认工具名。"),
+                                "failed",
+                            )
+                        } else {
+                            let source = ToolCall {
+                                id: format!("mcp_call_{}", new_id()),
+                                name: parsed_args
+                                    .get("tool")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string(),
+                                arguments: serde_json::to_string(&call_args)
+                                    .unwrap_or_else(|_| "{}".to_string()),
+                            };
+                            execute_tool(sink, state, tools, session_id, task_id, source).await
+                        }
+                    }
+                    Ok(call_args) => {
+                        if let Some(route) = find_external_route(tools, server, tool) {
+                            run_external_tool(
+                                sink,
+                                state,
+                                tools,
+                                route,
+                                session_id,
+                                task_id,
+                                &step.id,
+                                &call_args,
+                            )
+                            .await
+                        } else {
+                            ToolOutcome::failed(
+                                format!("未找到 MCP 工具：{server}/{tool}。先用 mcp_list 确认服务器和工具名。"),
+                                "failed",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        "generate_image" => {
+            run_generation_tool(
+                sink,
+                state,
+                tools,
+                session_id,
+                task_id,
+                &step.id,
+                MODEL_KIND_IMAGE,
+                &parsed_args,
+            )
+            .await
+        }
+        "generate_video" => {
+            run_generation_tool(
+                sink,
+                state,
+                tools,
+                session_id,
+                task_id,
+                &step.id,
+                MODEL_KIND_VIDEO,
+                &parsed_args,
+            )
+            .await
+        }
         name if browser::is_tool(name) => {
             run_browser_tool(
                 sink,
                 state,
+                tools,
                 session_id,
                 task_id,
                 &step.id,
@@ -4543,6 +5719,7 @@ fn execute_tool<'a>(
                 run_external_tool(
                     sink,
                     state,
+                    tools,
                     route,
                     session_id,
                     task_id,
@@ -4585,7 +5762,15 @@ async fn run_task_inner(
     task_id: &str,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> AppResult<RunOutcome> {
-    let mut provider = provider_config(&state.config, &state.db)?;
+    let session = state
+        .db
+        .get_session(session_id)?
+        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
+    let bot = match session.bot_id.as_deref() {
+        Some(bot_id) => state.db.get_bot(bot_id)?,
+        None => None,
+    };
+    let mut provider = session_provider_config(&state.config, &state.db, &session, bot.as_ref())?;
     provider.session_id = session_id.to_string();
     let _ = state.db.set_task_model(task_id, &provider.model_display_name);
     let mut total_input_tokens: i64 = 0;
@@ -4598,28 +5783,30 @@ async fn run_task_inner(
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
         .build()?;
-    let session = state
-        .db
-        .get_session(session_id)?
-        .ok_or_else(|| AppError::msg("会话不存在或已被删除"))?;
     let roots = session_workspace_roots(&state.db, &session)?;
     let context_roots = session_source_roots(&state.db, &session)?;
+    let bot_abilities = bot.as_ref().map(|bot| bot.abilities.clone());
+    let mention_bots: Vec<Bot> = state
+        .db
+        .list_bots()?
+        .into_iter()
+        .filter(|item| session.bot_id.as_deref() != Some(item.id.as_str()))
+        .collect();
     let task_workspace: mcp::WorkspaceDirs = Arc::new(RwLock::new(roots.clone()));
     let skill_catalogs = skills::load_catalogs(&state.skills_root, &context_roots);
     let task_mcp = mcp::start_builtin_mcp(task_workspace.clone(), skill_catalogs.clone()).await?;
 
-    let connected = state.mcp_servers.snapshot_for_task().await;
+    let mut connected = state.mcp_servers.snapshot_for_task().await;
+    if let Some(abilities) = &bot_abilities {
+        connected.retain(|server| abilities.connectors.contains(&server.server_id));
+    }
     let mut skill_registry = SkillRegistry::new(skill_catalogs, &state.config);
     let mut external_routes: Vec<ExternalToolRoute> = Vec::new();
-    let mut external_payload: Vec<Value> = Vec::new();
     for server in &connected {
         skill_registry
             .add_external_peer(&server.server_id, &server.name, server.peer.clone())
             .await;
         for tool in &server.tools {
-            if external_routes.len() >= MAX_EXTERNAL_TOOLS {
-                break;
-            }
             let original_name = tool.name.to_string();
             if server.disabled_tools.contains(&original_name) {
                 continue;
@@ -4632,38 +5819,39 @@ async fn run_task_inner(
             {
                 continue;
             }
-            external_payload.push(json!({
-                "type": "function",
-                "function": {
-                    "name": exposed_name,
-                    "description": mcp_manager::sanitize_tool_description(
-                        tool.description.as_deref().unwrap_or("")
-                    ),
-                    "parameters": mcp_manager::sanitize_tool_schema(tool.input_schema.as_ref()),
-                }
-            }));
             external_routes.push(ExternalToolRoute {
                 exposed_name,
                 server_id: server.server_id.clone(),
                 server_name: server.name.clone(),
                 original_name,
                 approval_policy: server.approval_policy.clone(),
+                description: mcp_manager::sanitize_tool_description(
+                    tool.description.as_deref().unwrap_or("")
+                ),
+                schema: mcp_manager::sanitize_tool_schema(tool.input_schema.as_ref()),
             });
         }
+    }
+    if let Some(abilities) = &bot_abilities {
+        let allowed: HashSet<String> = abilities.skills.iter().cloned().collect();
+        skill_registry.retain_ids(&allowed);
     }
     let skill_prompt = skill_registry.system_prompt_section();
     let skill_tools_enabled = skill_prompt.is_some();
 
-    let rule_provider = session
+    let rule_workspace = session
         .workspace_id
         .as_deref()
-        .and_then(|id| state.db.get_workspace(id).ok().flatten())
-        .map(|workspace| workspace.rule_provider)
-        .unwrap_or_else(|| "openwork".to_string());
+        .and_then(|id| state.db.get_workspace(id).ok().flatten());
+    let (rule_providers, include_agents) = match rule_workspace {
+        Some(workspace) => (workspace.rule_providers, workspace.include_agents),
+        None => (vec!["openwork".to_string()], true),
+    };
     let rule_registry = Arc::new(RuleRegistry::load(
         &context_roots,
         &state.rules_root,
-        &rule_provider,
+        &rule_providers,
+        include_agents,
         &state.config,
     ));
     let rule_tools_enabled = rule_registry
@@ -4672,31 +5860,34 @@ async fn run_task_inner(
     let memory_snapshot =
         rules::MemorySnapshot::load(&state.memory_root, &context_roots, &state.config);
 
-    let web_search_enabled = websearch::enabled(&state.db);
-    let computer_enabled = computer::enabled(&state.db);
-    let tools = TaskTools {
-        workspace: task_workspace,
-        context_roots: Arc::new(context_roots),
-        peer: task_mcp,
-        client: client.clone(),
-        provider: provider.clone(),
-        web_search_enabled,
-        external: external_routes,
-        skills: Arc::new(skill_registry),
-        skill_tools_enabled,
-        rules: rule_registry.clone(),
-        rule_tools_enabled,
-        touched_paths: Arc::new(Mutex::new(HashSet::new())),
-        manual_rules: Arc::new(Mutex::new(HashSet::new())),
-        file_changes: Arc::new(Mutex::new(TaskFileChanges::default())),
-        depth: 0,
-        reads: Arc::new(Mutex::new(HashMap::new())),
-        background: Arc::new(Mutex::new(HashMap::new())),
+    let bot_allows = |check: fn(&BotAbilities) -> bool| {
+        bot_abilities
+            .as_ref()
+            .is_none_or(|abilities| check(abilities))
     };
+    let web_search_enabled = websearch::enabled(&state.db) && bot_allows(|a| a.web);
+    let computer_enabled = computer::enabled(&state.db) && bot_allows(|a| a.computer);
+    let browser_enabled = bot_allows(|a| a.browser);
+    let image_ready = !roots.is_empty()
+        && bot_allows(|a| a.image)
+        && state
+            .config
+            .active_media_model(MODEL_KIND_IMAGE)
+            .ok()
+            .flatten()
+            .is_some();
+    let video_ready = !roots.is_empty()
+        && bot_allows(|a| a.video)
+        && state
+            .config
+            .active_media_model(MODEL_KIND_VIDEO)
+            .ok()
+            .flatten()
+            .is_some();
     let mut tools_payload: Vec<Value> = Vec::new();
+    let mut deferred_builtin: Vec<Value> = Vec::new();
     if !roots.is_empty() || web_search_enabled || computer_enabled {
-        let all_tools = tools
-            .peer
+        let all_tools = task_mcp
             .list_all_tools()
             .await
             .map_err(|error| AppError::msg(format!("读取内置工具失败：{error}")))?;
@@ -4713,29 +5904,65 @@ async fn run_task_inner(
                 }
             })
             .collect();
-        if !visible_tools.is_empty() {
-            tools_payload.extend(openai_tools(&visible_tools));
+        let (deferred, active): (Vec<_>, Vec<_>) = visible_tools
+            .into_iter()
+            .partition(|tool| is_deferred_builtin_tool(tool.name.as_ref()));
+        if !active.is_empty() {
+            tools_payload.extend(openai_tools(&active));
         }
+        deferred_builtin.extend(openai_tools(&deferred));
     }
     tools_payload.push(todo_tool_definition());
     tools_payload.push(task_status_tool_definition());
-    tools_payload.push(session_search_tool_definition());
-    tools_payload.push(session_read_tool_definition());
-    tools_payload.extend(browser_tool_definitions());
+    deferred_builtin.push(session_search_tool_definition());
+    deferred_builtin.push(session_read_tool_definition());
+    if browser_enabled {
+        deferred_builtin.extend(browser_tool_definitions());
+    }
     if !roots.is_empty() {
         tools_payload.push(explore_tool_definition());
         tools_payload.push(task_tool_definition());
-        tools_payload.push(env_probe_tool_definition());
-        tools_payload.push(render_preview_tool_definition());
+        deferred_builtin.push(env_probe_tool_definition());
+        deferred_builtin.push(render_preview_tool_definition());
+        if image_ready {
+            tools_payload.push(generate_image_tool_definition());
+        }
+        if video_ready {
+            tools_payload.push(generate_video_tool_definition());
+        }
     }
-    tools_payload.extend(external_payload);
-    if tools.skill_tools_enabled {
+    if !external_routes.is_empty() || !deferred_builtin.is_empty() {
+        tools_payload.extend(mcp_lazy_tool_definitions());
+    }
+    if skill_tools_enabled {
         tools_payload.extend(skills::skill_tool_definitions());
     }
-    if tools.rule_tools_enabled {
+    if rule_tools_enabled {
         tools_payload.push(rules::rule_tool_definition());
     }
     tools_payload.push(rules::memory_tool_definition());
+    let tools = TaskTools {
+        workspace: task_workspace,
+        context_roots: Arc::new(context_roots),
+        peer: task_mcp,
+        client: client.clone(),
+        provider: provider.clone(),
+        web_search_enabled,
+        external: external_routes,
+        deferred_builtin: Arc::new(deferred_builtin),
+        skills: Arc::new(skill_registry),
+        skill_tools_enabled,
+        rules: rule_registry.clone(),
+        rule_tools_enabled,
+        touched_paths: Arc::new(Mutex::new(HashSet::new())),
+        manual_rules: Arc::new(Mutex::new(HashSet::new())),
+        file_changes: Arc::new(Mutex::new(TaskFileChanges::default())),
+        depth: 0,
+        reads: Arc::new(Mutex::new(HashMap::new())),
+        background: Arc::new(Mutex::new(HashMap::new())),
+        bot_id: session.bot_id.clone(),
+        bot_abilities,
+    };
     let mut base_prompt = system_prompt(
         &roots,
         approval_mode(&state.db),
@@ -4743,6 +5970,21 @@ async fn run_task_inner(
         computer_enabled,
         skill_prompt.as_deref(),
     );
+    if let Some(bot) = &bot {
+        let mut section = format!("\n\n## 你的身份\n你是「{}」", bot.name.trim());
+        let title = bot.title.trim();
+        if !title.is_empty() {
+            section.push_str(&format!("，{title}"));
+        }
+        section.push('。');
+        let persona = bot.persona.trim();
+        if !persona.is_empty() {
+            section.push('\n');
+            section.push_str(persona);
+        }
+        section.push_str("\n你是一名持续在岗的数字员工：每次工作都会留下记录。把跨会话仍有用的偏好、结论与产出经验用 memory 工具（scope=bot）写入你的工作记忆，不要记录一次性的琐碎内容。");
+        base_prompt.push_str(&section);
+    }
     if let Some(always) = rule_registry.always_prompt() {
         base_prompt.push_str(&always);
     }
@@ -4752,6 +5994,18 @@ async fn run_task_inner(
     if let Some(memory) = memory_snapshot.prompt_section() {
         base_prompt.push_str(&memory);
     }
+    if let Some(bot) = &bot
+        && let Ok(content) =
+            std::fs::read_to_string(rules::bot_memory_path(&state.memory_root, &bot.id))
+    {
+        let summary = rules::memory_summary(&content);
+        if !summary.trim().is_empty() {
+            base_prompt.push_str(&format!(
+                "\n\n## 工作记忆\n以下是你长期积累的工作记忆摘要，需要完整内容或整理时调用 memory 工具（scope=bot）：\n{}",
+                summary.trim()
+            ));
+        }
+    }
     if let Some(branch) = session.worktree_branch.as_deref() {
         base_prompt.push_str(&format!(
             "\n\n## 独立工作树\n当前会话在独立 Git 工作树中运行（分支：{branch}），文件与命令默认以该工作树为根；提交后的改动需要合并回主工作区。"
@@ -4760,12 +6014,33 @@ async fn run_task_inner(
     base_prompt.push_str(
         "\n\n## 历史会话\n需要回顾过往讨论（例如“上次/上周那版方案怎么定的”）时，先用 session_search 按关键词搜索历史消息，再用 session_read 读取命中会话的上下文；引用历史结论时说明来源会话标题与时间，不要凭空编造。",
     );
-    base_prompt.push_str(
-        "\n\n## 内置浏览器\n静态页面优先用 web_fetch；需要登录态、JS 交互或点击流程时用 browser_open 打开网页，browser_snapshot 获取元素编号与页面文本，再用 browser_click / browser_type / browser_press 操作，browser_extract 读取正文。元素 ref 每次快照后可能变化，操作前先取最新快照；操作后重新快照确认结果。",
-    );
+    if browser_enabled {
+        base_prompt.push_str(
+            "\n\n## 内置浏览器\n静态页面优先用 web_fetch；需要登录态、JS 交互或点击流程时用 browser_open 打开网页，browser_snapshot 获取元素编号与页面文本，再用 browser_click / browser_type / browser_press 操作，browser_extract 读取正文。元素 ref 每次快照后可能变化，操作前先取最新快照；操作后重新快照确认结果。",
+        );
+    }
+    if let Some(section) = mcp_lazy_prompt(&tools) {
+        base_prompt.push_str(&section);
+    }
+    if image_ready || video_ready {
+        let mut section = String::from("
+
+## 图像与视频生成");
+        if image_ready {
+            section.push_str("
+需要配图、封面、海报或基于已有图片编辑时用 generate_image（可传工作区内的参考图路径）；");
+        }
+        if video_ready {
+            section.push_str("
+需要短视频或让图片动起来时用 generate_video（可传首帧图片路径，通常需 1-5 分钟）；");
+        }
+        section.push_str("
+生成文件保存在工作区 generated/ 目录并登记为产物。首次调用会请求用户审批且按次计费，未经用户明确要求不要生成或批量生成。");
+        base_prompt.push_str(&section);
+    }
     if state.is_unattended(task_id) {
         base_prompt.push_str(
-            "\n\n## 自动化无人值守运行\n本次运行由自动化计划触发，无人实时值守：仅自动放行权限中设为 allow 的操作，任何需要审批的操作都会直接终止本次运行。若缺少权限，请直接说明需要放行哪条工具或命令规则。",
+            "\n\n## 无人值守运行\n本次运行由日程自动触发，无人实时值守：已开启的能力与权限中设为 allow 的操作会自动放行，其他需要审批的操作会直接终止本次运行。若缺少权限，请直接说明需要放行哪条工具或命令规则。",
         );
     }
     if !roots.is_empty() {
@@ -4774,8 +6049,13 @@ async fn run_task_inner(
             crate::runtime::env_summary()
         ));
     }
-    let context_limit = context_window_limit(&state.config);
-    let budget = task_budget(&state.db, context_limit);
+    let context_limit = match session_model_ref(&session, bot.as_ref()) {
+        Some((provider_id, model_id)) => {
+            model_context_window_limit(&state.config, &provider_id, &model_id)
+        }
+        None => context_window_limit(&state.config),
+    };
+    let budget = task_budget(&state.db);
     let run_started = Instant::now();
     let mut rounds: u32 = 0;
     let mut last_input_tokens: Option<u64> = None;
@@ -4792,13 +6072,10 @@ async fn run_task_inner(
         rounds += 1;
         let spent_tokens =
             total_input_tokens.max(0) as u64 + total_output_tokens.max(0) as u64;
-        if budget.exceeded(rounds.saturating_sub(1), run_started.elapsed(), spent_tokens) {
-            return Err(AppError::msg(format!(
-                "已达到任务预算上限（最多 {} 轮 / {} 秒 / {} tokens），已停止执行并保留当前进度；可继续发送消息或点击“继续运行”接着完成。",
-                budget.max_rounds, budget.max_wall_seconds, budget.max_total_tokens
-            )));
-        }
-        let budget_near = budget.near_limit(rounds, run_started.elapsed(), spent_tokens);
+        let last_step =
+            budget.exhausted(rounds.saturating_sub(1), run_started.elapsed(), spent_tokens);
+        let budget_near =
+            !last_step && budget.near_limit(rounds, run_started.elapsed(), spent_tokens);
         drain_steer_messages(sink, state, session_id, task_id)?;
         let current = state
             .db
@@ -4849,12 +6126,16 @@ async fn run_task_inner(
         {
             prompt.push_str(&section);
         }
-        if budget_near {
+        if last_step {
+            prompt.push_str(LAST_STEP_PROMPT);
+        } else if budget_near {
             prompt.push_str("\n\n[预算提醒] 任务即将达到轮数/时间/token 预算上限，请尽快收敛并给出结论或阶段性结果。");
         }
-        let include_reasoning = llm::is_deepseek(&provider.base_url) && !tools_payload.is_empty();
+        let request_tools: &[Value] = if last_step { &[] } else { &tools_payload };
+        let include_reasoning = llm::is_deepseek(&provider.base_url) && !request_tools.is_empty();
         let mut llm_messages = build_llm_history(&history, &prompt, include_reasoning);
         expand_file_mentions(&roots, &mut llm_messages);
+        expand_bot_mentions(&mention_bots, &state.memory_root, &mut llm_messages);
         let has_summary = current
             .context_summary
             .as_deref()
@@ -4866,7 +6147,7 @@ async fn run_task_inner(
             );
         }
         let used_tokens = last_input_tokens
-            .unwrap_or_else(|| estimate_request_tokens(&llm_messages, &tools_payload));
+            .unwrap_or_else(|| estimate_request_tokens(&llm_messages, request_tools));
         last_input_tokens = None;
         if used_tokens * 100 >= context_limit * AUTO_COMPACT_PERCENT
             && history
@@ -4931,7 +6212,7 @@ async fn run_task_inner(
                 &client,
                 &provider,
                 &llm_messages,
-                &tools_payload,
+                request_tools,
                 move |delta| match delta {
                     llm::StreamDelta::Content(text) => {
                         streamed_delta
@@ -4985,7 +6266,7 @@ async fn run_task_inner(
         );
         last_input_tokens = Some(
             outcome.input_tokens.unwrap_or_else(|| {
-                estimate_request_tokens(&llm_messages, &tools_payload)
+                estimate_request_tokens(&llm_messages, request_tools)
             }) + outcome.output_token_count(),
         );
 
@@ -5009,11 +6290,11 @@ async fn run_task_inner(
             return Err(AppError::msg(stream_error));
         }
 
-        if outcome.content.trim().is_empty() && outcome.tool_calls.is_empty() {
+        if outcome.content.trim().is_empty() && (outcome.tool_calls.is_empty() || last_step) {
             return Err(AppError::msg("模型返回了空响应，请检查模型配置或稍后重试"));
         }
 
-        if outcome.tool_calls.is_empty() {
+        if outcome.tool_calls.is_empty() || last_step {
             let message = state.db.insert_message(NewMessage {
                 session_id,
                 task_id: Some(task_id),
@@ -5107,7 +6388,7 @@ async fn run_task_inner(
                     biased;
                     _ = wait_cancelled(&mut cancel_rx) => return Ok(RunOutcome::Cancelled),
                     results = join_all(batch.iter().map(|call| {
-                        execute_tool(sink, state, &tools, session_id, task_id, call)
+                        execute_tool(sink, state, &tools, session_id, task_id, call.clone())
                     })) => results,
                 };
                 for (call, tool_outcome) in batch.iter().zip(results) {
@@ -5156,7 +6437,7 @@ async fn run_task_inner(
                 let tool_outcome = tokio::select! {
                     biased;
                     _ = wait_cancelled(&mut cancel_rx) => return Ok(RunOutcome::Cancelled),
-                    outcome = execute_tool(sink, state, &tools, session_id, task_id, call) => outcome,
+                    outcome = execute_tool(sink, state, &tools, session_id, task_id, call.clone()) => outcome,
                 };
                 if let Some(reason) = state.take_task_abort(task_id) {
                     return Err(AppError::msg(reason));
@@ -5555,7 +6836,14 @@ mod tests {
             .await
             .unwrap();
         let created = db
-            .create_workspace("测试工作区", &[ws.to_string_lossy().to_string()], "folder", "#1b5c4b")
+            .create_workspace(
+                "测试工作区",
+                &[ws.to_string_lossy().to_string()],
+                "folder",
+                "#1b5c4b",
+                &["openwork".to_string()],
+                true,
+            )
             .unwrap();
         let config_dir = std::env::temp_dir().join(format!("openwork-agent-config-{}", new_id()));
         let state = AppState {
@@ -5576,7 +6864,7 @@ mod tests {
             steers: Arc::new(Mutex::new(HashMap::new())),
             unattended: Arc::new(Mutex::new(HashSet::new())),
             aborts: Arc::new(Mutex::new(HashMap::new())),
-            automation_runs: Arc::new(Mutex::new(HashSet::new())),
+            routine_runs: Arc::new(Mutex::new(HashSet::new())),
             terminals: crate::terminal::TerminalManager::default(),
             processes: crate::process::ProcessManager::default(),
             quitting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -5661,14 +6949,9 @@ mod tests {
             vec![
                 "todo_write",
                 "task_status",
-                "session_search",
-                "session_read",
-                "browser_open",
-                "browser_snapshot",
-                "browser_click",
-                "browser_type",
-                "browser_press",
-                "browser_extract",
+                "mcp_list",
+                "mcp_get",
+                "mcp_call",
                 "memory"
             ]
         );
@@ -6365,11 +7648,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn task_budget_stops_gracefully() {
+    async fn task_budget_wraps_up_gracefully() {
         let args = json!({"path":"a.txt","content":"data"}).to_string();
         let env = setup_env(vec![
             tool_call_stream("", "call_w", "file_write", &args),
-            final_stream("不该到达"),
+            final_stream("已完成文件写入，无剩余事项。"),
         ])
         .await;
         env.db.set_setting("task_max_rounds", "1").unwrap();
@@ -6377,9 +7660,14 @@ mod tests {
         let (sink, _events) = collecting_sink();
         run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
         let saved = env.db.get_task(&task.id).unwrap().unwrap();
-        assert_eq!(saved.status, TASK_FAILED);
-        assert!(saved.error.unwrap_or_default().contains("预算"));
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        assert!(saved.error.is_none());
         assert!(env.ws.join("a.txt").exists());
+        let requests = env.llm.captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].get("tools").is_none());
+        let system = requests[1]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("最后一步"));
         let _ = std::fs::remove_dir_all(&env.ws);
     }
 
@@ -6442,6 +7730,49 @@ mod tests {
         assert!(content.contains("export const server = 'nestjs';"), "{content}");
         assert!(!content.contains("### missing.ts"), "{content}");
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn bot_mentions_expand_to_profile_and_memory() {
+        let root = std::env::temp_dir().join(format!(
+            "openwork-bot-mention-test-{}",
+            crate::models::new_id()
+        ));
+        let make_bot = |id: &str, name: &str, persona: &str| Bot {
+            id: id.to_string(),
+            name: name.to_string(),
+            title: "设计师".to_string(),
+            icon: "bot".to_string(),
+            color: "#3b82f6".to_string(),
+            persona: persona.to_string(),
+            workspace_id: None,
+            abilities: BotAbilities::default(),
+            models: vec![],
+            default_model: None,
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let bot = make_bot("b1", "小图", "只做海报");
+        let other = make_bot("b2", "小图2", "只做视频");
+        let memory_path = rules::bot_memory_path(&root, &bot.id);
+        std::fs::create_dir_all(memory_path.parent().unwrap()).unwrap();
+        std::fs::write(&memory_path, "偏好竖版 3:4").unwrap();
+        let mut messages = vec![json!({
+            "role": "user",
+            "content": "请 @小图 出图，再问问 @小图2 的进度"
+        })];
+        expand_bot_mentions(&[bot.clone(), other.clone()], &root, &mut messages);
+        let content = messages[0]["content"].as_str().unwrap();
+        assert!(content.contains("[用户 @ 提及的机器人]"), "{content}");
+        assert!(content.contains("### 小图（设计师）"), "{content}");
+        assert!(content.contains("只做海报"), "{content}");
+        assert!(content.contains("偏好竖版 3:4"), "{content}");
+        assert!(content.contains("### 小图2（设计师）"), "{content}");
+        let mentions = extract_bot_mentions("@小图2 你好", &[bot, other]);
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].id, "b2");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6528,6 +7859,130 @@ mod tests {
         assert!(tool_names.contains(&"memory"), "{tool_names:?}");
         let memory = std::fs::read_to_string(rules::user_memory_path(&env.state.memory_root)).unwrap();
         assert!(memory.contains("偏好中文要点列表"), "{memory}");
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bot_session_injects_persona_memory_and_gates_capabilities() {
+        let append_args =
+            json!({"action": "append", "scope": "bot", "content": "海报默认竖版 3:4"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_memory", "memory", &append_args),
+            final_stream("已完成。"),
+            final_stream("第二次完成。"),
+        ])
+        .await;
+        let bot_input = BotInput {
+            id: None,
+            name: "小图".to_string(),
+            title: "视觉设计师".to_string(),
+            icon: None,
+            color: None,
+            persona: "只做暖色手绘风海报".to_string(),
+            workspace_id: Some(env.workspace_id.clone()),
+            abilities: BotAbilities::default(),
+            models: vec![],
+            default_model: None,
+            enabled: true,
+            routines: vec![],
+        };
+        let bot = env.db.save_bot(&bot_input, &[]).unwrap();
+        let memory_path = rules::bot_memory_path(&env.state.memory_root, &bot.id);
+        std::fs::create_dir_all(memory_path.parent().unwrap()).unwrap();
+        std::fs::write(&memory_path, "# 记忆\n\n## 摘要\n偏好竖版 3:4\n").unwrap();
+        let session = env
+            .db
+            .create_bot_session("小图 · 对话", Some(&env.workspace_id), &bot.id, None)
+            .unwrap();
+        env.db
+            .insert_message(NewMessage {
+                session_id: &session.id,
+                task_id: None,
+                role: "user",
+                content: "做一张海报",
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+            })
+            .unwrap();
+        let task = env.db.create_task(&session.id, "做一张海报").unwrap();
+        let (sink, _events) = collecting_sink();
+        run_task(
+            sink,
+            env.state.clone(),
+            session.id.clone(),
+            task.id.clone(),
+        )
+        .await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("你是「小图」，视觉设计师"), "{system}");
+        assert!(system.contains("只做暖色手绘风海报"), "{system}");
+        assert!(system.contains("偏好竖版 3:4"), "{system}");
+        assert!(system.contains("scope=bot"), "{system}");
+        assert!(!system.contains("## 内置浏览器"), "{system}");
+        assert!(!system.contains("web_search"), "{system}");
+        let tool_names: Vec<&str> = requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(!tool_names.contains(&"web_search"), "{tool_names:?}");
+        assert!(
+            !tool_names.iter().any(|name| name.starts_with("browser_")),
+            "{tool_names:?}"
+        );
+        let memory = std::fs::read_to_string(&memory_path).unwrap();
+        assert!(memory.contains("海报默认竖版 3:4"), "{memory}");
+        assert!(!rules::user_memory_path(&env.state.memory_root).exists());
+
+        // Turning on the browser ability exposes the browser prompt for this bot.
+        let mut edit = bot_input.clone();
+        edit.id = Some(bot.id.clone());
+        edit.abilities.browser = true;
+        env.db.save_bot(&edit, &[]).unwrap();
+        let session2 = env
+            .db
+            .create_bot_session("小图 · 对话 2", Some(&env.workspace_id), &bot.id, None)
+            .unwrap();
+        env.db
+            .insert_message(NewMessage {
+                session_id: &session2.id,
+                task_id: None,
+                role: "user",
+                content: "打开网页看看",
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+            })
+            .unwrap();
+        let task2 = env.db.create_task(&session2.id, "打开网页看看").unwrap();
+        let (sink2, _events2) = collecting_sink();
+        run_task(
+            sink2,
+            env.state.clone(),
+            session2.id.clone(),
+            task2.id.clone(),
+        )
+        .await;
+        let saved2 = env.db.get_task(&task2.id).unwrap().unwrap();
+        assert_eq!(saved2.status, TASK_COMPLETED, "task error: {:?}", saved2.error);
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let last_system = requests
+            .last()
+            .unwrap()["messages"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(last_system.contains("## 内置浏览器"), "{last_system}");
 
         let _ = std::fs::remove_dir_all(&env.ws);
     }
@@ -6877,6 +8332,8 @@ mod tests {
                 capabilities: vec!["vision".to_string()],
                 thinking_efforts: Vec::new(),
                 thinking_effort: String::new(),
+                kind: MODEL_KIND_CHAT.to_string(),
+                protocol: String::new(),
             },
         );
         let provider = env
@@ -7203,6 +8660,8 @@ mod tests {
                 capabilities: Vec::new(),
                 thinking_efforts: Vec::new(),
                 thinking_effort: String::new(),
+                kind: MODEL_KIND_CHAT.to_string(),
+                protocol: String::new(),
             },
         );
         let provider = env

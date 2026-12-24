@@ -8,13 +8,17 @@ import type {
   Artifact,
   AuditEntry,
   Bootstrap,
+  BotView,
   CreateWorkspaceInput,
   FileChange,
+  MediaProvider,
+  MediaProviderInput,
   Message,
   MessageAttachment,
   ModelConfig,
   ModelProvider,
   ModelProviderInput,
+  ProviderBalance,
   QueuedMessage,
   RuleBrief,
   Session,
@@ -54,10 +58,19 @@ interface AppStore {
   initError: string | null;
   bootstrap: Bootstrap | null;
   modelProviders: ModelProvider[];
+  mediaProviders: MediaProvider[];
+  providerBalances: Record<string, ProviderBalance>;
+  providerBalancesLoading: boolean;
+  providerBalancesLoaded: boolean;
   sessions: Session[];
   activeSessionId: string | null;
   draftWorkspaceId: string | null;
   draftWorktree: boolean;
+  bots: BotView[];
+  botsRevision: number;
+  configRevision: number;
+  botsOpen: boolean;
+  botsFocusId: string | null;
   messages: Message[];
   tasks: Task[];
   artifacts: Artifact[];
@@ -90,6 +103,12 @@ interface AppStore {
   syncNotice: ToastState | null;
 
   init: () => Promise<void>;
+  refreshBots: () => Promise<void>;
+  openBotsView: (botId?: string | null) => void;
+  closeBotsView: () => void;
+  setBotsFocus: (botId: string | null) => void;
+  openBotChat: (botId: string) => Promise<void>;
+  setSessionModel: (sessionId: string, providerId: string, modelId: string) => Promise<void>;
   openSession: (sessionId: string, highlight?: string) => Promise<void>;
   reloadActive: (sessionId: string) => Promise<void>;
   startDraft: () => void;
@@ -137,12 +156,21 @@ interface AppStore {
   saveSettings: (input: SettingsInput) => Promise<void>;
   setTheme: (theme: ThemeMode) => Promise<void>;
   loadModelProviders: () => Promise<void>;
+  refreshProviderBalances: () => Promise<void>;
   saveModelProvider: (
     input: ModelProviderInput,
     options?: { silent?: boolean },
   ) => Promise<void>;
   deleteModelProvider: (providerId: string) => Promise<void>;
+  loadMediaProviders: () => Promise<void>;
+  saveMediaProvider: (input: MediaProviderInput) => Promise<void>;
+  deleteMediaProvider: (providerId: string) => Promise<void>;
   setActiveModel: (providerId: string, modelId: string) => Promise<void>;
+  setActiveMediaModel: (
+    kind: "image" | "video",
+    providerId: string,
+    modelId: string,
+  ) => Promise<void>;
   setModelThinkingEffort: (
     providerId: string,
     modelId: string,
@@ -273,16 +301,35 @@ const EMPTY_VIEW = {
 let toastCounter = 0;
 let syncNoticeCounter = 0;
 let optimisticCounter = 0;
+let balanceRequestId = 0;
+let balanceRefreshTimer: number | undefined;
+
+function scheduleProviderBalanceRefresh() {
+  if (balanceRefreshTimer) window.clearTimeout(balanceRefreshTimer);
+  balanceRefreshTimer = window.setTimeout(() => {
+    balanceRefreshTimer = undefined;
+    void useAppStore.getState().refreshProviderBalances();
+  }, 1200);
+}
 
 export const useAppStore = create<AppStore>((set, get) => ({
   ready: false,
   initError: null,
   bootstrap: null,
   modelProviders: [],
+  mediaProviders: [],
+  providerBalances: {},
+  providerBalancesLoading: false,
+  providerBalancesLoaded: false,
   sessions: [],
   activeSessionId: null,
   draftWorkspaceId: null,
   draftWorktree: false,
+  bots: [],
+  botsRevision: 0,
+  configRevision: 0,
+  botsOpen: false,
+  botsFocusId: null,
   ...EMPTY_VIEW,
   workspaceRevision: 0,
   queuedMessages: {},
@@ -307,22 +354,27 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   init: async () => {
     try {
-      const [bootstrap, sessions, modelProviders] = await Promise.all([
+      const [bootstrap, sessions, modelProviders, mediaProviders, bots] = await Promise.all([
         api.getBootstrap(),
         api.listSessions(),
         api.listModelProviders(),
+        api.listMediaProviders(),
+        api.listBots(),
       ]);
       const sorted = sortSessions(sessions);
       set({
         bootstrap: { ...bootstrap, workspaces: sortWorkspaces(bootstrap.workspaces) },
         sessions: sorted,
         modelProviders,
+        mediaProviders,
+        bots,
         ready: true,
         initError: null,
       });
+      if (modelProviders.length > 0) void get().refreshProviderBalances();
       const activeId = bootstrap.activeWorkspaceId;
       const activeSessions = activeId
-        ? sorted.filter((session) => session.workspaceId === activeId)
+        ? sorted.filter((session) => session.workspaceId === activeId && !session.botId)
         : [];
       if (activeSessions.length > 0) {
         await get().openSession(activeSessions[0].id);
@@ -332,11 +384,50 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  refreshBots: async () => {
+    try {
+      const bots = await api.listBots();
+      set((state) => ({ bots, botsRevision: state.botsRevision + 1 }));
+    } catch {
+      // Bot list refresh is best-effort; the next view visit reloads it.
+    }
+  },
+
+  openBotsView: (botId) => {
+    set({ botsOpen: true, botsFocusId: botId ?? null });
+    void get().refreshBots();
+  },
+
+  closeBotsView: () => set({ botsOpen: false, botsFocusId: null }),
+
+  setBotsFocus: (botId) => set({ botsFocusId: botId }),
+
+  openBotChat: async (botId) => {
+    try {
+      const session = await api.openBotChat(botId);
+      set({ botsOpen: false, botsFocusId: null });
+      await get().openSession(session.id);
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  setSessionModel: async (sessionId, providerId, modelId) => {
+    try {
+      const session = await api.setSessionModel(sessionId, providerId, modelId);
+      set((state) => ({ sessions: upsertSession(state.sessions, session) }));
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
   openSession: async (sessionId, highlight) => {
     set({
       activeSessionId: sessionId,
       draftWorkspaceId: null,
       draftWorktree: false,
+      botsOpen: false,
+      botsFocusId: null,
       ...EMPTY_VIEW,
       messageHighlight: highlight?.trim() ?? "",
       loadingSession: true,
@@ -405,6 +496,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       activeSessionId: null,
       draftWorkspaceId: null,
       draftWorktree: false,
+      botsOpen: false,
+      botsFocusId: null,
       ...EMPTY_VIEW,
       loadingSession: false,
       ...CLOSED_RIGHT_PANEL,
@@ -426,6 +519,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
         activeSessionId: null,
         draftWorkspaceId: workspaceId,
         draftWorktree: false,
+        botsOpen: false,
+        botsFocusId: null,
         ...EMPTY_VIEW,
         loadingSession: false,
         ...CLOSED_RIGHT_PANEL,
@@ -815,12 +910,32 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  refreshProviderBalances: async () => {
+    const requestId = ++balanceRequestId;
+    set({ providerBalancesLoading: true });
+    try {
+      const list = await api.getProviderBalances();
+      if (requestId !== balanceRequestId) return;
+      const providerBalances: Record<string, ProviderBalance> = {};
+      for (const item of list) providerBalances[item.providerId] = item;
+      set({
+        providerBalances,
+        providerBalancesLoading: false,
+        providerBalancesLoaded: true,
+      });
+    } catch {
+      if (requestId !== balanceRequestId) return;
+      set({ providerBalancesLoading: false, providerBalancesLoaded: true });
+    }
+  },
+
   saveModelProvider: async (input, options) => {
     const settings = await api.saveModelProvider(input);
     const bootstrap = get().bootstrap;
     if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
     await get().loadModelProviders();
     if (!options?.silent) {
+      void get().refreshProviderBalances();
       get().showToast(input.id ? "模型配置已保存" : "模型已添加", "info");
     }
   },
@@ -831,7 +946,37 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const bootstrap = get().bootstrap;
       if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
       await get().loadModelProviders();
+      void get().refreshProviderBalances();
       get().showToast("模型配置已删除", "info");
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  loadMediaProviders: async () => {
+    try {
+      const mediaProviders = await api.listMediaProviders();
+      set({ mediaProviders });
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  saveMediaProvider: async (input) => {
+    const settings = await api.saveMediaProvider(input);
+    const bootstrap = get().bootstrap;
+    if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
+    await get().loadMediaProviders();
+    get().showToast(input.id ? "生成模型已保存" : "生成模型已添加", "info");
+  },
+
+  deleteMediaProvider: async (providerId) => {
+    try {
+      const settings = await api.deleteMediaProvider(providerId);
+      const bootstrap = get().bootstrap;
+      if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
+      await get().loadMediaProviders();
+      get().showToast("生成模型已删除", "info");
     } catch (error) {
       get().showToast(errorMessage(error), "error");
     }
@@ -843,6 +988,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const bootstrap = get().bootstrap;
       if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
       get().showToast(`已切换到 ${settings.modelDisplayName || modelId}`, "info");
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  setActiveMediaModel: async (kind, providerId, modelId) => {
+    try {
+      const settings = await api.setActiveMediaModel(kind, providerId, modelId);
+      const bootstrap = get().bootstrap;
+      if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
+      get().showToast(kind === "image" ? "默认生图模型已更新" : "默认生视频模型已更新", "info");
     } catch (error) {
       get().showToast(errorMessage(error), "error");
     }
@@ -1017,13 +1173,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
         activeSessionId: null,
         draftWorkspaceId: workspace.id,
         draftWorktree: false,
+        botsOpen: false,
+        botsFocusId: null,
         ...EMPTY_VIEW,
         loadingSession: false,
         ...CLOSED_RIGHT_PANEL,
       });
       void get().refreshSkills();
       const activeSessions = sortSessions(
-        get().sessions.filter((session) => session.workspaceId === workspace.id),
+        get().sessions.filter(
+          (session) => session.workspaceId === workspace.id && !session.botId,
+        ),
       );
       if (activeSessions.length > 0) {
         await get().openSession(activeSessions[0].id);
@@ -1287,6 +1447,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         if (state.activeSessionId === event.sessionId) {
           void get().reloadActive(event.sessionId);
         }
+        scheduleProviderBalanceRefresh();
         if (event.status !== "cancelled") {
           const sendNextQueued = () => {
             const latest = get();
@@ -1357,14 +1518,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   refreshAfterRemoteConfig: async () => {
     try {
-      const [bootstrap, modelProviders] = await Promise.all([
+      const [bootstrap, modelProviders, mediaProviders] = await Promise.all([
         api.getBootstrap(),
         api.listModelProviders(),
+        api.listMediaProviders(),
       ]);
-      set({
+      set((state) => ({
         bootstrap: { ...bootstrap, workspaces: sortWorkspaces(bootstrap.workspaces) },
         modelProviders,
-      });
+        mediaProviders,
+        configRevision: state.configRevision + 1,
+      }));
+      void get().refreshProviderBalances();
+      void get().refreshBots();
+      void get().refreshManualRules();
     } catch {
       // Remote config refresh is best-effort; the next action reloads state.
     }

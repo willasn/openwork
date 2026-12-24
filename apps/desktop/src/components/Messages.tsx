@@ -1036,8 +1036,18 @@ function TaskOutcome({
   if (duration) items.push(<span key="duration">用时 {duration}</span>);
   if (model) {
     items.push(
-      <span key="model" className="max-w-[240px] truncate" title={model}>
-        {model}
+      <span
+        key="model"
+        aria-label={model}
+        className="group/model relative inline-flex min-w-0 max-w-[150px]"
+      >
+        <span className="truncate">{model}</span>
+        <span
+          role="tooltip"
+          className="pointer-events-none invisible absolute bottom-full left-0 z-30 mb-1.5 whitespace-nowrap rounded-md border border-line bg-surface px-2 py-1 text-[11px] leading-4 text-ink-soft opacity-0 shadow-[0_8px_24px_-12px_rgba(15,23,42,0.45)] transition duration-150 group-hover/model:visible group-hover/model:opacity-100"
+        >
+          {model}
+        </span>
       </span>,
     );
   }

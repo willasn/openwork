@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { Check, HelpCircle, Settings, Zap } from "lucide-react";
-import { THINKING_EFFORT_OPTIONS, resolveModelConfig } from "../lib/modelConfig";
-import type { ThinkingEffort } from "../lib/types";
+import { THINKING_EFFORT_OPTIONS, modelDisplayName, resolveModelConfig } from "../lib/modelConfig";
+import type { Bot, Session, ThinkingEffort } from "../lib/types";
 import { cn } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 
@@ -14,14 +14,18 @@ const API_TYPE_LABELS: Record<string, string> = {
 interface ModelMenuProps {
   modelName: string;
   onOpenSettings: () => void;
+  session?: Session | null;
+  bot?: Bot | null;
 }
 
-export function ModelMenu({ modelName, onOpenSettings }: ModelMenuProps) {
+export function ModelMenu({ modelName, onOpenSettings, session, bot }: ModelMenuProps) {
   const modelProviders = useAppStore((state) => state.modelProviders);
   const loadModelProviders = useAppStore((state) => state.loadModelProviders);
   const setActiveModel = useAppStore((state) => state.setActiveModel);
+  const setSessionModel = useAppStore((state) => state.setSessionModel);
   const setModelThinkingEffort = useAppStore((state) => state.setModelThinkingEffort);
   const settings = useAppStore((state) => state.bootstrap?.settings);
+  const botMode = Boolean(bot && session?.botId);
 
   const [open, setOpen] = useState(false);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
@@ -31,19 +35,55 @@ export function ModelMenu({ modelName, onOpenSettings }: ModelMenuProps) {
   const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const hoverTimer = useRef<number | null>(null);
 
-  const entries = useMemo(
-    () =>
-      modelProviders.flatMap((provider) =>
-        provider.modelIds.map((modelId) => ({
+  const entries = useMemo(() => {
+    if (botMode && bot) {
+      return bot.models.flatMap((ref) => {
+        const provider = modelProviders.find((item) => item.id === ref.providerId);
+        if (!provider || !provider.modelIds.includes(ref.modelId)) return [];
+        const config = resolveModelConfig(provider.modelConfigs[ref.modelId], provider.baseUrl);
+        if (config.kind !== "chat") return [];
+        return [
+          {
+            key: `${provider.id}:${ref.modelId}`,
+            provider,
+            modelId: ref.modelId,
+            displayName: modelDisplayName(provider, ref.modelId),
+            config,
+          },
+        ];
+      });
+    }
+    return modelProviders.flatMap((provider) =>
+      provider.modelIds
+        .map((modelId) => ({
           key: `${provider.id}:${modelId}`,
           provider,
           modelId,
-          displayName: provider.modelNames[modelId]?.trim() || modelId,
-          config: resolveModelConfig(provider.modelConfigs[modelId]),
-        })),
-      ),
-    [modelProviders],
-  );
+          displayName: modelDisplayName(provider, modelId),
+          config: resolveModelConfig(provider.modelConfigs[modelId], provider.baseUrl),
+        }))
+        .filter((entry) => entry.config.kind === "chat"),
+    );
+  }, [botMode, bot, modelProviders]);
+
+  const sessionRef =
+    session?.modelProviderId && session?.modelId
+      ? { providerId: session.modelProviderId, modelId: session.modelId }
+      : null;
+  const boundSessionRef =
+    sessionRef &&
+    bot?.models.some(
+      (model) =>
+        model.providerId === sessionRef.providerId && model.modelId === sessionRef.modelId,
+    )
+      ? sessionRef
+      : null;
+  const selectedRef = botMode ? (boundSessionRef ?? bot?.defaultModel ?? null) : null;
+
+  const isActive = (providerId: string, modelId: string) =>
+    botMode
+      ? selectedRef?.providerId === providerId && selectedRef?.modelId === modelId
+      : settings?.activeProviderId === providerId && settings?.model === modelId;
 
   useEffect(() => {
     if (!open) return;
@@ -95,6 +135,12 @@ export function ModelMenu({ modelName, onOpenSettings }: ModelMenuProps) {
 
   const selectModel = (providerId: string, modelId: string) => {
     setOpen(false);
+    if (botMode && session) {
+      if (!isActive(providerId, modelId)) {
+        void setSessionModel(session.id, providerId, modelId);
+      }
+      return;
+    }
     const active =
       settings?.activeProviderId === providerId && settings?.model === modelId;
     if (!active) void setActiveModel(providerId, modelId);
@@ -138,12 +184,12 @@ export function ModelMenu({ modelName, onOpenSettings }: ModelMenuProps) {
                 className="scroll-thin max-h-[300px] overflow-y-auto p-1.5"
               >
                 {entries.length === 0 ? (
-                  <div className="px-2.5 py-3 text-[12px] text-faint">还没有可用的模型</div>
+                  <div className="px-2.5 py-3 text-[12px] text-faint">
+                    {botMode ? "机器人未绑定模型" : "还没有可用的模型"}
+                  </div>
                 ) : (
                   entries.map((entry) => {
-                    const active =
-                      settings?.activeProviderId === entry.provider.id &&
-                      settings?.model === entry.modelId;
+                    const active = isActive(entry.provider.id, entry.modelId);
                     const hovered = hoveredKey === entry.key;
                     return (
                       <button
@@ -175,19 +221,21 @@ export function ModelMenu({ modelName, onOpenSettings }: ModelMenuProps) {
                   })
                 )}
               </div>
-              <div className="border-t border-line/70 p-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpen(false);
-                    onOpenSettings();
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] text-muted transition hover:bg-canvas hover:text-ink"
-                >
-                  <Settings className="size-3.5 shrink-0" strokeWidth={1.8} />
-                  模型管理
-                </button>
-              </div>
+              {!botMode && (
+                <div className="border-t border-line/70 p-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
+                      onOpenSettings();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] text-muted transition hover:bg-canvas hover:text-ink"
+                  >
+                    <Settings className="size-3.5 shrink-0" strokeWidth={1.8} />
+                    模型管理
+                  </button>
+                </div>
+              )}
             </div>
 
             {hoveredEntry && (
@@ -208,7 +256,6 @@ export function ModelMenu({ modelName, onOpenSettings }: ModelMenuProps) {
                     </div>
                   )}
                   <div className="mt-1.5 truncate text-[11.5px] text-muted">
-                    {hoveredEntry.provider.name} ·{" "}
                     {API_TYPE_LABELS[hoveredEntry.provider.apiType] ??
                       hoveredEntry.provider.apiType}
                   </div>

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::ConfigStore;
+use crate::config::{ConfigStore, CustomRuleProvider};
 use crate::error::{AppError, AppResult};
 use crate::models::{truncate_chars, RuleBrief, WorkspaceRoot};
 
@@ -17,7 +17,7 @@ pub const MEMORY_SUMMARY_CHARS: usize = 1_500;
 const MAX_RULE_FILE_BYTES: u64 = 256 * 1024;
 const MAX_RULES_PER_ROOT: usize = 200;
 
-/// Supported rule dialects. One workspace binds exactly one provider.
+/// Built-in rule dialects. One workspace binds one or more providers.
 pub const PROVIDERS: &[(&str, &str, &str)] = &[
     ("openwork", "OpenWork", ".openwork/rules"),
     ("trae", "Trae", ".trae/rules"),
@@ -28,55 +28,148 @@ pub const PROVIDERS: &[(&str, &str, &str)] = &[
     ("dsh", "DSH", ".dsh/rules"),
 ];
 
-pub fn normalize_provider(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    PROVIDERS
-        .iter()
-        .find(|(id, _, _)| *id == trimmed)
-        .map(|(id, _, _)| *id)
-}
-
-pub fn provider_label(id: &str) -> &'static str {
-    PROVIDERS
-        .iter()
-        .find(|(pid, _, _)| *pid == id)
-        .map(|(_, label, _)| *label)
-        .unwrap_or("OpenWork")
-}
-
-pub fn provider_dir(id: &str) -> &'static str {
-    PROVIDERS
-        .iter()
-        .find(|(pid, _, _)| *pid == id)
-        .map(|(_, _, dir)| *dir)
-        .unwrap_or(".openwork/rules")
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInfo {
     pub id: String,
     pub label: String,
     pub directory: String,
+    #[serde(default)]
+    pub custom: bool,
 }
 
-pub fn provider_infos() -> Vec<ProviderInfo> {
-    PROVIDERS
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveRuleProviderInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub path: String,
+}
+
+fn provider_infos_with(custom: &[CustomRuleProvider]) -> Vec<ProviderInfo> {
+    let mut out: Vec<ProviderInfo> = PROVIDERS
         .iter()
         .map(|(id, label, dir)| ProviderInfo {
             id: (*id).to_string(),
             label: (*label).to_string(),
             directory: (*dir).to_string(),
+            custom: false,
         })
+        .collect();
+    for item in custom {
+        out.push(ProviderInfo {
+            id: item.id.clone(),
+            label: item.name.clone(),
+            directory: item.path.clone(),
+            custom: true,
+        });
+    }
+    out
+}
+
+pub fn provider_infos(config: &ConfigStore) -> Vec<ProviderInfo> {
+    let custom = config.custom_rule_providers().unwrap_or_default();
+    provider_infos_with(&custom)
+}
+
+pub fn normalize_provider(raw: &str, specs: &[ProviderInfo]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(spec) = specs.iter().find(|spec| spec.id == trimmed) {
+        return Some(spec.id.clone());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    specs
+        .iter()
+        .find(|spec| !spec.custom && spec.id == lowered)
+        .map(|spec| spec.id.clone())
+}
+
+pub fn normalize_providers(raw: &[String], specs: &[ProviderInfo]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        if let Some(id) = normalize_provider(item, specs) {
+            if !out.iter().any(|existing| existing == &id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+pub fn providers_from_storage(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn providers_to_storage(providers: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for item in providers {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out.join(",")
+}
+
+pub fn provider_label(specs: &[ProviderInfo], id: &str) -> String {
+    specs
+        .iter()
+        .find(|spec| spec.id == id)
+        .map(|spec| spec.label.clone())
+        .unwrap_or_else(|| "OpenWork".to_string())
+}
+
+pub fn provider_dir(specs: &[ProviderInfo], id: &str) -> String {
+    specs
+        .iter()
+        .find(|spec| spec.id == id)
+        .map(|spec| spec.directory.clone())
+        .unwrap_or_else(|| ".openwork/rules".to_string())
+}
+
+pub fn detect_providers(roots: &[WorkspaceRoot], specs: &[ProviderInfo]) -> Vec<String> {
+    specs
+        .iter()
+        .filter(|spec| roots.iter().any(|root| root.path.join(&spec.directory).exists()))
+        .map(|spec| spec.id.clone())
         .collect()
 }
 
-pub fn detect_providers(roots: &[WorkspaceRoot]) -> Vec<String> {
-    PROVIDERS
-        .iter()
-        .filter(|(_, _, dir)| roots.iter().any(|root| root.path.join(dir).is_dir()))
-        .map(|(id, _, _)| (*id).to_string())
-        .collect()
+pub fn normalize_custom_provider_path(raw: &str) -> AppResult<String> {
+    let mut cleaned = raw.trim().replace('\\', "/");
+    while let Some(rest) = cleaned.strip_prefix("./") {
+        cleaned = rest.to_string();
+    }
+    let segments: Vec<&str> = cleaned.split('/').filter(|seg| !seg.is_empty()).collect();
+    if segments.is_empty() {
+        return Err(AppError::msg("请输入规则目录或文件路径"));
+    }
+    if segments.iter().any(|seg| {
+        *seg == "."
+            || *seg == ".."
+            || seg.chars().any(|ch| {
+                ch.is_control() || matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            })
+    }) {
+        return Err(AppError::msg("规则路径需为工作区内的相对路径"));
+    }
+    Ok(segments.join("/"))
+}
+
+fn is_rule_file_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".mdc")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -458,6 +551,12 @@ fn find_root_file(root: &Path, target: &str) -> Option<PathBuf> {
     matches.into_iter().next()
 }
 
+pub fn has_agents(roots: &[WorkspaceRoot]) -> bool {
+    roots
+        .iter()
+        .any(|root| find_root_file(&root.path, "AGENTS.md").is_some())
+}
+
 fn walk_rule_dir(dir: &Path, exts: &[&str], depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
     if depth > max_depth {
         return;
@@ -517,6 +616,7 @@ fn read_rule_doc(
     scope: &str,
     root: Option<&WorkspaceRoot>,
     base_dir: &Path,
+    specs: &[ProviderInfo],
 ) -> Option<RuleDoc> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_RULE_FILE_BYTES {
@@ -537,13 +637,22 @@ fn read_rule_doc(
     let label = if source == "agents" {
         "AGENTS.md".to_string()
     } else if scope == "global" {
-        format!("{} · 用户", provider_label(source))
+        format!("{} · 全局", provider_label(specs, source))
     } else {
-        provider_label(source).to_string()
+        provider_label(specs, source)
     };
     let truncated = body.chars().count() > MAX_RULE_CHARS;
+    let rel = relative_display(path, base_dir);
+    let portable_id = match scope {
+        "global" => format!("rule:global:{rel}"),
+        "workspace" => format!(
+            "rule:workspace:{}:{rel}",
+            root.map(|item| item.label.as_str()).unwrap_or("")
+        ),
+        _ => rule_id(scope, &canonical),
+    };
     Some(RuleDoc {
-        id: rule_id(scope, &canonical),
+        id: portable_id,
         name,
         file_name,
         source: source.to_string(),
@@ -650,6 +759,7 @@ fn strip_jsonc_comments(raw: &str) -> String {
 
 fn load_opencode_instructions(
     root: &WorkspaceRoot,
+    specs: &[ProviderInfo],
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<RuleDoc>,
 ) {
@@ -702,6 +812,7 @@ fn load_opencode_instructions(
                     "workspace",
                     Some(root),
                     &root.path,
+                    specs,
                 ) {
                     out.push(doc);
                 }
@@ -712,24 +823,33 @@ fn load_opencode_instructions(
 
 pub struct RuleRegistry {
     pub provider: String,
+    pub providers: Vec<String>,
     pub rules: Vec<RuleDoc>,
     disabled: HashSet<String>,
+    specs: Vec<ProviderInfo>,
 }
 
 impl RuleRegistry {
     pub fn load(
         roots: &[WorkspaceRoot],
         user_rules_root: &Path,
-        provider: &str,
+        providers: &[String],
+        include_agents: bool,
         config: &ConfigStore,
     ) -> Self {
-        let provider = normalize_provider(provider).unwrap_or("openwork").to_string();
-        let disabled = config.disabled_rule_ids().unwrap_or_default();
+        let custom = config.custom_rule_providers().unwrap_or_default();
+        let specs = provider_infos_with(&custom);
+        let providers = normalize_providers(providers, &specs);
+        let provider = providers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "openwork".to_string());
+        let mut disabled = config.disabled_rule_ids().unwrap_or_default();
         let mut rules: Vec<RuleDoc> = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
 
-        // Global user-level rules (OpenWork native only).
-        if provider == "openwork" && user_rules_root.is_dir() {
+        // Global user-level rules always apply, before project rules.
+        if user_rules_root.is_dir() {
             let mut files = Vec::new();
             walk_rule_dir(user_rules_root, &["md"], 0, 2, &mut files);
             for path in files.into_iter().take(MAX_RULES_PER_ROOT) {
@@ -744,6 +864,7 @@ impl RuleRegistry {
                     "global",
                     None,
                     user_rules_root,
+                    &specs,
                 ) {
                     rules.push(doc);
                 }
@@ -751,70 +872,99 @@ impl RuleRegistry {
         }
 
         for root in roots {
-            // Cross-tool baseline: root AGENTS.md always applies when present.
-            if let Some(agents) = find_root_file(&root.path, "AGENTS.md") {
-                let canonical = agents.canonicalize().unwrap_or_else(|_| agents.clone());
-                if seen.insert(canonical.clone()) {
-                    if let Some(doc) = read_rule_doc(
-                        &agents,
-                        "agents",
-                        "agents",
-                        "workspace",
-                        Some(root),
-                        &root.path,
-                    ) {
-                        rules.push(doc);
+            if include_agents {
+                if let Some(agents) = find_root_file(&root.path, "AGENTS.md") {
+                    let canonical = agents.canonicalize().unwrap_or_else(|_| agents.clone());
+                    if seen.insert(canonical.clone()) {
+                        if let Some(doc) = read_rule_doc(
+                            &agents,
+                            "agents",
+                            "agents",
+                            "workspace",
+                            Some(root),
+                            &root.path,
+                            &specs,
+                        ) {
+                            rules.push(doc);
+                        }
                     }
                 }
             }
 
-            let dir = root.path.join(provider_dir(&provider));
-            let mut provider_files = Vec::new();
-            if dir.is_dir() {
-                walk_rule_dir(
-                    &dir,
-                    provider_exts(&provider),
-                    0,
-                    provider_walk_depth(&provider),
-                    &mut provider_files,
-                );
-            }
-            if provider == "claude" {
-                if let Some(file) = find_root_file(&root.path, "CLAUDE.md") {
-                    provider_files.push(file);
-                }
-                let dot_claude = root.path.join(".claude").join("CLAUDE.md");
-                if dot_claude.is_file() {
-                    provider_files.push(dot_claude);
-                }
-            }
-            provider_files.sort();
-            for path in provider_files.into_iter().take(MAX_RULES_PER_ROOT) {
-                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-                if !seen.insert(canonical.clone()) {
+            for provider in providers.iter() {
+                let leaf = provider.as_str();
+                let Some(spec) = specs.iter().find(|spec| spec.id == leaf) else {
                     continue;
+                };
+                let mut provider_files = Vec::new();
+                if spec.custom {
+                    let target = root.path.join(&spec.directory);
+                    if target.is_file() {
+                        provider_files.push(target);
+                    } else if target.is_dir() {
+                        walk_rule_dir(&target, &["md", "mdc"], 0, 4, &mut provider_files);
+                    }
+                } else {
+                    let dir = root.path.join(&spec.directory);
+                    if dir.is_dir() {
+                        walk_rule_dir(
+                            &dir,
+                            provider_exts(leaf),
+                            0,
+                            provider_walk_depth(leaf),
+                            &mut provider_files,
+                        );
+                    }
+                    if leaf == "claude" {
+                        if let Some(file) = find_root_file(&root.path, "CLAUDE.md") {
+                            provider_files.push(file);
+                        }
+                        let dot_claude = root.path.join(".claude").join("CLAUDE.md");
+                        if dot_claude.is_file() {
+                            provider_files.push(dot_claude);
+                        }
+                    }
                 }
-                if let Some(doc) = read_rule_doc(
-                    &path,
-                    &provider,
-                    &provider,
-                    "workspace",
-                    Some(root),
-                    &root.path,
-                ) {
-                    rules.push(doc);
+                provider_files.sort();
+                for path in provider_files.into_iter().take(MAX_RULES_PER_ROOT) {
+                    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    if !seen.insert(canonical.clone()) {
+                        continue;
+                    }
+                    if let Some(doc) = read_rule_doc(
+                        &path,
+                        leaf,
+                        leaf,
+                        "workspace",
+                        Some(root),
+                        &root.path,
+                        &specs,
+                    ) {
+                        rules.push(doc);
+                    }
+                }
+
+                if leaf == "opencode" {
+                    load_opencode_instructions(root, &specs, &mut seen, &mut rules);
                 }
             }
+        }
 
-            if provider == "opencode" {
-                load_opencode_instructions(root, &mut seen, &mut rules);
+        // 兼容旧版按绝对路径生成的规则 ID，并就地迁移为可跨设备匹配的 ID。
+        for rule in &rules {
+            let legacy = format!("rule:{}:{}", rule.scope, rule.path.to_string_lossy());
+            if legacy != rule.id && disabled.contains(&legacy) {
+                disabled.insert(rule.id.clone());
+                let _ = config.migrate_disabled_rule_id(&legacy, &rule.id);
             }
         }
 
         Self {
             provider,
+            providers,
             rules,
             disabled,
+            specs,
         }
     }
 
@@ -891,9 +1041,17 @@ impl RuleRegistry {
         if parts.is_empty() {
             return None;
         }
+        let labels = if self.providers.is_empty() {
+            "无".to_string()
+        } else {
+            self.providers
+                .iter()
+                .map(|id| provider_label(&self.specs, id))
+                .collect::<Vec<_>>()
+                .join("/")
+        };
         Some(format!(
-            "\n\n## 工作区约定与规则（已自动加载，无需再次读取）\n当前规则类型：{}\n\n{}",
-            provider_label(&self.provider),
+            "\n\n## 工作区约定与规则（已自动加载，无需再次读取）\n当前规则类型：{labels}\n\n{}",
             parts.join("\n\n")
         ))
     }
@@ -1087,8 +1245,21 @@ pub fn sanitize_rule_file_name(name: &str, provider: &str) -> AppResult<String> 
     Ok(format!("{stem}.{ext}"))
 }
 
+fn provider_rule_dir(root: &Path, specs: &[ProviderInfo], provider: &str) -> PathBuf {
+    let rel = provider_dir(specs, provider);
+    let target = root.join(&rel);
+    if is_rule_file_path(&rel) && !target.is_dir() {
+        return target
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.to_path_buf());
+    }
+    target
+}
+
 pub fn create_rule_file(
     roots: &[WorkspaceRoot],
+    specs: &[ProviderInfo],
     provider: &str,
     name: &str,
     content: &str,
@@ -1097,7 +1268,7 @@ pub fn create_rule_file(
         .first()
         .ok_or_else(|| AppError::msg("当前工作区没有可用文件夹"))?;
     let file_name = sanitize_rule_file_name(name, provider)?;
-    let dir = root.path.join(provider_dir(provider));
+    let dir = provider_rule_dir(&root.path, specs, provider);
     std::fs::create_dir_all(&dir)?;
     let target = dir.join(&file_name);
     if target.exists() {
@@ -1110,11 +1281,29 @@ pub fn create_rule_file(
     Ok(target)
 }
 
-pub fn workspace_rule_dir(roots: &[WorkspaceRoot], provider: &str) -> AppResult<PathBuf> {
+pub fn create_global_rule_file(dir: &Path, name: &str, content: &str) -> AppResult<PathBuf> {
+    let file_name = sanitize_rule_file_name(name, "openwork")?;
+    std::fs::create_dir_all(dir)?;
+    let target = dir.join(&file_name);
+    if target.exists() {
+        return Err(AppError::msg(format!("已存在同名规则：{file_name}")));
+    }
+    if content.len() as u64 > MAX_RULE_FILE_BYTES {
+        return Err(AppError::msg("规则内容过长"));
+    }
+    std::fs::write(&target, content)?;
+    Ok(target)
+}
+
+pub fn workspace_rule_dir(
+    roots: &[WorkspaceRoot],
+    specs: &[ProviderInfo],
+    provider: &str,
+) -> AppResult<PathBuf> {
     let root = roots
         .first()
         .ok_or_else(|| AppError::msg("当前工作区没有可用文件夹"))?;
-    let dir = root.path.join(provider_dir(provider));
+    let dir = provider_rule_dir(&root.path, specs, provider);
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -1127,6 +1316,10 @@ pub fn user_memory_path(memory_root: &Path) -> PathBuf {
 
 pub fn project_memory_path(root: &Path) -> PathBuf {
     root.join(".openwork").join("MEMORY.md")
+}
+
+pub fn bot_memory_path(memory_root: &Path, bot_id: &str) -> PathBuf {
+    memory_root.join("bots").join(format!("{bot_id}.md"))
 }
 
 pub fn memory_summary(content: &str) -> String {
@@ -1322,12 +1515,12 @@ pub fn memory_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": MEMORY_TOOL,
-            "description": "读写长期记忆（跨会话保留）。scope=user 为用户全局偏好，scope=project 为当前项目记忆（多文件夹时可用 root 指定文件夹标签）。action=read 读取完整内容；append 追加一条带日期的要点（适合用户说“记住…”时）；replace 替换指定 section 小节内容（用于整理归纳）。单份记忆上限 8KB。",
+            "description": "读写长期记忆（跨会话保留）。scope=user 为用户全局偏好，scope=project 为当前项目记忆（多文件夹时可用 root 指定文件夹标签），scope=bot 为当前机器人的工作记忆（仅机器人会话可用）。action=read 读取完整内容；append 追加一条带日期的要点（适合用户说“记住…”时）；replace 替换指定 section 小节内容（用于整理归纳）。单份记忆上限 8KB。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["read", "append", "replace"], "description": "操作类型"},
-                    "scope": {"type": "string", "enum": ["user", "project"], "description": "作用域，默认 user"},
+                    "scope": {"type": "string", "enum": ["user", "project", "bot"], "description": "作用域，默认 user"},
                     "root": {"type": "string", "description": "可选，多文件夹工作区时指定项目记忆所属的文件夹标签"},
                     "section": {"type": "string", "description": "replace 时的目标小节标题"},
                     "content": {"type": "string", "description": "append/replace 时的记忆内容"}
@@ -1449,34 +1642,78 @@ mod tests {
         let (config, config_dir) = temp_config("dialects-config");
         let roots = root_for(&ws);
         let user_rules = config_dir.join("rules");
+        std::fs::create_dir_all(&user_rules).unwrap();
+        std::fs::write(
+            user_rules.join("global.md"),
+            "---\ntrigger: always_on\n---\n全局规则正文",
+        )
+        .unwrap();
 
         assert_eq!(
-            detect_providers(&roots),
+            detect_providers(&roots, &provider_infos_with(&[])),
             vec!["trae", "qoder", "opencode", "codebuddy"]
         );
 
-        let trae = RuleRegistry::load(&roots, &user_rules, "trae", &config);
+        let trae = RuleRegistry::load(&roots, &user_rules, &["trae".to_string()], true, &config);
         assert!(trae.rules.iter().any(|r| r.content.contains("TRAE 规则正文")));
         assert!(trae.rules.iter().any(|r| r.content.contains("基线规则")));
+        assert!(trae.rules.iter().any(|r| r.content.contains("全局规则正文")));
         assert!(!trae.rules.iter().any(|r| r.content.contains("QODER 规则正文")));
         assert!(!trae.rules.iter().any(|r| r.content.contains("OPENCODE 规则正文")));
+        let trae_prompt = trae.always_prompt().unwrap();
+        assert!(
+            trae_prompt.find("全局规则正文").unwrap() < trae_prompt.find("TRAE 规则正文").unwrap()
+        );
 
-        let qoder = RuleRegistry::load(&roots, &user_rules, "qoder", &config);
+        let qoder = RuleRegistry::load(&roots, &user_rules, &["qoder".to_string()], true, &config);
         assert!(qoder.rules.iter().any(|r| r.content.contains("QODER 规则正文")));
         assert!(!qoder.rules.iter().any(|r| r.content.contains("TRAE 规则正文")));
 
-        let opencode = RuleRegistry::load(&roots, &user_rules, "opencode", &config);
+        let opencode = RuleRegistry::load(
+            &roots,
+            &user_rules,
+            &["opencode".to_string()],
+            true,
+            &config,
+        );
         assert!(opencode
             .rules
             .iter()
             .any(|r| r.content.contains("OPENCODE 规则正文")));
         assert!(!opencode.rules.iter().any(|r| r.content.contains("QODER 规则正文")));
 
-        let codebuddy = RuleRegistry::load(&roots, &user_rules, "codebuddy", &config);
+        let codebuddy = RuleRegistry::load(
+            &roots,
+            &user_rules,
+            &["codebuddy".to_string()],
+            true,
+            &config,
+        );
         assert!(codebuddy
             .rules
             .iter()
             .any(|r| r.content.contains("CODEBUDDY 规则正文")));
+
+        let combined = RuleRegistry::load(
+            &roots,
+            &user_rules,
+            &["trae".to_string(), "qoder".to_string()],
+            true,
+            &config,
+        );
+        assert!(combined.rules.iter().any(|r| r.content.contains("TRAE 规则正文")));
+        assert!(combined.rules.iter().any(|r| r.content.contains("QODER 规则正文")));
+        assert!(!combined.rules.iter().any(|r| r.content.contains("OPENCODE 规则正文")));
+        assert!(combined.always_prompt().unwrap().contains("当前规则类型：Trae/Qoder"));
+
+        let no_agents = RuleRegistry::load(
+            &roots,
+            &user_rules,
+            &["trae".to_string()],
+            false,
+            &config,
+        );
+        assert!(!no_agents.rules.iter().any(|r| r.content.contains("基线规则")));
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&config_dir);
     }
@@ -1494,7 +1731,13 @@ mod tests {
         .unwrap();
         let (config, config_dir) = temp_config("opencode-config-cfg");
         let roots = root_for(&ws);
-        let registry = RuleRegistry::load(&roots, &config_dir.join("rules"), "opencode", &config);
+        let registry = RuleRegistry::load(
+            &roots,
+            &config_dir.join("rules"),
+            &["opencode".to_string()],
+            true,
+            &config,
+        );
         assert!(registry.rules.iter().any(|r| r.content.contains("STYLE 正文")));
         assert!(registry.rules.iter().any(|r| r.content.contains("EXTRA 正文")));
         assert_eq!(registry.rules.len(), 2);
@@ -1528,7 +1771,13 @@ mod tests {
         .unwrap();
         let (config, config_dir) = temp_config("activation-cfg");
         let roots = root_for(&ws);
-        let registry = RuleRegistry::load(&roots, &config_dir.join("rules"), "openwork", &config);
+        let registry = RuleRegistry::load(
+            &roots,
+            &config_dir.join("rules"),
+            &["openwork".to_string()],
+            true,
+            &config,
+        );
 
         let always = registry.always_prompt().unwrap();
         assert!(always.contains("始终规则正文"));
@@ -1559,7 +1808,13 @@ mod tests {
             .id
             .clone();
         config.set_rule_enabled(&glob_id, false).unwrap();
-        let registry = RuleRegistry::load(&roots, &config_dir.join("rules"), "openwork", &config);
+        let registry = RuleRegistry::load(
+            &roots,
+            &config_dir.join("rules"),
+            &["openwork".to_string()],
+            true,
+            &config,
+        );
         let after_disable = registry.activate_prompt(&touched, &manual).unwrap();
         assert!(after_disable.contains("手动规则正文"));
         assert!(!after_disable.contains("匹配规则正文"));
@@ -1572,16 +1827,64 @@ mod tests {
     fn create_rule_file_validates_and_writes_native_format() {
         let ws = temp_dir("create-rule");
         let roots = root_for(&ws);
-        let target = create_rule_file(&roots, "codebuddy", "style", "---\nalwaysApply: true\n---\n正文").unwrap();
+        let specs = provider_infos_with(&[]);
+        let target = create_rule_file(&roots, &specs, "codebuddy", "style", "---\nalwaysApply: true\n---\n正文").unwrap();
         assert!(target.ends_with("project-rules/style.mdc"));
         assert!(target.is_file());
-        let duplicate = create_rule_file(&roots, "codebuddy", "style", "x").unwrap_err();
+        let duplicate = create_rule_file(&roots, &specs, "codebuddy", "style", "x").unwrap_err();
         assert!(duplicate.to_string().contains("同名"));
-        let bad = create_rule_file(&roots, "trae", "../evil", "x").unwrap_err();
+        let bad = create_rule_file(&roots, &specs, "trae", "../evil", "x").unwrap_err();
         assert!(bad.to_string().contains("特殊字符"));
-        let trae = create_rule_file(&roots, "trae", "project_rules", "---\nalwaysApply: true\n---\n正文").unwrap();
+        let trae = create_rule_file(&roots, &specs, "trae", "project_rules", "---\nalwaysApply: true\n---\n正文").unwrap();
         assert!(trae.ends_with(".trae/rules/project_rules.md"));
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn custom_rule_provider_loads_from_custom_path() {
+        let ws = temp_dir("custom-provider");
+        std::fs::create_dir_all(ws.join("docs/ai-rules")).unwrap();
+        std::fs::write(
+            ws.join("docs/ai-rules/style.md"),
+            "---\ntrigger: always_on\n---\n自定义规则正文",
+        )
+        .unwrap();
+        let (config, config_dir) = temp_config("custom-provider-cfg");
+        assert!(normalize_custom_provider_path("../evil").is_err());
+        assert!(normalize_custom_provider_path("C:\\rules").is_err());
+        assert_eq!(
+            normalize_custom_provider_path("./docs/ai-rules/").unwrap(),
+            "docs/ai-rules"
+        );
+        let provider = config
+            .save_custom_rule_provider("My Rules", "docs/ai-rules")
+            .unwrap();
+        assert!(config.save_custom_rule_provider("My Rules", "docs/other").is_err());
+        let specs = provider_infos(&config);
+        let roots = root_for(&ws);
+        assert_eq!(detect_providers(&roots, &specs), vec![provider.id.clone()]);
+        let registry = RuleRegistry::load(
+            &roots,
+            &config_dir.join("rules"),
+            &[provider.id.clone()],
+            false,
+            &config,
+        );
+        assert!(registry.rules.iter().any(|rule| rule.content.contains("自定义规则正文")));
+        assert!(registry.always_prompt().unwrap().contains("当前规则类型：My Rules"));
+        let target = create_rule_file(
+            &roots,
+            &specs,
+            &provider.id,
+            "extra",
+            "---\ntrigger: always_on\n---\n新增",
+        )
+        .unwrap();
+        assert!(target.ends_with("docs/ai-rules/extra.md"));
+        config.delete_custom_rule_provider(&provider.id).unwrap();
+        assert!(config.custom_rule_providers().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&config_dir);
     }
 
     #[test]

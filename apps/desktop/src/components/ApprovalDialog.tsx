@@ -7,6 +7,7 @@ import {
   Play,
   Plug,
   ShieldAlert,
+  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -39,6 +40,7 @@ export function ApprovalDialog() {
   const isMcp = approval.kind === "mcp";
   const isFile = approval.kind === "file";
   const isComputer = approval.kind === "computer";
+  const isGeneration = approval.kind === "generation";
   const sessionTitle =
     sessions.find((session) => session.id === approval.sessionId)?.title ?? "";
 
@@ -64,6 +66,8 @@ export function ApprovalDialog() {
           <div className="relative flex size-11 shrink-0 items-center justify-center rounded-2xl bg-amber-soft text-amber">
             {isMcp ? (
               <Plug className="size-5" strokeWidth={1.9} />
+            ) : isGeneration ? (
+              <Sparkles className="size-5" strokeWidth={1.9} />
             ) : isFile ? (
               <Trash2 className="size-5" strokeWidth={1.9} />
             ) : isComputer ? (
@@ -78,20 +82,24 @@ export function ApprovalDialog() {
               <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-ink">
                 {isMcp
                   ? "需要你确认这次工具调用"
-                  : isFile
-                    ? "需要你确认这次文件操作"
-                    : isComputer
-                      ? "需要你确认这次电脑操作"
-                      : "需要你确认这条命令"}
+                  : isGeneration
+                    ? "需要你确认这次内容生成"
+                    : isFile
+                      ? "需要你确认这次文件操作"
+                      : isComputer
+                        ? "需要你确认这次电脑操作"
+                        : "需要你确认这条命令"}
               </h2>
               <span className="rounded-full bg-amber-soft px-2 py-0.5 text-[10.5px] font-medium text-amber">
                 {isMcp
                   ? "外部 MCP"
-                  : isFile
-                    ? "文件操作"
-                    : isComputer
-                      ? "电脑操作"
-                      : "终端执行"}
+                  : isGeneration
+                    ? "模型生成"
+                    : isFile
+                      ? "文件操作"
+                      : isComputer
+                        ? "电脑操作"
+                        : "终端执行"}
               </span>
             </div>
             <p className="mt-1.5 text-[12.5px] leading-[1.7] text-muted">
@@ -99,6 +107,11 @@ export function ApprovalDialog() {
                 <>
                   Agent 想通过 MCP 服务「{approval.mcpServer ?? approval.cwd}」调用工具
                   <span className="font-medium text-ink-soft"> {approval.mcpTool ?? approval.command}</span>
+                  {sessionTitle ? `（任务「${sessionTitle}」）` : ""}，确认后才会执行。
+                </>
+              ) : isGeneration ? (
+                <>
+                  Agent 想调用模型生成内容
                   {sessionTitle ? `（任务「${sessionTitle}」）` : ""}，确认后才会执行。
                 </>
               ) : isFile ? (
@@ -134,10 +147,10 @@ export function ApprovalDialog() {
           ) : (
             <div>
               <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-faint">
-                {isFile || isComputer ? "操作" : "命令"}
+                {isGeneration ? "生成请求" : isFile || isComputer ? "操作" : "命令"}
               </div>
               <pre className="scroll-thin max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[#2a3240] bg-[#10141a] px-4 py-3.5 font-mono text-[12.5px] leading-[1.7] text-[#e9ecf2]">
-                {!isFile && !isComputer && (
+                {!isFile && !isComputer && !isGeneration && (
                   <span className="mr-2 select-none text-[#7aa7ff]">$</span>
                 )}
                 {approval.command}
@@ -158,6 +171,8 @@ export function ApprovalDialog() {
           <div className="flex items-start gap-2.5 rounded-xl border border-line bg-panel/60 px-3.5 py-2.5">
             {isMcp ? (
               <Plug className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.9} />
+            ) : isGeneration ? (
+              <Sparkles className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.9} />
             ) : isComputer ? (
               <MousePointer2 className="mt-0.5 size-3.5 shrink-0 text-muted" strokeWidth={1.9} />
             ) : (
@@ -165,7 +180,13 @@ export function ApprovalDialog() {
             )}
             <div className="min-w-0">
               <div className="text-[10.5px] font-medium text-faint">
-                {isMcp ? "MCP 服务" : isComputer ? "操作范围" : "工作目录"}
+                {isMcp
+                  ? "MCP 服务"
+                  : isGeneration
+                    ? "生成类型"
+                    : isComputer
+                      ? "操作范围"
+                      : "工作目录"}
               </div>
               <div className="mt-0.5 break-all font-mono text-[11px] leading-[1.55] text-ink-soft">
                 {isMcp ? (approval.mcpServer ?? approval.cwd) : approval.cwd}
@@ -178,8 +199,10 @@ export function ApprovalDialog() {
             <span>
               {isMcp
                 ? "工具由外部 MCP 服务提供，可能读写文件或访问网络，请确认内容安全后再允许。拒绝后 Agent 会说明情况或换方案。"
-                : isFile
-                  ? "删除操作会立即从工作区移除目标，删除后可用任务快照还原（跳过快照的大文件/二进制除外）。拒绝后 Agent 会说明情况或换方案。"
+                : isGeneration
+                  ? "内容生成会调用云端模型并产生费用，结果会保存到工作区并登记为产物。拒绝后 Agent 会说明情况或换方案。"
+                  : isFile
+                    ? "删除操作会立即从工作区移除目标，删除后可用任务快照还原（跳过快照的大文件/二进制除外）。拒绝后 Agent 会说明情况或换方案。"
                   : isComputer
                     ? "鼠标与键盘操作会直接作用于本机桌面上的应用，请确认操作内容与目的后再允许。拒绝后 Agent 会说明情况或换方案。"
                     : "命令会以你的用户权限在本机执行，请确认内容安全后再允许。拒绝后 Agent 会换一种方式继续，或向你说明原因。"}

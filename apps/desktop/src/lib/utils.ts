@@ -158,6 +158,9 @@ export const TOOL_META: Record<
   },
   web_search: { label: "搜索网页", description: "联网搜索并返回结果摘要" },
   web_fetch: { label: "读取网页", description: "抓取网页正文并转为 Markdown" },
+  mcp_list: { label: "查看按需工具", description: "列出内置按需工具与外部 MCP 工具" },
+  mcp_get: { label: "读取工具说明", description: "获取按需工具的参数格式" },
+  mcp_call: { label: "调用按需工具", description: "调用内置按需工具或外部 MCP 工具" },
 };
 
 export const WEB_SEARCH_PROVIDERS: {

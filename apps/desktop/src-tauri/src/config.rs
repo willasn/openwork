@@ -15,6 +15,8 @@ const MODELS_FILE: &str = "models.json";
 const MCP_FILE: &str = "mcp.json";
 const SKILLS_FILE: &str = "skills.json";
 const RULES_FILE: &str = "rules.json";
+const MEMO_FILE: &str = "memo.json";
+pub const BOTS_SYNC_FILE: &str = "bots.json";
 const GIT_SYNC_FILE: &str = "git_sync.json";
 const LEGACY_GITHUB_FILE: &str = "github_sync.json";
 
@@ -32,7 +34,17 @@ pub struct ModelsFile {
     #[serde(default)]
     pub active_model_id: Option<String>,
     #[serde(default)]
+    pub active_image_provider_id: Option<String>,
+    #[serde(default)]
+    pub active_image_model_id: Option<String>,
+    #[serde(default)]
+    pub active_video_provider_id: Option<String>,
+    #[serde(default)]
+    pub active_video_model_id: Option<String>,
+    #[serde(default)]
     pub providers: Vec<ModelProvider>,
+    #[serde(default)]
+    pub media_providers: Vec<MediaProvider>,
 }
 
 impl Default for ModelsFile {
@@ -41,7 +53,12 @@ impl Default for ModelsFile {
             version: CONFIG_VERSION,
             active_provider_id: None,
             active_model_id: None,
+            active_image_provider_id: None,
+            active_image_model_id: None,
+            active_video_provider_id: None,
+            active_video_model_id: None,
             providers: Vec::new(),
+            media_providers: Vec::new(),
         }
     }
 }
@@ -88,6 +105,14 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CustomRuleProvider {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RulesFile {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -97,6 +122,8 @@ pub struct RulesFile {
     pub memory_user_enabled: bool,
     #[serde(default = "default_true")]
     pub memory_project_enabled: bool,
+    #[serde(default)]
+    pub custom_providers: Vec<CustomRuleProvider>,
 }
 
 impl Default for RulesFile {
@@ -106,6 +133,91 @@ impl Default for RulesFile {
             disabled_rules: Vec::new(),
             memory_user_enabled: true,
             memory_project_enabled: true,
+            custom_providers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub items: Vec<MemoItem>,
+}
+
+impl Default for MemoFile {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            items: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRoutineSync {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub schedule_kind: String,
+    pub schedule_value: String,
+    pub timezone: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSync {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_bot_icon")]
+    pub icon: String,
+    #[serde(default = "default_bot_color")]
+    pub color: String,
+    #[serde(default)]
+    pub persona: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub abilities: BotAbilities,
+    #[serde(default)]
+    pub models: Vec<ModelRef>,
+    #[serde(default)]
+    pub default_model: Option<ModelRef>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub routines: Vec<BotRoutineSync>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotsFile {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub bots: Vec<BotSync>,
+}
+
+impl Default for BotsFile {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            bots: Vec::new(),
         }
     }
 }
@@ -153,7 +265,7 @@ impl Default for GitSyncFile {
     }
 }
 
-fn pretty_json_text<T: Serialize>(value: &T) -> AppResult<String> {
+pub(crate) fn pretty_json_text<T: Serialize>(value: &T) -> AppResult<String> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
     Ok(text)
@@ -230,7 +342,12 @@ impl ConfigStore {
                 version: CONFIG_VERSION,
                 active_provider_id: db.get_setting(KEY_ACTIVE_MODEL_PROVIDER)?,
                 active_model_id: db.get_setting(KEY_ACTIVE_MODEL_ID)?,
+                active_image_provider_id: None,
+                active_image_model_id: None,
+                active_video_provider_id: None,
+                active_video_model_id: None,
                 providers: db.list_model_providers()?,
+                media_providers: Vec::new(),
             };
             self.write_file(MODELS_FILE, &file)?;
         }
@@ -341,7 +458,232 @@ impl ConfigStore {
         })
     }
 
+    // ---------- media providers (image / video) ----------
+
+    pub fn list_media_providers(&self) -> AppResult<Vec<MediaProvider>> {
+        Ok(self.read_file::<ModelsFile>(MODELS_FILE)?.media_providers)
+    }
+
+    pub fn get_media_provider(&self, id: &str) -> AppResult<Option<MediaProvider>> {
+        Ok(self
+            .read_file::<ModelsFile>(MODELS_FILE)?
+            .media_providers
+            .into_iter()
+            .find(|provider| provider.id == id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_media_provider(
+        &self,
+        name: &str,
+        kind: &str,
+        protocol: &str,
+        base_url: &str,
+        api_key: &str,
+        model_ids: &[String],
+        model_names: &BTreeMap<String, String>,
+    ) -> AppResult<MediaProvider> {
+        self.with_lock(|| {
+            let mut file = self.read_file::<ModelsFile>(MODELS_FILE)?;
+            let now = now_iso();
+            let provider = MediaProvider {
+                id: new_id(),
+                name: name.to_string(),
+                kind: kind.to_string(),
+                protocol: protocol.to_string(),
+                base_url: base_url.to_string(),
+                api_key: api_key.to_string(),
+                model_ids: model_ids.to_vec(),
+                model_names: model_names.clone(),
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            file.media_providers.push(provider.clone());
+            self.write_file(MODELS_FILE, &file)?;
+            Ok(provider)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_media_provider(
+        &self,
+        id: &str,
+        name: &str,
+        kind: &str,
+        protocol: &str,
+        base_url: &str,
+        api_key: Option<&str>,
+        model_ids: &[String],
+        model_names: &BTreeMap<String, String>,
+    ) -> AppResult<MediaProvider> {
+        self.with_lock(|| {
+            let mut file = self.read_file::<ModelsFile>(MODELS_FILE)?;
+            let Some(provider) = file.media_providers.iter_mut().find(|item| item.id == id) else {
+                return Err(AppError::msg("生成模型配置不存在或已被删除"));
+            };
+            provider.name = name.to_string();
+            provider.kind = kind.to_string();
+            provider.protocol = protocol.to_string();
+            provider.base_url = base_url.to_string();
+            if let Some(api_key) = api_key {
+                provider.api_key = api_key.to_string();
+            }
+            provider.model_ids = model_ids.to_vec();
+            provider.model_names = model_names.clone();
+            provider.updated_at = now_iso();
+            let updated = provider.clone();
+            self.write_file(MODELS_FILE, &file)?;
+            Ok(updated)
+        })
+    }
+
+    pub fn delete_media_provider(&self, id: &str) -> AppResult<()> {
+        self.with_lock(|| {
+            let mut file = self.read_file::<ModelsFile>(MODELS_FILE)?;
+            file.media_providers.retain(|provider| provider.id != id);
+            self.write_file(MODELS_FILE, &file)
+        })
+    }
+
+    /// Moves media models embedded in legacy chat providers into standalone media providers.
+    pub fn migrate_media_providers(&self) -> AppResult<()> {
+        self.with_lock(|| {
+            let mut file = self.read_file::<ModelsFile>(MODELS_FILE)?;
+            let has_legacy = file.providers.iter().any(|provider| {
+                provider.model_ids.iter().any(|model_id| {
+                    provider
+                        .model_configs
+                        .get(model_id)
+                        .map(|config| config.kind_or_chat() != MODEL_KIND_CHAT)
+                        .unwrap_or(false)
+                })
+            });
+            if !has_legacy {
+                return Ok(());
+            }
+            let now = now_iso();
+            let old_providers = std::mem::take(&mut file.providers);
+            for mut provider in old_providers {
+                let media_ids: Vec<(String, String)> = provider
+                    .model_ids
+                    .iter()
+                    .filter_map(|model_id| {
+                        let config = provider.model_configs.get(model_id)?;
+                        let kind = config.kind_or_chat();
+                        (kind != MODEL_KIND_CHAT).then(|| (model_id.clone(), kind.to_string()))
+                    })
+                    .collect();
+                if media_ids.is_empty() {
+                    file.providers.push(provider);
+                    continue;
+                }
+                let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
+                for (model_id, kind) in &media_ids {
+                    let raw_protocol = provider
+                        .model_configs
+                        .get(model_id)
+                        .map(|config| config.protocol.trim().to_string())
+                        .unwrap_or_default();
+                    let protocol = if raw_protocol.is_empty() {
+                        crate::generation::default_protocol(&provider.base_url, kind).to_string()
+                    } else {
+                        raw_protocol
+                    };
+                    match groups
+                        .iter_mut()
+                        .find(|(group_kind, group_protocol, _)| {
+                            group_kind == kind && group_protocol == &protocol
+                        }) {
+                        Some((_, _, ids)) => ids.push(model_id.clone()),
+                        None => groups.push((kind.clone(), protocol, vec![model_id.clone()])),
+                    }
+                }
+                let multiple_groups = groups.len() > 1;
+                let provider_name = provider.name.trim().to_string();
+                for (kind, protocol, model_ids) in groups {
+                    let name = if multiple_groups {
+                        let suffix = if kind == MODEL_KIND_IMAGE { "生图" } else { "生视频" };
+                        if provider_name.is_empty() {
+                            suffix.to_string()
+                        } else {
+                            format!("{provider_name} · {suffix}")
+                        }
+                    } else if provider_name.is_empty() {
+                        "自定义模型".to_string()
+                    } else {
+                        provider_name.clone()
+                    };
+                    let model_names: BTreeMap<String, String> = model_ids
+                        .iter()
+                        .filter_map(|model_id| {
+                            provider
+                                .model_names
+                                .get(model_id)
+                                .map(|alias| (model_id.clone(), alias.clone()))
+                        })
+                        .collect();
+                    let media = MediaProvider {
+                        id: new_id(),
+                        name,
+                        kind: kind.clone(),
+                        protocol,
+                        base_url: provider.base_url.clone(),
+                        api_key: provider.api_key.clone(),
+                        model_ids: model_ids.clone(),
+                        model_names,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    };
+                    let media_id = media.id.clone();
+                    if kind == MODEL_KIND_IMAGE
+                        && file.active_image_provider_id.as_deref() == Some(provider.id.as_str())
+                        && file
+                            .active_image_model_id
+                            .as_deref()
+                            .map(|model_id| model_ids.iter().any(|id| id == model_id))
+                            .unwrap_or(false)
+                    {
+                        file.active_image_provider_id = Some(media_id.clone());
+                    }
+                    if kind == MODEL_KIND_VIDEO
+                        && file.active_video_provider_id.as_deref() == Some(provider.id.as_str())
+                        && file
+                            .active_video_model_id
+                            .as_deref()
+                            .map(|model_id| model_ids.iter().any(|id| id == model_id))
+                            .unwrap_or(false)
+                    {
+                        file.active_video_provider_id = Some(media_id);
+                    }
+                    file.media_providers.push(media);
+                }
+                provider.model_ids.retain(|model_id| {
+                    !media_ids.iter().any(|(media_id, _)| media_id == model_id)
+                });
+                if provider.model_ids.is_empty() {
+                    continue;
+                }
+                provider
+                    .model_names
+                    .retain(|model_id, _| provider.model_ids.contains(model_id));
+                provider
+                    .model_configs
+                    .retain(|model_id, _| provider.model_ids.contains(model_id));
+                provider.updated_at = now.clone();
+                file.providers.push(provider);
+            }
+            self.write_file(MODELS_FILE, &file)
+        })
+    }
+
     pub fn active_model_provider(&self) -> AppResult<Option<(ModelProvider, String)>> {
+        fn is_chat(provider: &ModelProvider, model_id: &str) -> bool {
+            provider
+                .model_configs
+                .get(model_id)
+                .map(|config| config.kind_or_chat() == MODEL_KIND_CHAT)
+                .unwrap_or(true)
+        }
         let file = self.read_file::<ModelsFile>(MODELS_FILE)?;
         let providers = file.providers;
         if providers.is_empty() {
@@ -350,24 +692,26 @@ impl ConfigStore {
         if let (Some(provider_id), Some(model_id)) = (
             file.active_provider_id.as_deref(),
             file.active_model_id.as_deref(),
-        ) && let Some(provider) = providers
-            .iter()
-            .find(|item| item.id == provider_id && item.model_ids.iter().any(|id| id == model_id))
-        {
+        ) && let Some(provider) = providers.iter().find(|item| {
+            item.id == provider_id
+                && item.model_ids.iter().any(|id| id == model_id)
+                && is_chat(item, model_id)
+        }) {
             return Ok(Some((provider.clone(), model_id.to_string())));
         }
         if let Some(model_id) = file.active_model_id.as_deref()
             && let Some(provider) = providers
                 .iter()
-                .find(|item| item.model_ids.iter().any(|id| id == model_id))
+                .find(|item| item.model_ids.iter().any(|id| id == model_id) && is_chat(item, model_id))
         {
             return Ok(Some((provider.clone(), model_id.to_string())));
         }
-        let provider = &providers[0];
-        let Some(model_id) = provider.model_ids.first() else {
-            return Ok(None);
-        };
-        Ok(Some((provider.clone(), model_id.clone())))
+        for provider in &providers {
+            if let Some(model_id) = provider.model_ids.iter().find(|id| is_chat(provider, id)) {
+                return Ok(Some((provider.clone(), model_id.clone())));
+            }
+        }
+        Ok(None)
     }
 
     pub fn set_active_model(&self, provider_id: &str, model_id: &str) -> AppResult<()> {
@@ -379,21 +723,111 @@ impl ConfigStore {
         })
     }
 
+    /// Resolves the active media model (image/video); falls back to the first configured
+    /// model whose kind matches when the stored selection is missing or stale.
+    pub fn active_media_model(&self, kind: &str) -> AppResult<Option<(MediaProvider, String)>> {
+        let file = self.read_file::<ModelsFile>(MODELS_FILE)?;
+        let (configured_provider, configured_model) = match kind {
+            MODEL_KIND_IMAGE => (
+                file.active_image_provider_id.as_deref(),
+                file.active_image_model_id.as_deref(),
+            ),
+            MODEL_KIND_VIDEO => (
+                file.active_video_provider_id.as_deref(),
+                file.active_video_model_id.as_deref(),
+            ),
+            _ => (None, None),
+        };
+        let matches_kind = |provider: &MediaProvider, model_id: &str| {
+            provider.kind.trim() == kind && provider.model_ids.iter().any(|id| id == model_id)
+        };
+        if let (Some(provider_id), Some(model_id)) = (configured_provider, configured_model)
+            && let Some(provider) = file.media_providers.iter().find(|provider| {
+                provider.id == provider_id && matches_kind(provider, model_id)
+            })
+        {
+            return Ok(Some((provider.clone(), model_id.to_string())));
+        }
+        for provider in &file.media_providers {
+            if provider.kind.trim() != kind {
+                continue;
+            }
+            if let Some(model_id) = provider.model_ids.first() {
+                return Ok(Some((provider.clone(), model_id.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn set_active_media_model(
+        &self,
+        kind: &str,
+        provider_id: &str,
+        model_id: &str,
+    ) -> AppResult<()> {
+        if kind != MODEL_KIND_IMAGE && kind != MODEL_KIND_VIDEO {
+            return Err(AppError::msg("不支持的生成模型类型"));
+        }
+        self.with_lock(|| {
+            let mut file = self.read_file::<ModelsFile>(MODELS_FILE)?;
+            let provider = file
+                .media_providers
+                .iter()
+                .find(|item| item.id == provider_id)
+                .ok_or_else(|| AppError::msg("生成模型配置不存在或已被删除"))?;
+            if provider.kind.trim() != kind {
+                return Err(AppError::msg("所选模型与生成类型不匹配"));
+            }
+            if !provider.model_ids.iter().any(|id| id == model_id) {
+                return Err(AppError::msg("该 Model ID 不在当前配置中"));
+            }
+            if kind == MODEL_KIND_IMAGE {
+                file.active_image_provider_id = Some(provider_id.to_string());
+                file.active_image_model_id = Some(model_id.to_string());
+            } else {
+                file.active_video_provider_id = Some(provider_id.to_string());
+                file.active_video_model_id = Some(model_id.to_string());
+            }
+            self.write_file(MODELS_FILE, &file)
+        })
+    }
+
     pub fn reconcile_active_model(&self) -> AppResult<Option<(ModelProvider, String)>> {
         self.with_lock(|| {
             let active = self.active_model_provider()?;
-            let mut file = self.read_file::<ModelsFile>(MODELS_FILE)?;
-            match &active {
+            let path = self.path(MODELS_FILE);
+            let raw = if path.exists() {
+                std::fs::read_to_string(&path)?
+            } else {
+                String::new()
+            };
+            let mut value: serde_json::Value = if raw.trim().is_empty() {
+                serde_json::to_value(ModelsFile::default())?
+            } else {
+                serde_json::from_str(&raw)
+                    .map_err(|error| AppError::msg(format!("{MODELS_FILE} 解析失败：{error}")))?
+            };
+            let (next_provider, next_model) = match &active {
                 Some((provider, model_id)) => {
-                    file.active_provider_id = Some(provider.id.clone());
-                    file.active_model_id = Some(model_id.clone());
+                    (Some(provider.id.as_str()), Some(model_id.as_str()))
                 }
-                None => {
-                    file.active_provider_id = None;
-                    file.active_model_id = None;
-                }
+                None => (None, None),
+            };
+            let current_provider = value.get("activeProviderId").and_then(|slot| slot.as_str());
+            let current_model = value.get("activeModelId").and_then(|slot| slot.as_str());
+            if current_provider == next_provider && current_model == next_model {
+                return Ok(active);
             }
-            self.write_file(MODELS_FILE, &file)?;
+            // 只在原始 JSON 上改选中项，避免解密后重新加密，导致密文和同步摘要每轮都变化
+            value["activeProviderId"] = match next_provider {
+                Some(id) => serde_json::Value::String(id.to_string()),
+                None => serde_json::Value::Null,
+            };
+            value["activeModelId"] = match next_model {
+                Some(id) => serde_json::Value::String(id.to_string()),
+                None => serde_json::Value::Null,
+            };
+            self.write_text(MODELS_FILE, &pretty_json_text(&value)?)?;
             Ok(active)
         })
     }
@@ -480,6 +914,104 @@ impl ConfigStore {
         })
     }
 
+    pub fn migrate_disabled_rule_id(&self, legacy: &str, portable: &str) -> AppResult<()> {
+        self.with_lock(|| {
+            let mut file = self.read_file::<RulesFile>(RULES_FILE)?;
+            if !file.disabled_rules.iter().any(|id| id == legacy) {
+                return Ok(());
+            }
+            let mut ids: BTreeSet<String> = file
+                .disabled_rules
+                .into_iter()
+                .filter(|id| id != legacy)
+                .collect();
+            ids.insert(portable.to_string());
+            file.disabled_rules = ids.into_iter().collect();
+            self.write_file(RULES_FILE, &file)
+        })
+    }
+
+    pub fn custom_rule_providers(&self) -> AppResult<Vec<CustomRuleProvider>> {
+        Ok(self.read_file::<RulesFile>(RULES_FILE)?.custom_providers)
+    }
+
+    pub fn save_custom_rule_provider(&self, name: &str, path: &str) -> AppResult<CustomRuleProvider> {
+        let name = name.trim();
+        let path = path.trim();
+        self.with_lock(|| {
+            let mut file = self.read_file::<RulesFile>(RULES_FILE)?;
+            if file
+                .custom_providers
+                .iter()
+                .any(|item| item.name.eq_ignore_ascii_case(name))
+            {
+                return Err(AppError::msg(format!("已存在同名规则类型：{name}")));
+            }
+            if file
+                .custom_providers
+                .iter()
+                .any(|item| item.path.eq_ignore_ascii_case(path))
+            {
+                return Err(AppError::msg(format!("已存在相同路径的规则类型：{path}")));
+            }
+            let provider = CustomRuleProvider {
+                id: format!("custom:{}", crate::models::new_id()),
+                name: name.to_string(),
+                path: path.to_string(),
+            };
+            file.custom_providers.push(provider.clone());
+            self.write_file(RULES_FILE, &file)?;
+            Ok(provider)
+        })
+    }
+
+    pub fn update_custom_rule_provider(
+        &self,
+        id: &str,
+        name: &str,
+        path: &str,
+    ) -> AppResult<CustomRuleProvider> {
+        let name = name.trim();
+        let path = path.trim();
+        self.with_lock(|| {
+            let mut file = self.read_file::<RulesFile>(RULES_FILE)?;
+            if file
+                .custom_providers
+                .iter()
+                .any(|item| item.id != id && item.name.eq_ignore_ascii_case(name))
+            {
+                return Err(AppError::msg(format!("已存在同名规则类型：{name}")));
+            }
+            if file
+                .custom_providers
+                .iter()
+                .any(|item| item.id != id && item.path.eq_ignore_ascii_case(path))
+            {
+                return Err(AppError::msg(format!("已存在相同路径的规则类型：{path}")));
+            }
+            let Some(provider) = file.custom_providers.iter_mut().find(|item| item.id == id) else {
+                return Err(AppError::msg("规则类型不存在或已被删除"));
+            };
+            provider.name = name.to_string();
+            provider.path = path.to_string();
+            let updated = provider.clone();
+            self.write_file(RULES_FILE, &file)?;
+            Ok(updated)
+        })
+    }
+
+    pub fn delete_custom_rule_provider(&self, id: &str) -> AppResult<()> {
+        self.with_lock(|| {
+            let mut file = self.read_file::<RulesFile>(RULES_FILE)?;
+            let before = file.custom_providers.len();
+            file.custom_providers.retain(|item| item.id != id);
+            if file.custom_providers.len() == before {
+                return Err(AppError::msg("规则类型不存在或已被删除"));
+            }
+            self.write_file(RULES_FILE, &file)
+        })
+    }
+
     pub fn memory_enabled(&self) -> AppResult<(bool, bool)> {
         let file = self.read_file::<RulesFile>(RULES_FILE)?;
         Ok((file.memory_user_enabled, file.memory_project_enabled))
@@ -557,16 +1089,61 @@ impl ConfigStore {
         })
     }
 
-    /// Serializes the model, MCP and skill preference files for Git sync.
+    /// Serializes the local config files for Git sync.
     pub fn export_sync_files(&self) -> AppResult<Vec<(String, Vec<u8>)>> {
         let models = self.sealed_file_bytes(MODELS_FILE, &ModelsFile::default())?;
         let mcp = self.sealed_file_bytes(MCP_FILE, &McpFile::default())?;
         let skills = self.sealed_file_bytes(SKILLS_FILE, &SkillsFile::default())?;
+        let rules = self.sealed_file_bytes(RULES_FILE, &RulesFile::default())?;
+        let memo = self.sealed_file_bytes(MEMO_FILE, &MemoFile::default())?;
         Ok(vec![
             ("models.json".to_string(), models),
             ("mcp.json".to_string(), mcp),
             ("skills.json".to_string(), skills),
+            ("rules.json".to_string(), rules),
+            ("memo.json".to_string(), memo),
         ])
+    }
+
+    pub fn memo_board(&self) -> AppResult<Vec<MemoItem>> {
+        Ok(self.read_file::<MemoFile>(MEMO_FILE)?.items)
+    }
+
+    pub fn save_memo_board(&self, items: &[MemoItem]) -> AppResult<Vec<MemoItem>> {
+        let mut seen = HashSet::new();
+        let cleaned: Vec<MemoItem> = items
+            .iter()
+            .filter_map(|item| {
+                let text = item.text.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let id = if item.id.trim().is_empty() {
+                    new_id()
+                } else {
+                    item.id.trim().to_string()
+                };
+                if !seen.insert(id.clone()) {
+                    return None;
+                }
+                Some(MemoItem {
+                    id,
+                    text: truncate_chars(text, 500),
+                    done: item.done,
+                })
+            })
+            .take(500)
+            .collect();
+        self.with_lock(|| {
+            self.write_file(
+                MEMO_FILE,
+                &MemoFile {
+                    version: CONFIG_VERSION,
+                    items: cleaned.clone(),
+                },
+            )?;
+            Ok(cleaned)
+        })
     }
 
     fn sealed_file_bytes<T: Serialize + Default>(
@@ -591,6 +1168,8 @@ impl ConfigStore {
             ("models.json", MODELS_FILE),
             ("mcp.json", MCP_FILE),
             ("skills.json", SKILLS_FILE),
+            ("rules.json", RULES_FILE),
+            ("memo.json", MEMO_FILE),
         ] {
             let Some((_, bytes)) = files.iter().find(|(path, _)| path == remote_name) else {
                 continue;
@@ -598,30 +1177,39 @@ impl ConfigStore {
             let raw = String::from_utf8(bytes.clone())
                 .map_err(|_| AppError::msg(format!("{remote_name} 不是有效的 UTF-8 文本")))?;
             let text = format!("{}\n", raw.trim_end());
-            match file_name {
-                MODELS_FILE => {
-                    let parsed: ModelsFile = parse_config_text(MODELS_FILE, &text)?;
-                    validate_models_file(&parsed)?;
-                    let mut value: serde_json::Value = serde_json::from_str(&text)
-                        .map_err(|error| AppError::msg(format!("{remote_name} 解析失败：{error}")))?;
-                    crate::secrets::transform_config_value(file_name, &mut value, true);
-                    pending.push((file_name, pretty_json_text(&value)?));
-                    continue;
-                }
-                MCP_FILE => {
-                    let parsed: McpFile = parse_config_text(MCP_FILE, &text)?;
-                    validate_mcp_file(&parsed)?;
-                    let mut value: serde_json::Value = serde_json::from_str(&text)
-                        .map_err(|error| AppError::msg(format!("{remote_name} 解析失败：{error}")))?;
-                    crate::secrets::transform_config_value(file_name, &mut value, true);
-                    pending.push((file_name, pretty_json_text(&value)?));
-                    continue;
-                }
-                _ => {
-                    let _: SkillsFile = parse_config_text(SKILLS_FILE, &text)?;
-                }
+            if file_name == SKILLS_FILE {
+                let _: SkillsFile = parse_config_text(SKILLS_FILE, &text)?;
+                pending.push((file_name, text));
+                continue;
             }
-            pending.push((file_name, text));
+            if file_name == RULES_FILE {
+                let _: RulesFile = parse_config_text(RULES_FILE, &text)?;
+                pending.push((file_name, text));
+                continue;
+            }
+            if file_name == MEMO_FILE {
+                let _: MemoFile = parse_config_text(MEMO_FILE, &text)?;
+                pending.push((file_name, text));
+                continue;
+            }
+            let mut value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| AppError::msg(format!("{remote_name} 解析失败：{error}")))?;
+            if file_name == MODELS_FILE {
+                let parsed: ModelsFile = parse_config_text(MODELS_FILE, &text)?;
+                validate_models_file(&parsed)?;
+            } else {
+                let parsed: McpFile = parse_config_text(MCP_FILE, &text)?;
+                validate_mcp_file(&parsed)?;
+            }
+            let before = value.clone();
+            crate::secrets::transform_config_value(file_name, &mut value, true);
+            // 内容无需改动时原样写回，保持与合并结果字节一致，避免摘要变化反复触发同步
+            let output = if value == before {
+                text
+            } else {
+                pretty_json_text(&value)?
+            };
+            pending.push((file_name, output));
         }
         if pending.is_empty() {
             return Ok(());
@@ -733,6 +1321,60 @@ fn validate_models_file(file: &ModelsFile) -> AppResult<()> {
         }
         if model_ids.is_empty() {
             return Err(AppError::msg(format!("模型配置 {id} 至少需要一个 Model ID")));
+        }
+    }
+    for provider in &file.media_providers {
+        let id = provider.id.trim();
+        if id.is_empty() {
+            return Err(AppError::msg("生成模型配置缺少 id"));
+        }
+        if !seen.insert(id) {
+            return Err(AppError::msg(format!("模型配置 id 重复：{id}")));
+        }
+        let kind = provider.kind.trim();
+        if kind != MODEL_KIND_IMAGE && kind != MODEL_KIND_VIDEO {
+            return Err(AppError::msg(format!(
+                "生成模型配置 {id} 的 kind 不受支持：{}",
+                provider.kind
+            )));
+        }
+        let protocol = provider.protocol.trim();
+        let allowed: &[&str] = if kind == MODEL_KIND_IMAGE {
+            &[
+                PROTOCOL_OPENAI_IMAGES,
+                PROTOCOL_GOOGLE_IMAGES,
+                PROTOCOL_ARK_IMAGES,
+                PROTOCOL_DASHSCOPE_IMAGES,
+            ]
+        } else {
+            &[PROTOCOL_ARK_VIDEOS, PROTOCOL_DASHSCOPE_VIDEOS]
+        };
+        if !protocol.is_empty() && !allowed.contains(&protocol) {
+            return Err(AppError::msg(format!(
+                "生成模型配置 {id} 的 protocol 不受支持：{protocol}"
+            )));
+        }
+        let parsed = reqwest::Url::parse(provider.base_url.trim()).ok();
+        if !matches!(parsed.as_ref().map(|url| url.scheme()), Some("http" | "https"))
+            || parsed.as_ref().and_then(|url| url.host_str()).is_none()
+        {
+            return Err(AppError::msg(format!(
+                "生成模型配置 {id} 的 baseUrl 格式不正确"
+            )));
+        }
+        let mut model_ids = HashSet::new();
+        for model_id in &provider.model_ids {
+            let trimmed = model_id.trim();
+            if trimmed.is_empty() || !model_ids.insert(trimmed) {
+                return Err(AppError::msg(format!(
+                    "生成模型配置 {id} 的 modelIds 不能为空或重复"
+                )));
+            }
+        }
+        if model_ids.is_empty() {
+            return Err(AppError::msg(format!(
+                "生成模型配置 {id} 至少需要一个 Model ID"
+            )));
         }
     }
     Ok(())
@@ -918,17 +1560,37 @@ mod tests {
         assert_eq!(view.password_hint.as_deref(), Some("••••cret"));
         let files = store.export_sync_files().unwrap();
         let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, vec!["models.json", "mcp.json", "skills.json"]);
+        assert_eq!(
+            names,
+            vec![
+                "models.json",
+                "mcp.json",
+                "skills.json",
+                "rules.json",
+                "memo.json"
+            ]
+        );
         let remote = vec![
             (
                 "models.json".to_string(),
                 br#"{"version":1,"activeProviderId":null,"activeModelId":null,"providers":[]}"#.to_vec(),
             ),
             ("skills.json".to_string(), br#"{"version":1,"disabledSkills":["a"]}"#.to_vec()),
+            (
+                "rules.json".to_string(),
+                br#"{"version":1,"disabledRules":["rule:global:x.md"],"memoryUserEnabled":false,"memoryProjectEnabled":true,"customProviders":[]}"#.to_vec(),
+            ),
+            (
+                "memo.json".to_string(),
+                br#"{"version":1,"items":[{"id":"m1","text":"milk","done":false}]}"#.to_vec(),
+            ),
         ];
         store.apply_sync_config_files(&remote).unwrap();
         assert!(store.list_model_providers().unwrap().is_empty());
         assert!(store.disabled_skill_ids().unwrap().contains("a"));
+        assert!(store.disabled_rule_ids().unwrap().contains("rule:global:x.md"));
+        assert_eq!(store.memory_enabled().unwrap(), (false, true));
+        assert_eq!(store.memo_board().unwrap()[0].text, "milk");
         let invalid = vec![("models.json".to_string(), b"not json".to_vec())];
         assert!(store.apply_sync_config_files(&invalid).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -975,6 +1637,77 @@ mod tests {
         let (active, model) = store.active_model_provider().unwrap().unwrap();
         assert_eq!(active.id, provider.id);
         assert_eq!(model, "gpt-4o");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_embedded_media_models_into_media_providers() {
+        let (store, dir) = temp_store("media-migrate");
+        let mut mixed_configs = BTreeMap::new();
+        mixed_configs.insert("gpt-4o".to_string(), ModelConfig::default());
+        mixed_configs.insert(
+            "qwen-image-3.0".to_string(),
+            ModelConfig {
+                kind: MODEL_KIND_IMAGE.to_string(),
+                protocol: String::new(),
+                ..ModelConfig::default()
+            },
+        );
+        store
+            .insert_model_provider(
+                "百炼",
+                API_TYPE_CHAT,
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "sk-test",
+                &["gpt-4o".to_string(), "qwen-image-3.0".to_string()],
+                &BTreeMap::new(),
+                &mixed_configs,
+            )
+            .unwrap();
+        let mut video_configs = BTreeMap::new();
+        video_configs.insert(
+            "doubao-seedance-1-0".to_string(),
+            ModelConfig {
+                kind: MODEL_KIND_VIDEO.to_string(),
+                protocol: String::new(),
+                ..ModelConfig::default()
+            },
+        );
+        store
+            .insert_model_provider(
+                "方舟",
+                API_TYPE_CHAT,
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "sk-ark",
+                &["doubao-seedance-1-0".to_string()],
+                &BTreeMap::new(),
+                &video_configs,
+            )
+            .unwrap();
+        store.migrate_media_providers().unwrap();
+
+        let providers = store.list_model_providers().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].model_ids, vec!["gpt-4o".to_string()]);
+        let media = store.list_media_providers().unwrap();
+        assert_eq!(media.len(), 2);
+        let image = media.iter().find(|item| item.kind == MODEL_KIND_IMAGE).unwrap();
+        assert_eq!(image.protocol, PROTOCOL_DASHSCOPE_IMAGES);
+        assert_eq!(image.model_ids, vec!["qwen-image-3.0".to_string()]);
+        assert_eq!(image.api_key, "sk-test");
+        let video = media.iter().find(|item| item.kind == MODEL_KIND_VIDEO).unwrap();
+        assert_eq!(video.protocol, PROTOCOL_ARK_VIDEOS);
+        assert_eq!(video.model_ids, vec!["doubao-seedance-1-0".to_string()]);
+        let (active, model) = store.active_media_model(MODEL_KIND_IMAGE).unwrap().unwrap();
+        assert_eq!(active.id, image.id);
+        assert_eq!(model, "qwen-image-3.0");
+        store.set_active_media_model(MODEL_KIND_VIDEO, &video.id, "doubao-seedance-1-0").unwrap();
+        let (active, model) = store.active_media_model(MODEL_KIND_VIDEO).unwrap().unwrap();
+        assert_eq!(active.id, video.id);
+        assert_eq!(model, "doubao-seedance-1-0");
+        // 重复执行不应产生重复迁移
+        store.migrate_media_providers().unwrap();
+        assert_eq!(store.list_media_providers().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

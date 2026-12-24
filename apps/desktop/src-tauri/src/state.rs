@@ -44,7 +44,7 @@ pub struct AppState {
     pub steers: Arc<Mutex<HashMap<String, Vec<String>>>>,
     pub unattended: Arc<Mutex<HashSet<String>>>,
     pub aborts: Arc<Mutex<HashMap<String, String>>>,
-    pub automation_runs: Arc<Mutex<HashSet<String>>>,
+    pub routine_runs: Arc<Mutex<HashSet<String>>>,
     pub terminals: TerminalManager,
     pub processes: ProcessManager,
     pub permissions: PermissionStore,
@@ -97,6 +97,14 @@ impl AppState {
             }
             None => false,
         }
+    }
+
+    pub fn is_task_cancelled(&self, task_id: &str) -> bool {
+        let guard = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(task_id)
+            .map(|sender| *sender.borrow())
+            .unwrap_or(false)
     }
 
     pub fn push_steer(&self, task_id: &str, content: String) {
@@ -153,18 +161,25 @@ impl AppState {
             .remove(task_id)
     }
 
-    pub fn try_begin_automation_run(&self, automation_id: &str) -> bool {
-        self.automation_runs
+    pub fn try_begin_routine_run(&self, routine_id: &str) -> bool {
+        self.routine_runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(automation_id.to_string())
+            .insert(routine_id.to_string())
     }
 
-    pub fn finish_automation_run(&self, automation_id: &str) {
-        self.automation_runs
+    pub fn finish_routine_run(&self, routine_id: &str) {
+        self.routine_runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(automation_id);
+            .remove(routine_id);
+    }
+
+    pub fn is_routine_running(&self, routine_id: &str) -> bool {
+        self.routine_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(routine_id)
     }
 
     pub fn respond_approval(

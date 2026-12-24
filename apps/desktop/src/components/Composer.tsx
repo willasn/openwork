@@ -32,13 +32,14 @@ import {
   splitMessageMode,
   type MessageMode,
 } from "../lib/messageMode";
-import type { ApprovalMode, FileChange, McpServerView, PendingAttachment, QueuedMessage, Session, Workspace } from "../lib/types";
+import type { ApprovalMode, Bot, FileChange, McpServerView, PendingAttachment, QueuedMessage, Session, Workspace } from "../lib/types";
 import { useAppStore } from "../store/useAppStore";
 import { cn } from "../lib/utils";
 import { ApprovalModeMenu } from "./ApprovalModeMenu";
 import { BranchMenu } from "./BranchMenu";
 import { ContextUsage, type ContextUsageProps } from "./ContextUsage";
 import { ModelMenu } from "./ModelMenu";
+import { WorkspaceIcon } from "./WorkspaceIcon";
 import { WorkspaceMenu } from "./WorkspaceMenu";
 
 const MIN_HEIGHT = 76;
@@ -54,6 +55,7 @@ interface ComposerProps {
   waitingApproval: boolean;
   modelName: string;
   session: Session | null;
+  bot?: Bot | null;
   workspace: Workspace | null;
   workspaces: Workspace[];
   workspaceSelectable: boolean;
@@ -118,6 +120,7 @@ export function Composer({
   waitingApproval,
   modelName,
   session,
+  bot,
   workspace,
   workspaces,
   workspaceSelectable,
@@ -151,6 +154,8 @@ export function Composer({
   const dragActive = localDragActive || draggingFiles;
   const skills = useAppStore((state) => state.bootstrap?.skills ?? []);
   const manualRules = useAppStore((state) => state.bootstrap?.manualRules ?? []);
+  const bots = useAppStore((state) => state.bots);
+  const refreshBots = useAppStore((state) => state.refreshBots);
   const refreshManualRules = useAppStore((state) => state.refreshManualRules);
 
   useEffect(() => {
@@ -250,6 +255,48 @@ export function Composer({
     if (ruleQuery === null) return;
     const start = value.length - ruleQuery.length - 1;
     onChange(`${value.slice(0, start)}#${name} `);
+  };
+  const botMatch =
+    skillQuery === null ? /(?:^|[^A-Za-z0-9_@])@([^\s@]*)$/.exec(value) : null;
+  const botQuery = botMatch ? botMatch[1].toLowerCase() : null;
+  const [botMentionActive, setBotMentionActive] = useState(0);
+  const [botMentionDismissed, setBotMentionDismissed] = useState(false);
+  useEffect(() => {
+    if (botQuery === null) {
+      setBotMentionDismissed(false);
+      return;
+    }
+    void refreshBots();
+  }, [botQuery === null, refreshBots]);
+  useEffect(() => {
+    setBotMentionActive(0);
+    setBotMentionDismissed(false);
+  }, [value]);
+  const botSuggestions =
+    botQuery === null || botMentionDismissed
+      ? []
+      : bots
+          .filter(({ bot }) => {
+            if (botQuery === "") return true;
+            return (
+              bot.name.toLowerCase().includes(botQuery) ||
+              bot.title.toLowerCase().includes(botQuery)
+            );
+          })
+          .slice(0, 6);
+  const botMentionIndex = Math.min(
+    botMentionActive,
+    Math.max(botSuggestions.length - 1, 0),
+  );
+  const applyBotSuggestion = (name: string) => {
+    if (botQuery === null) return;
+    const start = value.length - botQuery.length - 1;
+    const next = `${value.slice(0, start)}@${name} `;
+    onChange(next);
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(next.length, next.length);
+    });
   };
   const [slashCategory, setSlashCategory] = useState<SlashCategory>("mode");
   const [slashActive, setSlashActive] = useState(0);
@@ -370,6 +417,31 @@ export function Composer({
         return;
       }
     }
+    if (botSuggestions.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setBotMentionActive((index) => (index + 1) % botSuggestions.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setBotMentionActive(
+          (index) => (index - 1 + botSuggestions.length) % botSuggestions.length,
+        );
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+        event.preventDefault();
+        const suggestion = botSuggestions[botMentionIndex];
+        if (suggestion) applyBotSuggestion(suggestion.bot.name);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setBotMentionDismissed(true);
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       if (canSend) onSend();
@@ -483,6 +555,7 @@ export function Composer({
       : "Agent 正在处理当前任务，输入内容将加入队列…"
     : "交代一件事，例如：整理工作区资料并写一份摘要…";
 
+  const showComposerHint = !value && attachments.length === 0 && !running;
   const totalAdded = fileChanges.reduce((sum, file) => sum + file.added, 0);
   const totalRemoved = fileChanges.reduce((sum, file) => sum + file.removed, 0);
 
@@ -704,6 +777,55 @@ export function Composer({
               </div>
             </div>
           )}
+          {botSuggestions.length > 0 && (
+            <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_45px_-24px_rgba(15,23,42,0.55)]">
+              <div
+                role="listbox"
+                aria-label="机器人提及"
+                className="scroll-thin max-h-[260px] overflow-y-auto p-1.5"
+              >
+                {botSuggestions.map((view, index) => {
+                  const active = index === botMentionIndex;
+                  const color = view.bot.color || "#3b82f6";
+                  return (
+                    <button
+                      key={view.bot.id}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onMouseEnter={() => setBotMentionActive(index)}
+                      onClick={() => applyBotSuggestion(view.bot.name)}
+                      className={cn(
+                        "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition",
+                        active ? "bg-canvas" : "",
+                      )}
+                    >
+                      <span
+                        className="flex size-6 shrink-0 items-center justify-center rounded-lg"
+                        style={{ backgroundColor: `${color}1f`, color }}
+                      >
+                        <WorkspaceIcon
+                          icon={view.bot.icon}
+                          color={color}
+                          className="size-3.5"
+                          strokeWidth={1.8}
+                        />
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">
+                        {view.bot.name}
+                      </span>
+                      {view.bot.title && (
+                        <span className="max-w-[45%] shrink-0 truncate text-[11px] text-muted">
+                          {view.bot.title}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           {ruleSuggestions.length > 0 && (
             <div className="absolute bottom-full left-0 right-0 z-20 mb-2 overflow-hidden rounded-xl border border-line bg-surface shadow-[0_18px_45px_-24px_rgba(15,23,42,0.55)]">
               {ruleSuggestions.map((rule) => (
@@ -786,6 +908,29 @@ export function Composer({
               )}
             </div>
           )}
+          {showComposerHint && (
+            <div
+              aria-hidden="true"
+              className={cn(
+                "pointer-events-none absolute inset-x-0 top-0 flex items-baseline whitespace-nowrap pr-4",
+                hero ? "gap-2.5 px-5 pt-4" : "gap-2 px-4 pt-3.5",
+              )}
+            >
+              <span
+                className={cn(
+                  "w-fit bg-gradient-to-r from-brand to-[#7c6cf6] bg-clip-text font-semibold tracking-wide text-transparent",
+                  hero ? "text-[15px] leading-[1.7]" : "text-[14px] leading-[1.65]",
+                )}
+              >
+                与鼠鼠我一起创造
+              </span>
+              <span className="text-[12px] leading-5 text-faint">
+                <span className="font-medium text-muted">/</span> 技能与模式
+                <span className="mx-1.5 text-line-strong">·</span>
+                <span className="font-medium text-muted">@</span> 文件与机器人
+              </span>
+            </div>
+          )}
           <textarea
             ref={textareaRef}
             value={value}
@@ -794,7 +939,7 @@ export function Composer({
             onChange={(event) => onChange(event.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            placeholder={placeholder}
+            placeholder={showComposerHint ? "" : placeholder}
             aria-label="输入任务内容"
             className={
               hero
@@ -849,7 +994,12 @@ export function Composer({
               <ApprovalModeMenu mode={approvalMode} disabled={running} />
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              <ModelMenu modelName={modelName} onOpenSettings={onOpenSettings} />
+              <ModelMenu
+                modelName={modelName}
+                onOpenSettings={onOpenSettings}
+                session={session}
+                bot={bot}
+              />
               <ContextUsage {...contextUsage} />
               {running ? (
                 <>
