@@ -4156,7 +4156,7 @@ fn open_in_terminal(dir: &Path) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub fn open_workspace_window(
+pub async fn open_workspace_window(
     app: AppHandle,
     state: State<'_, AppState>,
     workspace_id: String,
