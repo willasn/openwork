@@ -475,6 +475,75 @@ impl Db {
         }
         Self::migrate_legacy_model_settings(&conn)?;
         Self::migrate_automations(&conn)?;
+        Self::backfill_temp_generation_artifacts(&conn)?;
+        Ok(())
+    }
+
+    fn backfill_temp_generation_artifacts(conn: &Connection) -> AppResult<()> {
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT session_id, task_id, output FROM task_steps
+                 WHERE status = 'completed' AND name IN ('generate_image', 'generate_video')
+                   AND output LIKE '%openwork-generated%'",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let temp_generated = std::env::temp_dir().join("openwork-generated");
+        let mut pending = Vec::new();
+        for (session_id, task_id, output) in rows {
+            for line in output.lines() {
+                let Some(raw) = line.trim().strip_prefix("- ") else {
+                    continue;
+                };
+                let Some((path_text, _)) = raw.rsplit_once('（') else {
+                    continue;
+                };
+                let path = PathBuf::from(path_text.trim());
+                if !path.starts_with(&temp_generated) || !path.is_file() {
+                    continue;
+                }
+                pending.push((session_id.clone(), task_id.clone(), path));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        let tx = conn.unchecked_transaction()?;
+        for (session_id, task_id, path) in pending {
+            let path_text = path.to_string_lossy().to_string();
+            let exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM artifacts WHERE session_id = ?1 AND path = ?2",
+                    params![session_id, path_text],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_else(|| path_text.clone());
+            let size = std::fs::metadata(&path)
+                .map(|meta| meta.len() as i64)
+                .unwrap_or(0);
+            let mime = crate::attachments::mime_for_name(&name);
+            tx.execute(
+                "INSERT INTO artifacts(id, session_id, task_id, name, path, relative_path, size, mime, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)",
+                params![new_id(), session_id, task_id, name, path_text, size, mime, now],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -3465,6 +3534,43 @@ mod tests {
         assert_eq!(artifact.id, again.id);
         assert_eq!(again.size, 9);
         assert_eq!(db.list_artifacts(&session.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn backfills_temp_generation_artifacts_from_steps() {
+        let db = Db::open_in_memory().unwrap();
+        let session = db.create_session("临时生图", None).unwrap();
+        let task = db.create_task(&session.id, "画图").unwrap();
+        let dir = std::env::temp_dir().join("openwork-generated");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("backfill-{}.png", new_id()));
+        std::fs::write(&file, b"png").unwrap();
+        let output = format!("已用 mock 生成图片：\n- {}（4 B）", file.display());
+        let step = db
+            .add_step(NewStep {
+                task_id: &task.id,
+                session_id: &session.id,
+                kind: "tool",
+                name: "generate_image",
+                status: "running",
+                detail: None,
+                output: None,
+            })
+            .unwrap();
+        db.set_step_status(&step.id, "completed", Some(&output))
+            .unwrap();
+
+        db.init().unwrap();
+        let artifacts = db.list_artifacts(&session.id).unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].task_id.as_deref(), Some(task.id.as_str()));
+        assert_eq!(
+            artifacts[0].name,
+            file.file_name().unwrap().to_string_lossy()
+        );
+        db.init().unwrap();
+        assert_eq!(db.list_artifacts(&session.id).unwrap().len(), 1);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

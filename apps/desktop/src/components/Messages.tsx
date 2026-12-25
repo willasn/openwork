@@ -16,10 +16,13 @@ import {
   ChevronRight,
   Coins,
   Copy,
+  ExternalLink,
   FileDiff,
+  FolderOpen,
   GitBranch,
   ListChecks,
   Loader2,
+  PackageOpen,
   Paperclip,
   Pencil,
   RefreshCw,
@@ -35,19 +38,26 @@ import {
   messageModeInfo,
   splitMessageMode,
 } from "../lib/messageMode";
-import type { Message, MessageAttachment, Task, TaskStep } from "../lib/types";
+import type { Artifact, Message, MessageAttachment, Task, TaskStep } from "../lib/types";
+import type { FlightTarget, SendFlight } from "../lib/sendFlight";
 import { useScrollFade } from "../lib/useScrollFade";
 import {
   cn,
+  errorMessage,
+  formatBytes,
   formatDuration,
   formatFullDateTime,
   formatRunDuration,
   formatTokenCount,
   formatTokenSpeed,
+  isImageMime,
   isTaskActive,
   toolLabel,
 } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
+import { artifactIcon } from "./ArtifactsPanel";
+import { AttachmentPreviewModal, openAttachmentWithSystem } from "./AttachmentPreview";
+import { FlightGhost } from "./FlightGhost";
 import { LogoMark } from "./Brand";
 import { HighlightMatches } from "./Highlight";
 import { Markdown } from "./Markdown";
@@ -150,7 +160,8 @@ function IconAction({
 
 function AttachmentView({ attachment }: { attachment: MessageAttachment }) {
   const [src, setSrc] = useState<string | null>(null);
-  const isImage = attachment.mime.toLowerCase().startsWith("image/");
+  const [previewing, setPreviewing] = useState(false);
+  const isImage = isImageMime(attachment.mime);
   const name = attachment.path.split(/[\\/]/).pop() || "附件";
   useEffect(() => {
     if (!isImage) return;
@@ -165,28 +176,53 @@ function AttachmentView({ attachment }: { attachment: MessageAttachment }) {
       cancelled = true;
     };
   }, [attachment.path, isImage]);
+  const handleOpen = () => {
+    if (isImage && src) setPreviewing(true);
+    else openAttachmentWithSystem(attachment.path);
+  };
   if (isImage) {
-    return src ? (
-      <img
-        src={src}
-        alt={name}
-        title={name}
-        className="max-h-44 max-w-full rounded-xl border border-brand/10 object-contain"
-      />
-    ) : (
-      <span className="inline-flex h-20 w-28 items-center justify-center rounded-xl border border-brand/10 bg-white/60 px-2 text-center text-[11px] text-muted">
-        {name}
-      </span>
+    return (
+      <>
+        <button
+          type="button"
+          onClick={handleOpen}
+          title={name}
+          aria-label={`查看附件 ${name}`}
+          className="block cursor-pointer rounded-xl transition hover:ring-2 hover:ring-brand/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+        >
+          {src ? (
+            <img
+              src={src}
+              alt={name}
+              className="max-h-44 max-w-full rounded-xl border border-brand/10 object-contain"
+            />
+          ) : (
+            <span className="inline-flex h-20 w-28 items-center justify-center rounded-xl border border-brand/10 bg-white/60 px-2 text-center text-[11px] text-muted">
+              {name}
+            </span>
+          )}
+        </button>
+        {previewing && src && (
+          <AttachmentPreviewModal
+            name={name}
+            src={src}
+            path={attachment.path}
+            onClose={() => setPreviewing(false)}
+          />
+        )}
+      </>
     );
   }
   return (
-    <span
+    <button
+      type="button"
+      onClick={handleOpen}
       title={attachment.path}
-      className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-brand/10 bg-white/60 px-2.5 py-1.5 text-[12px] text-ink-soft"
+      className="inline-flex max-w-[220px] cursor-pointer items-center gap-1.5 rounded-lg border border-brand/10 bg-white/60 px-2.5 py-1.5 text-[12px] text-ink-soft transition hover:border-brand/30 hover:bg-white/80"
     >
       <Paperclip className="size-3.5 shrink-0 text-muted" strokeWidth={1.8} />
       <span className="truncate">{name}</span>
-    </span>
+    </button>
   );
 }
 
@@ -195,11 +231,15 @@ function UserMessage({
   highlight,
   hasLater,
   busy,
+  hidden,
+  suppressEnter,
 }: {
   message: Message;
   highlight?: string;
   hasLater: boolean;
   busy: boolean;
+  hidden?: boolean;
+  suppressEnter?: boolean;
 }) {
   const createdAt = formatFullDateTime(message.createdAt);
   const attachments = message.attachments ?? [];
@@ -283,8 +323,14 @@ function UserMessage({
   }
 
   return (
-    <div className="flex animate-fade-up flex-col items-end gap-1">
-      <div className="max-w-[82%] rounded-2xl rounded-br-md border border-brand/10 bg-brand-soft px-4 py-3 text-[14px] leading-[1.7] text-ink shadow-[0_1px_1px_rgba(63,109,246,0.04)]">
+    <div
+      className={cn("flex flex-col items-end gap-1", !suppressEnter && "animate-fade-up")}
+      style={hidden ? { visibility: "hidden" } : undefined}
+    >
+      <div
+        data-user-bubble
+        className="max-w-[82%] rounded-2xl rounded-br-md border border-brand/10 bg-brand-soft px-4 py-3 text-[14px] leading-[1.7] text-ink shadow-[0_1px_1px_rgba(63,109,246,0.04)]"
+      >
         {attachments.length > 0 && (
           <div className={cn("flex flex-wrap justify-end gap-2", (visibleContent.trim() || modeInfo) && "mb-2")}>
             {attachments.map((attachment, index) => (
@@ -301,7 +347,7 @@ function UserMessage({
           </div>
         )}
         {visibleContent.trim() && (
-          <div className="whitespace-pre-wrap break-words">
+          <div data-user-bubble-content className="whitespace-pre-wrap break-words">
             <HighlightMatches text={visibleContent} query={highlight} />
           </div>
         )}
@@ -1078,6 +1124,162 @@ function TaskOutcome({
   );
 }
 
+function DeliverableActions({ artifact }: { artifact: Artifact }) {
+  const showToast = useAppStore((state) => state.showToast);
+  const run = async (reveal: boolean) => {
+    try {
+      if (reveal) await api.revealArtifact(artifact.id);
+      else await api.openArtifact(artifact.id);
+    } catch (failure) {
+      showToast(errorMessage(failure), "error");
+    }
+  };
+  return (
+    <>
+      <IconAction label="用系统程序打开" onClick={() => void run(false)}>
+        <ExternalLink className="size-3.5" strokeWidth={1.8} />
+      </IconAction>
+      <IconAction label="在文件夹中显示" onClick={() => void run(true)}>
+        <FolderOpen className="size-3.5" strokeWidth={1.8} />
+      </IconAction>
+    </>
+  );
+}
+
+function DeliverableImage({ artifact }: { artifact: Artifact }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const showToast = useAppStore((state) => state.showToast);
+  useEffect(() => {
+    let cancelled = false;
+    setSrc(null);
+    setFailed(false);
+    api
+      .previewArtifact(artifact.id)
+      .then((preview) => {
+        if (cancelled) return;
+        if (preview.exists && preview.dataUrl) setSrc(preview.dataUrl);
+        else setFailed(true);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [artifact.id]);
+  const open = async () => {
+    try {
+      await api.openArtifact(artifact.id);
+    } catch (failure) {
+      showToast(errorMessage(failure), "error");
+    }
+  };
+  const Icon = artifactIcon(artifact.name);
+  return (
+    <div className="overflow-hidden rounded-xl border border-line/80 bg-surface transition hover:border-line-strong hover:shadow-sm">
+      <button
+        type="button"
+        onClick={() => void open()}
+        aria-label={`打开 ${artifact.name}`}
+        title="用系统程序打开"
+        className="flex aspect-[16/10] w-full items-center justify-center overflow-hidden bg-canvas"
+      >
+        {src ? (
+          <img src={src} alt={artifact.name} className="h-full w-full object-contain" />
+        ) : failed ? (
+          <Icon className="size-7 text-faint" strokeWidth={1.5} />
+        ) : (
+          <Loader2 className="size-4 animate-spin text-faint" strokeWidth={2} />
+        )}
+      </button>
+      <div className="flex items-center gap-1.5 border-t border-line/60 px-2.5 py-1.5">
+        <span
+          className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-ink-soft"
+          title={artifact.name}
+        >
+          {artifact.name}
+        </span>
+        <span className="shrink-0 text-[10.5px] tabular-nums text-faint">
+          {formatBytes(artifact.size)}
+        </span>
+        <DeliverableActions artifact={artifact} />
+      </div>
+    </div>
+  );
+}
+
+function DeliverableRow({ artifact }: { artifact: Artifact }) {
+  const Icon = artifactIcon(artifact.name);
+  return (
+    <div className="flex items-center gap-2.5 rounded-xl border border-line/80 bg-surface px-2.5 py-2 transition hover:border-line-strong hover:shadow-sm">
+      <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-canvas text-muted">
+        <Icon className="size-4" strokeWidth={1.8} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span
+          className="block truncate text-[12px] font-medium text-ink-soft"
+          title={artifact.name}
+        >
+          {artifact.name}
+        </span>
+        <span className="mt-0.5 block truncate text-[10.5px] text-faint" title={artifact.path}>
+          {artifact.relativePath} · {formatBytes(artifact.size)}
+        </span>
+      </span>
+      <DeliverableActions artifact={artifact} />
+    </div>
+  );
+}
+
+function Deliverables({ artifacts }: { artifacts: Artifact[] }) {
+  if (artifacts.length === 0) return null;
+  const images = artifacts.filter((artifact) =>
+    artifact.mime.toLowerCase().startsWith("image/"),
+  );
+  const files = artifacts.filter(
+    (artifact) => !artifact.mime.toLowerCase().startsWith("image/"),
+  );
+  return (
+    <div className="mt-3">
+      <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-muted">
+        <PackageOpen className="size-3.5" strokeWidth={1.8} />
+        <span>交付产物</span>
+        <span className="text-faint tabular-nums">{artifacts.length}</span>
+      </div>
+      {images.length > 0 && (
+        <div
+          className={cn(
+            "grid gap-2.5",
+            images.length === 1
+              ? "max-w-[420px] grid-cols-1"
+              : images.length === 2
+                ? "grid-cols-2"
+                : "grid-cols-2 sm:grid-cols-3",
+          )}
+        >
+          {images.map((artifact) => (
+            <DeliverableImage key={artifact.id} artifact={artifact} />
+          ))}
+        </div>
+      )}
+      {files.length > 0 && (
+        <div
+          className={cn(
+            "grid gap-2",
+            images.length > 0 && "mt-2.5",
+            files.length > 1 && "sm:grid-cols-2",
+          )}
+        >
+          {files.map((artifact) => (
+            <DeliverableRow key={artifact.id} artifact={artifact} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface AssistantMessageProps {
   turn: AssistantTurn;
   task: Task | null;
@@ -1105,6 +1307,19 @@ const AssistantMessage = memo(function AssistantMessage({
   const segments = useMemo(
     () => buildTimeline(turn, steps, live, streamingContent, streamingReasoning),
     [turn, steps, live, streamingContent, streamingReasoning],
+  );
+  const sessionArtifacts = useAppStore((state) => state.artifacts);
+  const deliverables = useMemo(
+    () =>
+      turn.taskId
+        ? sessionArtifacts
+            .filter((artifact) => artifact.taskId === turn.taskId)
+            .sort(
+              (a, b) =>
+                a.createdAt.localeCompare(b.createdAt) || a.name.localeCompare(b.name),
+            )
+        : [],
+    [sessionArtifacts, turn.taskId],
   );
   const active = task ? isTaskActive(task) : live;
   const lastSegment = segments[segments.length - 1];
@@ -1185,6 +1400,7 @@ const AssistantMessage = memo(function AssistantMessage({
             {showThinking && <ThinkingIndicator />}
           </div>
         )}
+        {deliverables.length > 0 && <Deliverables artifacts={deliverables} />}
         {task ? (
           <TaskOutcome
             task={task}
@@ -1314,6 +1530,8 @@ interface MessageListProps {
   streaming?: StreamingInfo;
   latestTask: Task | null;
   loading: boolean;
+  flight?: SendFlight | null;
+  onFlightDone?: (id: number) => void;
 }
 
 export function MessageList({
@@ -1323,10 +1541,21 @@ export function MessageList({
   streaming,
   latestTask,
   loading,
+  flight,
+  onFlightDone,
 }: MessageListProps) {
   const { scrollRef, fadeRef } = useScrollFade<HTMLDivElement>();
   const stickToBottom = useRef(true);
   const messageHighlight = useAppStore((state) => state.messageHighlight);
+  const [ghost, setGhost] = useState<{ flight: SendFlight; target: FlightTarget } | null>(null);
+  const [landedFlightId, setLandedFlightId] = useState<number | null>(null);
+  const [landedUserTurns, setLandedUserTurns] = useState<{
+    sessionId: string | null;
+    contents: Set<string>;
+  } | null>(null);
+  const startedFlightRef = useRef<number | null>(null);
+  const flightDoneRef = useRef(onFlightDone);
+  flightDoneRef.current = onFlightDone;
 
   const baseTurns = useMemo(() => buildTurns(messages, tasks), [messages, tasks]);
   const activeTask = latestTask && isTaskActive(latestTask) ? latestTask : null;
@@ -1386,6 +1615,27 @@ export function MessageList({
     target.scrollIntoView({ behavior: "smooth", block: "center" });
   };
 
+  const flightSessionMatches =
+    !!flight && (flight.sessionId === null || flight.sessionId === activeSessionId);
+  const flightTargetTurn = useMemo(() => {
+    if (!flight || !flightSessionMatches) return null;
+    for (let index = turns.list.length - 1; index >= 0; index -= 1) {
+      const turn = turns.list[index];
+      if (turn.kind === "user" && turn.message.content === flight.matchContent) return turn;
+    }
+    return null;
+  }, [flight, flightSessionMatches, turns.list]);
+  const flightTargetKey = flightTargetTurn?.key ?? null;
+  const flightTargetHidden = Boolean(flight && flightTargetKey && landedFlightId !== flight.id);
+  const handleFlightReveal = (done: SendFlight) => {
+    setLandedFlightId(done.id);
+    setLandedUserTurns((prev) => {
+      const contents = new Set(prev?.contents);
+      contents.add(done.matchContent);
+      return { sessionId: activeSessionId, contents };
+    });
+  };
+
   useEffect(() => {
     stickToBottom.current = true;
     const element = scrollRef.current;
@@ -1420,6 +1670,85 @@ export function MessageList({
     return () => window.cancelAnimationFrame(frame);
   }, [messageHighlight, loading, messages, scrollRef]);
 
+  useEffect(() => {
+    setLandedFlightId(null);
+    setLandedUserTurns(null);
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!flight) {
+      startedFlightRef.current = null;
+      setGhost((prev) => (prev ? null : prev));
+      return;
+    }
+    if (startedFlightRef.current === flight.id || !flightTargetKey) return;
+    setGhost((prev) => (prev && prev.flight.id !== flight.id ? null : prev));
+    let cancelled = false;
+    let frame = 0;
+    let tries = 0;
+    const measure = () => {
+      if (cancelled) return;
+      const container = scrollRef.current;
+      const turnEl = container?.querySelector<HTMLElement>(
+        `[data-turn-key="${CSS.escape(flightTargetKey)}"]`,
+      );
+      const bubble = turnEl?.querySelector<HTMLElement>("[data-user-bubble]");
+      const contentEl = turnEl?.querySelector<HTMLElement>("[data-user-bubble-content]");
+      if (!container || !bubble || !contentEl) {
+        if (tries < 12) {
+          tries += 1;
+          frame = window.requestAnimationFrame(measure);
+        } else {
+          flightDoneRef.current?.(flight.id);
+        }
+        return;
+      }
+      if (stickToBottom.current) container.scrollTop = container.scrollHeight;
+      const containerRect = container.getBoundingClientRect();
+      const bubbleRect = bubble.getBoundingClientRect();
+      const contentRect = contentEl.getBoundingClientRect();
+      const inView =
+        bubbleRect.bottom > containerRect.top + 4 && bubbleRect.top < containerRect.bottom - 4;
+      if (
+        !inView ||
+        bubbleRect.width <= 0 ||
+        bubbleRect.height <= 0 ||
+        contentRect.width <= 0 ||
+        contentRect.height <= 0
+      ) {
+        flightDoneRef.current?.(flight.id);
+        return;
+      }
+      const style = window.getComputedStyle(contentEl);
+      startedFlightRef.current = flight.id;
+      setGhost({
+        flight,
+        target: {
+          bubble: {
+            left: bubbleRect.left,
+            top: bubbleRect.top,
+            width: bubbleRect.width,
+            height: bubbleRect.height,
+          },
+          content: {
+            left: contentRect.left,
+            top: contentRect.top,
+            width: contentRect.width,
+            height: contentRect.height,
+          },
+          fontSize: Number.parseFloat(style.fontSize) || 14,
+          lineHeight: Number.parseFloat(style.lineHeight) || 23.8,
+          color: style.color || "currentColor",
+        },
+      });
+    };
+    frame = window.requestAnimationFrame(measure);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame);
+    };
+  }, [flight, flightTargetKey, scrollRef]);
+
   return (
     <div ref={fadeRef} className="relative flex min-h-0 flex-1 flex-col">
       <div
@@ -1441,6 +1770,14 @@ export function MessageList({
           <div className="mx-auto w-full max-w-[800px] space-y-7 px-7 pb-8 pt-7">
             {turns.list.map((turn, index) => {
               if (turn.kind === "user") {
+                const isTarget = flightTargetKey === turn.key;
+                const suppressEnter =
+                  isTarget ||
+                  (landedUserTurns !== null &&
+                    landedUserTurns.contents.has(turn.message.content) &&
+                    (landedUserTurns.sessionId === null ||
+                      activeSessionId === null ||
+                      landedUserTurns.sessionId === activeSessionId));
                 return (
                   <div key={turn.key} data-turn-key={turn.key}>
                     <UserMessage
@@ -1448,6 +1785,8 @@ export function MessageList({
                       highlight={messageHighlight}
                       hasLater={index < turns.list.length - 1}
                       busy={loading || Boolean(activeTask)}
+                      hidden={isTarget && flightTargetHidden}
+                      suppressEnter={suppressEnter}
                     />
                   </div>
                 );
@@ -1475,6 +1814,15 @@ export function MessageList({
       <div aria-hidden="true" className="scroll-fade-top scroll-fade-surface" />
       <div aria-hidden="true" className="scroll-fade-bottom scroll-fade-surface" />
       {showTurnRail && <TurnRail marks={turnMarks} onJump={jumpToTurn} />}
+      {flight && ghost && (
+        <FlightGhost
+          key={ghost.flight.id}
+          flight={ghost.flight}
+          target={ghost.target}
+          onReveal={() => handleFlightReveal(ghost.flight)}
+          onDone={() => flightDoneRef.current?.(ghost.flight.id)}
+        />
+      )}
     </div>
   );
 }

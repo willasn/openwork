@@ -26,7 +26,7 @@ import { Modal } from "./Modal";
 
 const MAX_TABLE_ROWS = 500;
 
-function artifactIcon(name: string) {
+export function artifactIcon(name: string) {
   const ext = fileExtension(name);
   if (["xlsx", "xls", "xlsm", "ods", "csv", "tsv"].includes(ext)) return FileSpreadsheet;
   if (["pptx", "ppt"].includes(ext)) return Presentation;

@@ -39,7 +39,7 @@ export function formatRelativeTime(iso: string): string {
 export function formatFullDateTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
-  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 export function formatDateTime(iso: string): string {
@@ -74,6 +74,16 @@ export function formatRunDuration(ms: number): string {
   return rest > 0 ? `${minutes} 分 ${rest} 秒` : `${minutes} 分钟`;
 }
 
+export function formatRunClock(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  return hours > 0
+    ? `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`
+    : `${pad(minutes)}:${pad(seconds)}`;
+}
+
 export function formatTokenCount(count: number | null | undefined): string {
   if (!count || count <= 0) return "0";
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
@@ -105,6 +115,16 @@ export function fileExtension(name: string): string {
   const index = name.lastIndexOf(".");
   if (index <= 0 || index === name.length - 1) return "";
   return name.slice(index + 1).toLowerCase();
+}
+
+const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico"]);
+
+export function isImageMime(mime: string | null | undefined): boolean {
+  return (mime ?? "").trim().toLowerCase().startsWith("image/");
+}
+
+export function isImageFileName(name: string): boolean {
+  return IMAGE_EXTENSIONS.has(fileExtension(name));
 }
 
 export function baseName(path: string): string {

@@ -184,6 +184,15 @@ fn normalize_workspace_folders(raw_folders: &[String]) -> AppResult<Vec<String>>
     Ok(folders)
 }
 
+fn workspace_session_limit(db: &Db) -> u32 {
+    db.get_setting(KEY_WORKSPACE_SESSION_LIMIT)
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|limit| (1..=MAX_WORKSPACE_SESSION_LIMIT).contains(limit))
+        .unwrap_or(DEFAULT_WORKSPACE_SESSION_LIMIT)
+}
+
 fn public_settings(db: &Db, config: &ConfigStore) -> AppResult<PublicSettings> {
     let active_pair = config.active_model_provider()?;
     let active = agent::provider_config(config, db).ok();
@@ -208,6 +217,7 @@ fn public_settings(db: &Db, config: &ConfigStore) -> AppResult<PublicSettings> {
     let configured = active.is_some();
     let image_pair = config.active_media_model(MODEL_KIND_IMAGE).ok().flatten();
     let video_pair = config.active_media_model(MODEL_KIND_VIDEO).ok().flatten();
+    let title_pair = config.title_model_provider()?;
     Ok(PublicSettings {
         base_url,
         model,
@@ -226,11 +236,14 @@ fn public_settings(db: &Db, config: &ConfigStore) -> AppResult<PublicSettings> {
         web_search_provider: websearch::selected_provider(db).id.to_string(),
         web_search_api_key_hints: websearch::api_key_hints(db),
         computer_control_enabled: computer::enabled(db),
+        workspace_session_limit: workspace_session_limit(db),
         configured,
         active_image_provider_id: image_pair.as_ref().map(|(provider, _)| provider.id.clone()),
         active_image_model_id: image_pair.map(|(_, model_id)| model_id),
         active_video_provider_id: video_pair.as_ref().map(|(provider, _)| provider.id.clone()),
         active_video_model_id: video_pair.map(|(_, model_id)| model_id),
+        title_provider_id: title_pair.as_ref().map(|(provider, _)| provider.id.clone()),
+        title_model_id: title_pair.map(|(_, model_id)| model_id),
     })
 }
 
@@ -243,18 +256,22 @@ fn title_from_content(content: &str, max_chars: usize) -> String {
     }
 }
 
+async fn load_skill_registry_for_roots(state: &AppState, roots: &[WorkspaceRoot]) -> SkillRegistry {
+    let catalogs = skills::load_catalogs(&state.skills_root, roots);
+    let mut registry = SkillRegistry::new(catalogs, &state.config);
+    for (server_id, name, peer) in state.mcp_servers.connected_peers().await {
+        registry.add_external_peer(&server_id, &name, peer).await;
+    }
+    registry
+}
+
 async fn load_skill_registry(state: &AppState) -> SkillRegistry {
     let roots = state
         .workspace
         .read()
         .map(|guard| guard.clone())
         .unwrap_or_default();
-    let catalogs = skills::load_catalogs(&state.skills_root, &roots);
-    let mut registry = SkillRegistry::new(catalogs, &state.config);
-    for (server_id, name, peer) in state.mcp_servers.connected_peers().await {
-        registry.add_external_peer(&server_id, &name, peer).await;
-    }
-    registry
+    load_skill_registry_for_roots(state, &roots).await
 }
 
 #[tauri::command]
@@ -765,7 +782,18 @@ pub async fn test_mcp_server(input: McpServerInput) -> AppResult<Vec<ToolInfo>> 
 }
 
 #[tauri::command]
-pub async fn list_skills(state: State<'_, AppState>) -> AppResult<Vec<SkillInfo>> {
+pub async fn list_skills(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+) -> AppResult<Vec<SkillInfo>> {
+    if let Some(id) = workspace_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        let workspace = state
+            .db
+            .get_workspace(id)?
+            .ok_or_else(|| AppError::msg("工作区不存在"))?;
+        let roots = build_workspace_roots(&workspace.folders);
+        return Ok(load_skill_registry_for_roots(&state, &roots).await.infos());
+    }
     Ok(load_skill_registry(&state).await.infos())
 }
 
@@ -1685,6 +1713,74 @@ pub async fn compress_session(
     Ok(updated)
 }
 
+fn spawn_title_generation(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: &str,
+    title_source: &str,
+    placeholder_title: &str,
+) {
+    let app = app.clone();
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    let title_source = title_source.to_string();
+    let placeholder_title = placeholder_title.to_string();
+    tauri::async_runtime::spawn(async move {
+        let Ok(Some(session)) = state.db.get_session(&session_id) else {
+            return;
+        };
+        let bot = match session.bot_id.as_deref() {
+            Some(bot_id) => state.db.get_bot(bot_id).ok().flatten(),
+            None => None,
+        };
+        let mut provider = match agent::title_provider_config(
+            &state.config,
+            &state.db,
+            &session,
+            bot.as_ref(),
+        ) {
+            Ok(provider) => provider,
+            Err(error) => {
+                eprintln!("[openwork] title model unavailable for session {session_id}: {error}");
+                return;
+            }
+        };
+        provider.session_id = session_id.clone();
+        let client = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                eprintln!("[openwork] title client error for session {session_id}: {error}");
+                return;
+            }
+        };
+        let title = match agent::generate_session_title(&client, &provider, &title_source).await {
+            Ok(title) => title,
+            Err(error) => {
+                eprintln!("[openwork] title generation failed for session {session_id}: {error}");
+                return;
+            }
+        };
+        let Ok(Some(current)) = state.db.get_session(&session_id) else {
+            return;
+        };
+        if current.title != placeholder_title {
+            return;
+        }
+        if let Ok(updated) = state.db.rename_session(&session_id, &title) {
+            emit_event(
+                &app,
+                AgentEvent::SessionUpdated {
+                    session: updated,
+                },
+            );
+        }
+    });
+}
+
 /// Persists the user message and creates a task for the session, emitting UI events.
 /// Callers are responsible for spawning `agent::run_task`.
 pub(crate) fn prepare_session_run(
@@ -1738,7 +1834,8 @@ pub(crate) fn prepare_session_run(
         &title_from_content(&title_source, 48),
         user_message.seq,
     )?;
-    let session = if existing.title.trim().is_empty() || existing.title == "新对话" {
+    let untitled = existing.title.trim().is_empty() || existing.title == "新对话";
+    let session = if untitled {
         let title = title_from_content(&title_source, 40);
         state.db.rename_session(session_id, &title)?
     } else {
@@ -1762,6 +1859,9 @@ pub(crate) fn prepare_session_run(
         },
     );
     emit_event(app, AgentEvent::TaskUpdated { task: task.clone() });
+    if untitled {
+        spawn_title_generation(app, state, session_id, &title_source, &session.title);
+    }
 
     Ok(SendMessageResult {
         session,
@@ -1817,6 +1917,37 @@ pub fn save_chat_attachment(
 #[tauri::command]
 pub fn preview_attachment(path: String) -> AppResult<Option<String>> {
     crate::attachments::preview_data_url(&path)
+}
+
+fn resolve_attachment_path(state: &AppState, raw: &str) -> Option<PathBuf> {
+    let canonical = PathBuf::from(raw.trim()).canonicalize().ok()?;
+    if !canonical.is_file() {
+        return None;
+    }
+    if let Ok(root) = state.attachments_root.canonicalize()
+        && canonical.starts_with(&root)
+    {
+        return Some(canonical);
+    }
+    let components: Vec<&std::ffi::OsStr> = canonical
+        .components()
+        .map(std::path::Component::as_os_str)
+        .collect();
+    let len = components.len();
+    if len >= 3
+        && components[len - 3] == std::ffi::OsStr::new(".openwork")
+        && components[len - 2] == std::ffi::OsStr::new("attachments")
+    {
+        return Some(canonical);
+    }
+    None
+}
+
+#[tauri::command]
+pub fn open_attachment(state: State<'_, AppState>, path: String) -> AppResult<()> {
+    let target = resolve_attachment_path(&state, &path)
+        .ok_or_else(|| AppError::msg("附件不存在或已被移动"))?;
+    open_with_system(&target, false)
 }
 
 #[tauri::command]
@@ -2640,6 +2771,33 @@ pub fn set_active_model(
 }
 
 #[tauri::command]
+pub fn set_title_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+) -> AppResult<PublicSettings> {
+    let provider_id = provider_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let model_id = model_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    match (provider_id.as_deref(), model_id.as_deref()) {
+        (Some(provider_id), Some(model_id)) => {
+            state
+                .config
+                .set_title_model(Some(provider_id), Some(model_id))?
+        }
+        (None, None) => state.config.set_title_model(None, None)?,
+        _ => return Err(AppError::msg("标题模型配置不完整")),
+    }
+    state.config.reconcile_active_model()?;
+    schedule_git_auto_sync(&app, state.inner());
+    public_settings(&state.db, &state.config)
+}
+
+#[tauri::command]
 pub fn set_active_media_model(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3054,6 +3212,16 @@ pub fn save_settings(
             crate::models::KEY_COMPUTER_CONTROL_ENABLED,
             if enabled { "true" } else { "false" },
         )?;
+    }
+    if let Some(limit) = input.workspace_session_limit {
+        if !(1..=MAX_WORKSPACE_SESSION_LIMIT).contains(&limit) {
+            return Err(AppError::msg(format!(
+                "会话显示条数需在 1 到 {MAX_WORKSPACE_SESSION_LIMIT} 之间"
+            )));
+        }
+        state
+            .db
+            .set_setting(KEY_WORKSPACE_SESSION_LIMIT, &limit.to_string())?;
     }
     if let Some(id) = input.web_search_provider.as_deref() {
         let spec = websearch::provider(id).ok_or_else(|| AppError::msg("未知的搜索提供商"))?;
@@ -3988,11 +4156,24 @@ fn open_in_terminal(dir: &Path) -> AppResult<()> {
 }
 
 #[tauri::command]
+pub fn open_workspace_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<()> {
+    let workspace = state
+        .db
+        .get_workspace(&workspace_id)?
+        .ok_or_else(|| AppError::msg("工作区不存在"))?;
+    crate::open_workspace_window(&app, &workspace)
+}
+
+#[tauri::command]
 pub fn set_window_theme(app: AppHandle, theme: String) -> AppResult<()> {
-    let Some(window) = app.get_webview_window("main") else {
-        return Ok(());
-    };
-    crate::apply_window_theme(&window, theme == "dark");
+    let dark = theme == "dark";
+    for window in app.webview_windows().values() {
+        crate::apply_window_theme(window, dark);
+    }
     Ok(())
 }
 

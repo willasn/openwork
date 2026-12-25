@@ -12,7 +12,7 @@ import {
 import { cn, errorMessage } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 
-export function ExportMenu() {
+export function ExportMenu({ dense = false }: { dense?: boolean } = {}) {
   const activeSessionId = useAppStore((state) => state.activeSessionId);
   const sessions = useAppStore((state) => state.sessions);
   const messages = useAppStore((state) => state.messages);
@@ -100,8 +100,15 @@ export function ExportMenu() {
         disabled={busy}
         onClick={() => setOpen((value) => !value)}
         className={cn(
-          "flex size-8 items-center justify-center rounded-lg transition",
-          open ? "bg-canvas text-ink" : "text-muted hover:bg-canvas hover:text-ink",
+          "flex shrink-0 items-center justify-center transition",
+          dense ? "size-7 rounded-[7px]" : "size-8 rounded-lg",
+          open
+            ? dense
+              ? "bg-rail-strong text-ink"
+              : "bg-canvas text-ink"
+            : dense
+              ? "text-muted hover:bg-rail-strong hover:text-ink"
+              : "text-muted hover:bg-canvas hover:text-ink",
         )}
       >
         <Download className="size-4" strokeWidth={1.8} />

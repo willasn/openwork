@@ -333,6 +333,16 @@ fn merge_models(
             local.active_video_model_id.as_deref(),
             remote.active_video_model_id.as_deref(),
         ),
+        title_provider_id: merge_pref(
+            base.title_provider_id.as_deref(),
+            local.title_provider_id.as_deref(),
+            remote.title_provider_id.as_deref(),
+        ),
+        title_model_id: merge_pref(
+            base.title_model_id.as_deref(),
+            local.title_model_id.as_deref(),
+            remote.title_model_id.as_deref(),
+        ),
         providers,
         media_providers,
     };
@@ -561,6 +571,8 @@ mod tests {
             active_image_model_id: None,
             active_video_provider_id: None,
             active_video_model_id: None,
+            title_provider_id: None,
+            title_model_id: None,
             providers,
             media_providers: Vec::new(),
         })

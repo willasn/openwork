@@ -1,20 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pencil } from "lucide-react";
 import { api } from "../lib/api";
-import type { MessageAttachment, PendingAttachment, Session } from "../lib/types";
+import type { MessageAttachment, PendingAttachment } from "../lib/types";
 import {
   appendMessageMode,
   splitMessageMode,
   type MessageMode,
 } from "../lib/messageMode";
 import { contextWindowTokens, modelDisplayName, resolveModelConfig } from "../lib/modelConfig";
-import { cn, errorMessage, estimateTextTokens, isTaskActive } from "../lib/utils";
+import { captureSendFlight, type SendFlight } from "../lib/sendFlight";
+import { errorMessage, estimateTextTokens, isImageFileName, isImageMime, isTaskActive } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { Composer } from "./Composer";
-import { ExportMenu } from "./ExportMenu";
 import { MessageList } from "./Messages";
 import { TodoList } from "./TodoList";
-import { PanelIcon } from "./PanelIcon";
+import { TitleEditor } from "./TitleEditor";
+import { HAS_CUSTOM_TITLEBAR } from "./TitleBar";
+import { TopBarActions } from "./TopBarActions";
 import { WorkspaceIcon } from "./WorkspaceIcon";
 import { WorkspaceOpenMenu } from "./WorkspaceOpenMenu";
 
@@ -35,93 +36,20 @@ function readFileBase64(file: File): Promise<string> {
   });
 }
 
-function TitleEditor({ session }: { session: Session | null }) {
-  const renameSession = useAppStore((state) => state.renameSession);
-  const [editing, setEditing] = useState(false);
-  const [value, setValue] = useState("");
-
-  useEffect(() => {
-    setEditing(false);
-    setValue(session?.title ?? "");
-  }, [session?.id, session?.title]);
-
-  if (!session) {
-    return <span className="truncate text-[14px] font-semibold text-ink">新任务</span>;
-  }
-
-  const commit = () => {
-    if (!editing) return;
-    setEditing(false);
-    const next = value.trim();
-    if (next && next !== session.title) {
-      void renameSession(session.id, next);
-    } else {
-      setValue(session.title);
-    }
-  };
-
-  if (editing) {
-    return (
-      <input
-        autoFocus
-        value={value}
-        maxLength={80}
-        aria-label="任务标题"
-        onChange={(event) => setValue(event.target.value)}
-        onBlur={commit}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") {
-            event.preventDefault();
-            event.currentTarget.blur();
-          } else if (event.key === "Escape") {
-            setValue(session.title);
-            setEditing(false);
-          }
-        }}
-        className="w-full max-w-[380px] rounded-lg border border-brand/35 bg-surface px-2 py-1 text-[14px] font-semibold text-ink outline-none ring-4 ring-brand/8"
-      />
-    );
-  }
-
-  return (
-    <button
-      type="button"
-      title="点击重命名"
-      onClick={() => {
-        setValue(session.title);
-        setEditing(true);
-      }}
-      className="group -ml-1.5 flex min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left transition hover:bg-surface"
-    >
-      <span className="truncate text-[14px] font-semibold text-ink">
-        {session.title || "新对话"}
-      </span>
-      <Pencil
-        className="size-3 shrink-0 text-faint opacity-0 transition group-hover:opacity-100"
-        strokeWidth={1.8}
-      />
-    </button>
-  );
-}
-
 export function ChatView() {
   const bootstrap = useAppStore((state) => state.bootstrap);
   const modelProviders = useAppStore((state) => state.modelProviders);
   const sessions = useAppStore((state) => state.sessions);
   const activeSessionId = useAppStore((state) => state.activeSessionId);
+  const windowWorkspaceId = useAppStore((state) => state.windowWorkspaceId);
   const draftWorkspaceId = useAppStore((state) => state.draftWorkspaceId);
   const setDraftWorkspace = useAppStore((state) => state.setDraftWorkspace);
   const messages = useAppStore((state) => state.messages);
   const tasks = useAppStore((state) => state.tasks);
   const streamingMap = useAppStore((state) => state.streaming);
-  const approvals = useAppStore((state) => state.approvals);
   const loadingSession = useAppStore((state) => state.loadingSession);
   const sending = useAppStore((state) => state.sending);
   const compressingContext = useAppStore((state) => state.compressingContext);
-  const rightPanelOpen = useAppStore((state) => state.rightPanelOpen);
-  const setRightPanelOpen = useAppStore((state) => state.setRightPanelOpen);
-  const bottomTerminalOpen = useAppStore((state) => state.bottomTerminalOpen);
-  const toggleBottomTerminal = useAppStore((state) => state.toggleBottomTerminal);
   const sendMessage = useAppStore((state) => state.sendMessage);
   const stopRun = useAppStore((state) => state.stopRun);
   const compressContext = useAppStore((state) => state.compressContext);
@@ -145,7 +73,12 @@ export function ChatView() {
   const [attaching, setAttaching] = useState(false);
   const [fileDragActive, setFileDragActive] = useState(false);
   const [composerHeight, setComposerHeight] = useState(140);
+  const [sendFlight, setSendFlight] = useState<SendFlight | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    setSendFlight((prev) => (prev && prev.sessionId === null ? prev : null));
+  }, [activeSessionId]);
 
   useEffect(() => {
     if (!messageHighlight) return;
@@ -210,6 +143,7 @@ export function ChatView() {
     activeProvider?.modelConfigs?.[activeModelId],
     activeProvider?.baseUrl,
   );
+  const visionEnabled = activeModelConfig.capabilities.includes("vision");
   const contextWindowLabel = activeModelConfig.defaultContextWindow;
   const contextLimitTokens = contextWindowTokens(contextWindowLabel);
   const contextCutoffSeq = activeSession?.contextCutoffSeq ?? 0;
@@ -334,13 +268,22 @@ export function ChatView() {
   };
 
   const handleAttachPaths = async (paths: string[]) => {
+    let usable = paths;
+    if (!visionEnabled) {
+      const images = paths.filter((path) => isImageFileName(path));
+      usable = paths.filter((path) => !isImageFileName(path));
+      if (images.length > 0) {
+        showToast("当前模型未开启视觉，无法添加图片；可在模型设置中开启“视觉”", "info");
+      }
+      if (usable.length === 0) return;
+    }
     const room = MAX_ATTACHMENTS - attachments.length;
     if (room <= 0) {
       showToast(`单条消息最多 ${MAX_ATTACHMENTS} 个附件`, "info");
       return;
     }
-    const accepted = paths.slice(0, room);
-    if (paths.length > room) showToast(`单条消息最多 ${MAX_ATTACHMENTS} 个附件`, "info");
+    const accepted = usable.slice(0, room);
+    if (usable.length > room) showToast(`单条消息最多 ${MAX_ATTACHMENTS} 个附件`, "info");
     setAttaching(true);
     try {
       const saved = await api.importChatAttachments(contextWorkspaceId, accepted, activeSessionId);
@@ -391,6 +334,10 @@ export function ChatView() {
     const content = input.trim();
     const ready = attachments.map(({ mime, path }) => ({ mime, path }));
     if ((!content && ready.length === 0) || sending || attaching) return;
+    if (!visionEnabled && ready.some((item) => isImageMime(item.mime))) {
+      showToast("当前模型未开启视觉，无法发送图片；请移除图片或切换支持视觉的模型", "info");
+      return;
+    }
     if (!configured) {
       openModelSettings();
       showToast("请先在设置中添加并启用一个模型", "info");
@@ -404,10 +351,24 @@ export function ChatView() {
       setAttachments([]);
       return;
     }
+    const flight = content
+      ? captureSendFlight(textareaRef.current, {
+          sessionId: activeSessionId,
+          matchContent: payload,
+          content,
+          mode: composerMode,
+          radius: showEmpty ? 24 : 16,
+        })
+      : null;
     setInput("");
     setComposerMode(null);
     setAttachments([]);
+    setSendFlight(flight);
     void sendMessage(payload, undefined, ready);
+  };
+
+  const handleFlightDone = (id: number) => {
+    setSendFlight((prev) => (prev && prev.id === id ? null : prev));
   };
 
   const queued = activeSessionId ? (queuedBySession[activeSessionId] ?? []) : [];
@@ -441,16 +402,18 @@ export function ChatView() {
   };
   const visibleFileChanges = activeSessionId ? fileChanges : [];
 
-  const pendingApprovals = approvals.length;
-
   return (
     <section className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[16px] bg-surface ring-1 ring-line/70">
       {showEmpty && (
         <>
-          <div data-tauri-drag-region="deep" className="absolute inset-x-0 top-0 z-[2] h-10" />
-          <div className="absolute right-5 top-0 z-[3] flex h-10 items-center gap-1.5">
-            <WorkspaceOpenMenu workspace={contextWorkspace} />
-          </div>
+          {!HAS_CUSTOM_TITLEBAR && (
+            <>
+              <div data-tauri-drag-region="deep" className="absolute inset-x-0 top-0 z-[2] h-10" />
+              <div className="absolute right-5 top-0 z-[3] flex h-10 items-center gap-1.5">
+                <WorkspaceOpenMenu workspace={contextWorkspace} />
+              </div>
+            </>
+          )}
           <div className="empty-grid pointer-events-none absolute inset-0" />
           <div className="pointer-events-none absolute left-1/2 top-[38%] h-[380px] w-[620px] max-w-full -translate-x-1/2 -translate-y-1/2 bg-[radial-gradient(closest-side,rgba(63,109,246,0.12),transparent_72%)]" />
           <div className="pointer-events-none absolute left-[64%] top-[26%] h-[280px] w-[360px] -translate-x-1/2 -translate-y-1/2 bg-[radial-gradient(closest-side,rgba(56,189,248,0.10),transparent_100%)]" />
@@ -482,7 +445,7 @@ export function ChatView() {
                 bot={activeBot}
                 workspace={contextWorkspace}
                 workspaces={workspaces}
-                workspaceSelectable={isDraft}
+                workspaceSelectable={isDraft && !windowWorkspaceId}
                 onSelectWorkspace={setDraftWorkspace}
                 onCreateWorkspace={openWorkspaceDialog}
                 approvalMode={bootstrap?.settings.approvalMode ?? "ask"}
@@ -503,6 +466,7 @@ export function ChatView() {
                 attachments={attachments}
                 attaching={attaching}
                 draggingFiles={fileDragActive}
+                visionEnabled={visionEnabled}
                 onAttachFiles={(files) => void handleAttachFiles(files)}
                 onRemoveAttachment={handleRemoveAttachment}
               />
@@ -510,7 +474,7 @@ export function ChatView() {
           </div>
         </>
       )}
-      {!showEmpty && (
+      {!showEmpty && !HAS_CUSTOM_TITLEBAR && (
       <header
         data-tauri-drag-region="deep"
         className="relative z-20 flex h-10 shrink-0 items-center justify-between gap-4 px-5"
@@ -535,44 +499,7 @@ export function ChatView() {
           )}
           <TitleEditor session={activeSession} />
         </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          <WorkspaceOpenMenu workspace={contextWorkspace} />
-          <ExportMenu />
-          <button
-            type="button"
-            onClick={toggleBottomTerminal}
-            aria-label={bottomTerminalOpen ? "收起底部终端" : "打开底部终端"}
-            title={bottomTerminalOpen ? "收起底部终端" : "打开底部终端"}
-            className={cn(
-              "flex size-8 items-center justify-center rounded-lg transition",
-              bottomTerminalOpen
-                ? "bg-surface text-ink shadow-[0_1px_2px_rgba(15,23,42,0.06)] ring-1 ring-line"
-                : "text-muted hover:bg-surface hover:text-ink",
-            )}
-          >
-            <PanelIcon side="bottom" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setRightPanelOpen(!rightPanelOpen)}
-            aria-label={rightPanelOpen ? "收起右侧栏" : "打开右侧栏"}
-            title={rightPanelOpen ? "收起右侧栏" : "打开右侧栏"}
-            className={cn(
-              "relative flex size-8 items-center justify-center rounded-lg transition",
-              rightPanelOpen
-                ? "bg-surface text-ink shadow-[0_1px_2px_rgba(15,23,42,0.06)] ring-1 ring-line"
-                : "text-muted hover:bg-surface hover:text-ink",
-            )}
-          >
-            <PanelIcon side="right" />
-            {pendingApprovals > 0 && (
-              <span className="absolute -right-0.5 -top-0.5 flex min-w-4 items-center justify-center rounded-full bg-amber px-1 py-px text-[9.5px] font-semibold leading-3.5 text-canvas">
-                {pendingApprovals}
-              </span>
-            )}
-          </button>
-        </div>
+        <TopBarActions />
       </header>
       )}
 
@@ -593,6 +520,8 @@ export function ChatView() {
           }
           latestTask={latestTask}
           loading={loadingSession}
+          flight={sendFlight}
+          onFlightDone={handleFlightDone}
         />
       )}
 
@@ -614,7 +543,7 @@ export function ChatView() {
           bot={activeBot}
           workspace={contextWorkspace}
           workspaces={workspaces}
-          workspaceSelectable={isDraft}
+          workspaceSelectable={isDraft && !windowWorkspaceId}
           onSelectWorkspace={setDraftWorkspace}
           onCreateWorkspace={openWorkspaceDialog}
           approvalMode={bootstrap?.settings.approvalMode ?? "ask"}
@@ -635,6 +564,7 @@ export function ChatView() {
           attachments={attachments}
           attaching={attaching}
           draggingFiles={fileDragActive}
+          visionEnabled={visionEnabled}
           onAttachFiles={(files) => void handleAttachFiles(files)}
           onRemoveAttachment={handleRemoveAttachment}
         />

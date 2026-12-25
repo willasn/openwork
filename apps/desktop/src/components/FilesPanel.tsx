@@ -34,6 +34,7 @@ import { cn, errorMessage, fileExtension, formatBytes } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { FileOpenMenu, type FileOpenMode } from "./FileOpenMenu";
 import { Modal } from "./Modal";
+import { WorkspaceMenu } from "./WorkspaceMenu";
 
 const CodeEditor = lazy(() =>
   import("./CodeEditor").then((module) => ({ default: module.CodeEditor })),
@@ -363,6 +364,9 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
   const closeTab = useAppStore((state) => state.closeRightPanelTab);
   const bootstrap = useAppStore((state) => state.bootstrap);
   const openWorkspaceDialog = useAppStore((state) => state.openWorkspaceDialog);
+  const draftWorkspaceId = useAppStore((state) => state.draftWorkspaceId);
+  const setDraftWorkspace = useAppStore((state) => state.setDraftWorkspace);
+  const windowWorkspaceId = useAppStore((state) => state.windowWorkspaceId);
   const insertComposer = useAppStore((state) => state.insertComposer);
   const showToast = useAppStore((state) => state.showToast);
   const workspaceRevision = useAppStore((state) => state.workspaceRevision);
@@ -373,12 +377,16 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     (state) => state.sessions.find((session) => session.id === state.activeSessionId) ?? null,
   );
   const worktreeBranch = activeSession?.worktreeBranch ?? null;
+  const workspaces = bootstrap?.workspaces ?? [];
+  const contextWorkspaceId =
+    activeSessionId === null ? draftWorkspaceId : (activeSession?.workspaceId ?? null);
   const activeWorkspace =
-    bootstrap?.workspaces.find((item) => item.id === bootstrap.activeWorkspaceId) ?? null;
+    workspaces.find((item) => item.id === contextWorkspaceId) ?? null;
   const workspace = activeWorkspace?.folders.join(" · ") ?? "";
   const rootName = activeWorkspace?.name || "工作区";
   const multiFolder = (activeWorkspace?.folders.length ?? 0) > 1;
   const workspaceKey = `${activeWorkspace?.id ?? ""}:${activeSessionId ?? ""}:${worktreeBranch ?? ""}`;
+  const hasWorkspace = activeWorkspace !== null;
 
   const [dirs, setDirs] = useState<Record<string, WorkspaceEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -557,8 +565,8 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
     setSearchQuery("");
     setSearchResults([]);
     setSearchError(null);
-    if (workspaceKey) void loadDir("");
-  }, [workspaceKey, loadDir]);
+    if (hasWorkspace) void loadDir("");
+  }, [workspaceKey, loadDir, hasWorkspace]);
 
   const refreshTree = useCallback(async () => {
     const paths = ["", ...Array.from(expanded)];
@@ -889,19 +897,38 @@ export function FilesPanel({ active, ref }: { active: boolean; ref: Ref<FilesPan
   }, [active, dirty, handleSave]);
 
   if (!activeWorkspace) {
+    if (workspaces.length === 0) {
+      return (
+        <div className="flex h-full flex-col items-center justify-center gap-3 px-8 text-center">
+          <span className="flex size-11 items-center justify-center rounded-2xl border border-line bg-surface text-muted">
+            <FolderOpen className="size-5" strokeWidth={1.6} />
+          </span>
+          <div className="text-[12.5px] font-semibold text-ink-soft">还没有工作区</div>
+          <button
+            type="button"
+            onClick={openWorkspaceDialog}
+            className="rounded-xl border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
+          >
+            新建工作区
+          </button>
+        </div>
+      );
+    }
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 px-8 text-center">
         <span className="flex size-11 items-center justify-center rounded-2xl border border-line bg-surface text-muted">
           <FolderOpen className="size-5" strokeWidth={1.6} />
         </span>
-        <div className="text-[12.5px] font-semibold text-ink-soft">还没有工作区</div>
-        <button
-          type="button"
-          onClick={openWorkspaceDialog}
-          className="rounded-xl border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-ink-soft transition hover:bg-canvas"
-        >
-          新建工作区
-        </button>
+        <div className="text-[12.5px] font-semibold text-ink-soft">未选择工作区</div>
+        {activeSessionId === null && !windowWorkspaceId && (
+          <WorkspaceMenu
+            workspace={null}
+            workspaces={workspaces}
+            selectable
+            onSelect={setDraftWorkspace}
+            onCreate={openWorkspaceDialog}
+          />
+        )}
       </div>
     );
   }

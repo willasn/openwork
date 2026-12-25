@@ -34,8 +34,13 @@ export function RightSidebar({
   const openTool = useAppStore((state) => state.openRightPanel);
   const closeTool = useAppStore((state) => state.closeRightPanelTab);
   const setOpen = useAppStore((state) => state.setRightPanelOpen);
-  const workspaceId = useAppStore((state) => state.bootstrap?.activeWorkspaceId ?? null);
   const activeSessionId = useAppStore((state) => state.activeSessionId);
+  const activeSessionWorkspaceId = useAppStore(
+    (state) =>
+      state.sessions.find((session) => session.id === state.activeSessionId)?.workspaceId ?? null,
+  );
+  const draftWorkspaceId = useAppStore((state) => state.draftWorkspaceId);
+  const workspaceId = activeSessionId === null ? draftWorkspaceId : activeSessionWorkspaceId;
   const files = useRef<FilesPanelHandle>(null);
   const menu = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);

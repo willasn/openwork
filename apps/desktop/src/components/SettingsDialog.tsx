@@ -7,12 +7,14 @@ import {
   Copy,
   Cpu,
   FileJson,
+  FolderKanban,
   FolderOpen,
   GitBranch,
   Globe,
   History,
   Image as ImageIcon,
   Loader2,
+  Minus,
   Monitor,
   Moon,
   MousePointer2,
@@ -93,7 +95,8 @@ const SECTION_GROUPS = [
       {
         id: "general",
         label: "常规",
-        keywords: "general 主题 外观 浅色 深色 暗色 亮色 夜间 跟随系统 theme dark light appearance 本地历史缓存 清理历史 history cache 会话 消息 删除",
+        keywords:
+          "general 主题 外观 浅色 深色 暗色 亮色 夜间 跟随系统 theme dark light appearance 工作区 项目 会话 显示条数 侧边栏 展开 折叠 session limit sidebar 本地历史缓存 清理历史 history cache 会话 消息 删除",
         icon: Settings,
       },
     ],
@@ -101,7 +104,7 @@ const SECTION_GROUPS = [
   {
     title: "智能体",
     items: [
-      { id: "model", label: "模型", keywords: "模型服务 模型参数 接口 base url api key 上下文窗口 思考强度", icon: Cpu },
+      { id: "model", label: "模型", keywords: "模型服务 模型参数 接口 base url api key 上下文窗口 思考强度 会话标题 标题模型", icon: Cpu },
       {
         id: "media",
         label: "图视频生成",
@@ -368,6 +371,7 @@ export function SettingsDialog() {
   const saveModelProvider = useAppStore((state) => state.saveModelProvider);
   const deleteMediaProvider = useAppStore((state) => state.deleteMediaProvider);
   const setActiveMediaModel = useAppStore((state) => state.setActiveMediaModel);
+  const setTitleModel = useAppStore((state) => state.setTitleModel);
   const closeSettings = useAppStore((state) => state.closeSettings);
   const clearHistory = useAppStore((state) => state.clearHistory);
   const saveSettings = useAppStore((state) => state.saveSettings);
@@ -395,11 +399,28 @@ export function SettingsDialog() {
     settings?.activeVideoProviderId && settings?.activeVideoModelId
       ? `${settings.activeVideoProviderId}:${settings.activeVideoModelId}`
       : "";
+  const titleModelEntries = modelProviders.flatMap((provider) =>
+    provider.modelIds
+      .filter(
+        (modelId) =>
+          resolveModelConfig(provider.modelConfigs[modelId], provider.baseUrl).kind === "chat",
+      )
+      .map((modelId) => ({
+        key: `${provider.id}:${modelId}`,
+        label: modelDisplayName(provider, modelId),
+      })),
+  );
+  const activeTitleKey =
+    settings?.titleProviderId && settings?.titleModelId
+      ? `${settings.titleProviderId}:${settings.titleModelId}`
+      : "";
 
   const [webSearchEnabled, setWebSearchEnabled] = useState(settings?.webSearchEnabled ?? false);
   const [computerControlEnabled, setComputerControlEnabled] = useState(
     settings?.computerControlEnabled ?? false,
   );
+  const [sessionLimit, setSessionLimit] = useState(settings?.workspaceSessionLimit ?? 2);
+  const [sessionLimitSaving, setSessionLimitSaving] = useState(false);
   const [webSearchProvider, setWebSearchProvider] = useState<WebSearchProviderId>(
     settings?.webSearchProvider ?? "exa",
   );
@@ -578,7 +599,7 @@ export function SettingsDialog() {
       });
     setSkillsLoading(true);
     api
-      .listSkills()
+      .listSkills(useAppStore.getState().bootstrap?.activeWorkspaceId ?? null)
       .then((list) => {
         if (!cancelled) setSkills(list);
       })
@@ -783,7 +804,7 @@ export function SettingsDialog() {
   const refreshSkills = async () => {
     setSkillsLoading(true);
     try {
-      setSkills(await api.listSkills());
+      setSkills(await api.listSkills(useAppStore.getState().bootstrap?.activeWorkspaceId ?? null));
     } catch (caught) {
       showToast(errorMessage(caught), "error");
     } finally {
@@ -1076,6 +1097,22 @@ export function SettingsDialog() {
     }
   };
 
+  const changeSessionLimit = async (next: number) => {
+    const clamped = Math.max(1, Math.min(50, next));
+    if (clamped === sessionLimit || sessionLimitSaving) return;
+    const previous = sessionLimit;
+    setSessionLimit(clamped);
+    setSessionLimitSaving(true);
+    try {
+      await saveSettings({ workspaceSessionLimit: clamped });
+    } catch (caught) {
+      setSessionLimit(previous);
+      showToast(errorMessage(caught), "error");
+    } finally {
+      setSessionLimitSaving(false);
+    }
+  };
+
   const providerMeta = webSearchProviderMeta(webSearchProvider);
   const providerKeyHint = settings?.webSearchApiKeyHints?.[webSearchProvider] ?? null;
 
@@ -1359,6 +1396,37 @@ export function SettingsDialog() {
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+
+                  {titleModelEntries.length > 0 && (
+                    <div className="mt-2.5 flex items-center justify-between gap-4 overflow-hidden rounded-2xl border border-line bg-surface px-4 py-3">
+                      <div className="text-[12.5px] font-medium text-ink">会话标题模型</div>
+                      <select
+                        aria-label="会话标题模型"
+                        value={activeTitleKey}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          if (!value) {
+                            void setTitleModel(null, null);
+                            return;
+                          }
+                          const separator = value.indexOf(":");
+                          if (separator <= 0) return;
+                          void setTitleModel(
+                            value.slice(0, separator),
+                            value.slice(separator + 1),
+                          );
+                        }}
+                        className="min-w-0 max-w-[320px] shrink rounded-lg border border-line bg-surface px-2 py-1.5 text-[12px] text-ink outline-none transition focus:border-brand/40 focus:ring-4 focus:ring-brand/8"
+                      >
+                        <option value="">跟随当前会话模型</option>
+                        {titleModelEntries.map((entry) => (
+                          <option key={entry.key} value={entry.key}>
+                            {entry.label}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                   )}
                 </section>
@@ -2561,6 +2629,44 @@ export function SettingsDialog() {
                         </button>
                       );
                     })}
+                  </div>
+
+                  <div className="mt-7 flex items-center gap-3 rounded-2xl border border-line bg-surface px-4 py-3.5">
+                    <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-canvas text-muted">
+                      <FolderKanban className="size-3.5" strokeWidth={1.8} />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <h3 className="text-[13px] font-semibold text-ink">工作区会话</h3>
+                      <div className="mt-0.5 text-[11.5px] text-muted">
+                        每个工作区只显示最新的几条会话
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        aria-label="减少会话显示条数"
+                        disabled={sessionLimitSaving || sessionLimit <= 1}
+                        onClick={() => void changeSessionLimit(sessionLimit - 1)}
+                        className="flex size-7 items-center justify-center rounded-lg border border-line bg-white text-ink-soft transition hover:bg-canvas disabled:cursor-default disabled:opacity-40"
+                      >
+                        <Minus className="size-3.5" strokeWidth={2} />
+                      </button>
+                      <span
+                        aria-live="polite"
+                        className="w-11 text-center text-[12.5px] font-semibold tabular-nums text-ink"
+                      >
+                        {sessionLimit} 条
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="增加会话显示条数"
+                        disabled={sessionLimitSaving || sessionLimit >= 50}
+                        onClick={() => void changeSessionLimit(sessionLimit + 1)}
+                        className="flex size-7 items-center justify-center rounded-lg border border-line bg-white text-ink-soft transition hover:bg-canvas disabled:cursor-default disabled:opacity-40"
+                      >
+                        <Plus className="size-3.5" strokeWidth={2} />
+                      </button>
+                    </div>
                   </div>
 
                   <div className="mt-7 flex items-center gap-3 rounded-2xl border border-line bg-surface px-4 py-3.5">

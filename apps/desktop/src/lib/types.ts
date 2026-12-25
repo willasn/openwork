@@ -304,6 +304,12 @@ export interface Task {
   todos?: Todo[];
 }
 
+export interface RunningTaskInfo {
+  id: string;
+  status: string;
+  startedAt: number;
+}
+
 export interface Todo {
   id: string;
   content: string;
@@ -700,11 +706,14 @@ export interface PublicSettings {
   webSearchProvider: WebSearchProviderId;
   webSearchApiKeyHints: Partial<Record<WebSearchProviderId, string>>;
   computerControlEnabled: boolean;
+  workspaceSessionLimit: number;
   configured: boolean;
   activeImageProviderId?: string | null;
   activeImageModelId?: string | null;
   activeVideoProviderId?: string | null;
   activeVideoModelId?: string | null;
+  titleProviderId?: string | null;
+  titleModelId?: string | null;
 }
 
 export interface Bootstrap {
@@ -785,6 +794,7 @@ export interface SettingsInput {
   webSearchApiKey?: string;
   clearWebSearchApiKey?: boolean;
   computerControlEnabled?: boolean;
+  workspaceSessionLimit?: number;
 }
 
 export type AgentEvent =

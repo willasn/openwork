@@ -198,6 +198,34 @@
   }
 }
 
+@keyframes workspace-burst-ring {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.35);
+  }
+  60% {
+    opacity: 0.25;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.6);
+  }
+}
+
+@keyframes workspace-burst-dot {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.5);
+  }
+  20% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--burst-x, 8px), var(--burst-y, 0px)) scale(0.25);
+  }
+}
+
 @layer base {
   html,
   body,
@@ -526,6 +554,30 @@
 }
 
 /* ---------- Small helpers ---------- */
+
+.workspace-burst-ring {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1.5px solid var(--color-brand);
+  animation: workspace-burst-ring 0.5s cubic-bezier(0.16, 0.8, 0.35, 1) both;
+}
+
+.workspace-burst-dot {
+  pointer-events: none;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  margin: -1.5px 0 0 -1.5px;
+  border-radius: 999px;
+  animation: workspace-burst-dot 0.45s cubic-bezier(0.16, 0.8, 0.35, 1) both;
+}
 
 .typing-dot {
   width: 5px;

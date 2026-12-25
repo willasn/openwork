@@ -158,13 +158,6 @@ fn resolve_cwd(
             }
         }
     }
-    if let Ok(roots) = state.workspace.read() {
-        if let Some(root) = roots.first() {
-            if root.path.is_dir() {
-                return Ok(root.path.clone());
-            }
-        }
-    }
     Ok(home_dir()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from(".")))

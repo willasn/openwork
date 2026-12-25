@@ -21,6 +21,7 @@ import type {
   ProviderBalance,
   QueuedMessage,
   RuleBrief,
+  RunningTaskInfo,
   Session,
   SettingsInput,
   SkillInfo,
@@ -64,6 +65,7 @@ interface AppStore {
   providerBalancesLoaded: boolean;
   sessions: Session[];
   activeSessionId: string | null;
+  windowWorkspaceId: string | null;
   draftWorkspaceId: string | null;
   draftWorktree: boolean;
   bots: BotView[];
@@ -82,7 +84,7 @@ interface AppStore {
   fileFocusRequest: { id: number; path: string } | null;
   diffReview: DiffReviewTarget | null;
   streaming: Record<string, StreamingState>;
-  runningTasks: Record<string, string>;
+  runningTasks: Record<string, RunningTaskInfo>;
   approvals: ApprovalRequest[];
   loadingSession: boolean;
   sending: boolean;
@@ -102,7 +104,7 @@ interface AppStore {
   toast: ToastState | null;
   syncNotice: ToastState | null;
 
-  init: () => Promise<void>;
+  init: (options?: { workspaceId?: string }) => Promise<void>;
   refreshBots: () => Promise<void>;
   openBotsView: (botId?: string | null) => void;
   closeBotsView: () => void;
@@ -166,6 +168,7 @@ interface AppStore {
   saveMediaProvider: (input: MediaProviderInput) => Promise<void>;
   deleteMediaProvider: (providerId: string) => Promise<void>;
   setActiveModel: (providerId: string, modelId: string) => Promise<void>;
+  setTitleModel: (providerId: string | null, modelId: string | null) => Promise<void>;
   setActiveMediaModel: (
     kind: "image" | "video",
     providerId: string,
@@ -181,6 +184,7 @@ interface AppStore {
   updateWorkspace: (input: UpdateWorkspaceInput) => Promise<Workspace>;
   pinWorkspace: (workspaceId: string, pinned: boolean) => Promise<void>;
   deleteWorkspace: (workspaceId: string) => Promise<void>;
+  openWorkspaceWindow: (workspaceId: string) => Promise<void>;
   switchWorkspace: (workspaceId: string) => Promise<void>;
   setMessageHighlight: (query: string) => void;
   insertComposer: (text: string) => void;
@@ -281,6 +285,35 @@ function mergeLiveTasks(fetched: Task[], existing: Task[]): Task[] {
   return [...map.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
+function withRunningTask(
+  runningTasks: Record<string, RunningTaskInfo>,
+  task: Task,
+  startedAtOverride?: number,
+): Record<string, RunningTaskInfo> {
+  if (!isTaskActive(task)) {
+    if (runningTasks[task.sessionId]?.id !== task.id) return runningTasks;
+    const next = { ...runningTasks };
+    delete next[task.sessionId];
+    return next;
+  }
+  const existing = runningTasks[task.sessionId];
+  const createdAt = Date.parse(task.createdAt);
+  return {
+    ...runningTasks,
+    [task.sessionId]: {
+      id: task.id,
+      status: task.status,
+      startedAt:
+        startedAtOverride ??
+        (existing?.id === task.id
+          ? existing.startedAt
+          : Number.isFinite(createdAt)
+            ? createdAt
+            : Date.now()),
+    },
+  };
+}
+
 const CLOSED_RIGHT_PANEL = {
   rightPanelOpen: false,
   rightPanelTabs: [] as RightPanelTab[],
@@ -323,6 +356,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   providerBalancesLoaded: false,
   sessions: [],
   activeSessionId: null,
+  windowWorkspaceId: null,
   draftWorkspaceId: null,
   draftWorktree: false,
   bots: [],
@@ -352,7 +386,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   toast: null,
   syncNotice: null,
 
-  init: async () => {
+  init: async (options) => {
+    const windowWorkspaceId = options?.workspaceId ?? null;
     try {
       const [bootstrap, sessions, modelProviders, mediaProviders, bots] = await Promise.all([
         api.getBootstrap(),
@@ -362,8 +397,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
         api.listBots(),
       ]);
       const sorted = sortSessions(sessions);
+      const activeId =
+        windowWorkspaceId &&
+        bootstrap.workspaces.some((workspace) => workspace.id === windowWorkspaceId)
+          ? windowWorkspaceId
+          : bootstrap.activeWorkspaceId;
       set({
-        bootstrap: { ...bootstrap, workspaces: sortWorkspaces(bootstrap.workspaces) },
+        windowWorkspaceId,
+        bootstrap: {
+          ...bootstrap,
+          workspaces: sortWorkspaces(bootstrap.workspaces),
+          activeWorkspaceId: activeId,
+        },
         sessions: sorted,
         modelProviders,
         mediaProviders,
@@ -372,12 +417,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
         initError: null,
       });
       if (modelProviders.length > 0) void get().refreshProviderBalances();
-      const activeId = bootstrap.activeWorkspaceId;
+      if (windowWorkspaceId) {
+        void get().refreshManualRules();
+        void get().refreshSkills();
+      }
       const activeSessions = activeId
         ? sorted.filter((session) => session.workspaceId === activeId && !session.botId)
         : [];
       if (activeSessions.length > 0) {
         await get().openSession(activeSessions[0].id);
+      } else if (windowWorkspaceId) {
+        set({ draftWorkspaceId: windowWorkspaceId });
       }
     } catch (error) {
       set({ ready: true, initError: errorMessage(error) });
@@ -422,6 +472,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   openSession: async (sessionId, highlight) => {
+    const existing = get();
+    if (existing.windowWorkspaceId) {
+      const known = existing.sessions.find((item) => item.id === sessionId);
+      if (known && known.workspaceId !== existing.windowWorkspaceId) return;
+    }
     set({
       activeSessionId: sessionId,
       draftWorkspaceId: null,
@@ -435,10 +490,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
     try {
       const detail = await api.openSession(sessionId);
       if (get().activeSessionId !== sessionId) return;
+      const windowWorkspaceId = get().windowWorkspaceId;
+      if (windowWorkspaceId && detail.session.workspaceId !== windowWorkspaceId) {
+        set({
+          activeSessionId: null,
+          draftWorkspaceId: windowWorkspaceId,
+          loadingSession: false,
+          ...EMPTY_VIEW,
+        });
+        return;
+      }
       const current = get();
-      const runningTasks = { ...current.runningTasks };
       const activeTask = detail.tasks.find((task) => isTaskActive(task));
-      if (activeTask) runningTasks[sessionId] = activeTask.id;
+      const runningTasks = activeTask
+        ? withRunningTask(current.runningTasks, activeTask)
+        : current.runningTasks;
       set({
         sessions: upsertSession(current.sessions, detail.session),
         messages: mergeLoadedMessages(detail.messages, current.messages),
@@ -472,9 +538,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const extraTasks = current.tasks.filter((task) => !fetchedTaskIds.has(task.id));
       const fetchedArtifactIds = new Set(detail.artifacts.map((artifact) => artifact.id));
       const extraArtifacts = current.artifacts.filter((artifact) => !fetchedArtifactIds.has(artifact.id));
-      const runningTasks = { ...current.runningTasks };
       const activeTask = detail.tasks.find((task) => isTaskActive(task));
-      if (activeTask) runningTasks[sessionId] = activeTask.id;
+      const runningTasks = activeTask
+        ? withRunningTask(current.runningTasks, activeTask)
+        : current.runningTasks;
       set({
         sessions: upsertSession(current.sessions, detail.session),
         messages: mergeLoadedMessages(detail.messages, current.messages),
@@ -494,7 +561,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   startDraft: () => {
     set({
       activeSessionId: null,
-      draftWorkspaceId: null,
+      draftWorkspaceId: get().windowWorkspaceId,
       draftWorktree: false,
       botsOpen: false,
       botsFocusId: null,
@@ -506,6 +573,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   startDraftInWorkspace: async (workspaceId) => {
     const before = get();
+    if (before.windowWorkspaceId && workspaceId !== before.windowWorkspaceId) return;
     if (!before.bootstrap?.workspaces.some((workspace) => workspace.id === workspaceId)) return;
     try {
       if (before.bootstrap.activeWorkspaceId !== workspaceId) {
@@ -533,9 +601,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setDraftWorkspace: (workspaceId) => {
     const before = get();
     if (workspaceId === null) {
-      set({ draftWorkspaceId: null, draftWorktree: false });
+      set({ draftWorkspaceId: before.windowWorkspaceId, draftWorktree: false });
       return;
     }
+    if (before.windowWorkspaceId && workspaceId !== before.windowWorkspaceId) return;
     const workspace = before.bootstrap?.workspaces.find((item) => item.id === workspaceId);
     if (!workspace) return;
     set({ draftWorkspaceId: workspace.id, draftWorktree: false });
@@ -612,15 +681,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ? current.messages.filter((item) => item.id !== pendingId)
         : current.messages;
       const sessions = upsertSession(current.sessions, result.session);
+      const runningTasks = withRunningTask(current.runningTasks, result.task);
       if (current.activeSessionId === sessionId) {
         set({
           sessions,
           messages: upsertMessage(messages, result.message),
           tasks: upsertTask(current.tasks, result.task),
+          runningTasks,
           pendingUserMessage: null,
         });
       } else {
-        set({ sessions, pendingUserMessage: null });
+        set({ sessions, runningTasks, pendingUserMessage: null });
       }
     } catch (error) {
       const pendingId = get().pendingUserMessage?.id;
@@ -668,7 +739,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
           artifacts: detail.artifacts,
           audit: detail.audit,
           fileChanges: detail.fileChanges ?? [],
-          runningTasks: { ...current.runningTasks, [sessionId]: task.id },
+          runningTasks: withRunningTask(current.runningTasks, task),
         });
       } else {
         set({ sessions });
@@ -694,7 +765,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
           artifacts: detail.artifacts,
           audit: detail.audit,
           fileChanges: detail.fileChanges ?? [],
-          runningTasks: { ...current.runningTasks, [sessionId]: task.id },
+          runningTasks: withRunningTask(current.runningTasks, task),
         });
       } else {
         set({ sessions });
@@ -762,7 +833,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const sessionId = state.activeSessionId;
     if (!sessionId) return;
     const taskId =
-      state.runningTasks[sessionId] ??
+      state.runningTasks[sessionId]?.id ??
       [...state.tasks].reverse().find((task) => isTaskActive(task))?.id;
     if (!taskId) return;
     try {
@@ -793,15 +864,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
       delete runningTasks[sessionId];
       set({ sessions: remaining, runningTasks });
       if (get().activeSessionId === sessionId) {
+        const windowWorkspaceId = get().windowWorkspaceId;
         set({
           activeSessionId: null,
-          draftWorkspaceId: null,
+          draftWorkspaceId: windowWorkspaceId,
           draftWorktree: false,
           ...EMPTY_VIEW,
           ...CLOSED_RIGHT_PANEL,
         });
-        if (remaining.length > 0) {
-          await get().openSession(remaining[0].id);
+        const next = windowWorkspaceId
+          ? remaining.filter(
+              (session) => session.workspaceId === windowWorkspaceId && !session.botId,
+            )
+          : remaining;
+        if (next.length > 0) {
+          await get().openSession(next[0].id);
         }
       }
     } catch (error) {
@@ -871,7 +948,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const task = await api.resumeTask(taskId);
       set((state) => ({
         tasks: upsertTask(state.tasks, task),
-        runningTasks: { ...state.runningTasks, [task.sessionId]: task.id },
+        runningTasks: withRunningTask(state.runningTasks, task, Date.now()),
       }));
     } catch (error) {
       get().showToast(errorMessage(error), "error");
@@ -988,6 +1065,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const bootstrap = get().bootstrap;
       if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
       get().showToast(`已切换到 ${settings.modelDisplayName || modelId}`, "info");
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
+  setTitleModel: async (providerId, modelId) => {
+    try {
+      const settings = await api.setTitleModel(providerId, modelId);
+      const bootstrap = get().bootstrap;
+      if (bootstrap) set({ bootstrap: { ...bootstrap, settings } });
+      get().showToast(providerId ? "会话标题模型已更新" : "会话标题将跟随当前会话模型", "info");
     } catch (error) {
       get().showToast(errorMessage(error), "error");
     }
@@ -1161,8 +1249,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  openWorkspaceWindow: async (workspaceId) => {
+    try {
+      await api.openWorkspaceWindow(workspaceId);
+    } catch (error) {
+      get().showToast(errorMessage(error), "error");
+    }
+  },
+
   switchWorkspace: async (workspaceId) => {
     const before = get();
+    if (before.windowWorkspaceId) return;
     if (before.bootstrap?.activeWorkspaceId === workspaceId) return;
     try {
       const workspace = await api.setActiveWorkspace(workspaceId);
@@ -1356,11 +1453,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       case "taskUpdated": {
         const task = event.task;
         const streaming = { ...state.streaming };
-        const runningTasks = { ...state.runningTasks };
-        if (isTaskActive(task)) {
-          runningTasks[task.sessionId] = task.id;
-        } else {
-          if (runningTasks[task.sessionId] === task.id) delete runningTasks[task.sessionId];
+        const runningTasks = withRunningTask(state.runningTasks, task);
+        if (!isTaskActive(task)) {
           const current = streaming[task.sessionId];
           if (current && current.taskId === task.id) delete streaming[task.sessionId];
         }
@@ -1373,6 +1467,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       case "approvalRequested": {
         if (state.approvals.some((item) => item.approvalId === event.approvalId)) break;
+        if (
+          state.windowWorkspaceId &&
+          event.sessionId !== state.activeSessionId &&
+          !state.sessions.some(
+            (session) =>
+              session.id === event.sessionId && session.workspaceId === state.windowWorkspaceId,
+          )
+        )
+          break;
         const request: ApprovalRequest = {
           approvalId: event.approvalId,
           sessionId: event.sessionId,
@@ -1438,7 +1541,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         const current = streaming[event.sessionId];
         if (current && current.taskId === event.taskId) delete streaming[event.sessionId];
         const runningTasks = { ...state.runningTasks };
-        if (runningTasks[event.sessionId] === event.taskId) delete runningTasks[event.sessionId];
+        if (runningTasks[event.sessionId]?.id === event.taskId) {
+          delete runningTasks[event.sessionId];
+        }
         set({
           streaming,
           runningTasks,
@@ -1508,9 +1613,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   refreshSkills: async () => {
     try {
-      const skills = await api.listSkills();
       const bootstrap = get().bootstrap;
-      if (bootstrap) set({ bootstrap: { ...bootstrap, skills } });
+      const skills = await api.listSkills(bootstrap?.activeWorkspaceId ?? null);
+      const latest = get().bootstrap;
+      if (latest) set({ bootstrap: { ...latest, skills } });
     } catch {
       // Skills refresh is best-effort; the next settings visit reloads them.
     }
@@ -1523,8 +1629,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
         api.listModelProviders(),
         api.listMediaProviders(),
       ]);
+      const windowWorkspaceId = get().windowWorkspaceId;
       set((state) => ({
-        bootstrap: { ...bootstrap, workspaces: sortWorkspaces(bootstrap.workspaces) },
+        bootstrap: {
+          ...bootstrap,
+          workspaces: sortWorkspaces(bootstrap.workspaces),
+          activeWorkspaceId:
+            windowWorkspaceId &&
+            bootstrap.workspaces.some((workspace) => workspace.id === windowWorkspaceId)
+              ? windowWorkspaceId
+              : bootstrap.activeWorkspaceId,
+        },
         modelProviders,
         mediaProviders,
         configRevision: state.configRevision + 1,

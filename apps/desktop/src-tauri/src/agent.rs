@@ -29,6 +29,9 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 const AUTO_COMPACT_PERCENT: u64 = 80;
 const REPEATED_TOOL_ROUND_LIMIT: u32 = 3;
 const COMPACT_SYSTEM_PROMPT: &str = "你是对话上下文压缩助手。请将用户与助手的对话（含工具结果）压缩为简洁、准确、可继续工作的中文摘要。保留目标与约束、关键结论与数据、重要文件路径和命令、已完成事项与待办。只输出摘要正文，不要寒暄，不要编造未出现的信息。";
+const TITLE_SYSTEM_PROMPT: &str = "你是会话标题生成助手。根据用户的第一条消息，用不超过 20 个字概括对话主题，直接输出标题：不要引号、序号、结尾标点，不要解释，也不要回答问题。";
+const TITLE_SOURCE_CHARS: usize = 600;
+const TITLE_MAX_CHARS: usize = 20;
 const AUTO_COMPACT_CONTINUE_PROMPT: &str =
     "对话上下文已自动压缩，此前内容见系统提示中的摘要。请继续完成当前任务。";
 const LAST_STEP_PROMPT: &str = "\n\n[最后一步] 工具已停用，请不要再调用工具：直接总结已完成的内容、尚未完成的事项和建议的下一步，供用户决定是否继续。";
@@ -202,6 +205,21 @@ pub fn session_provider_config(
             provider_config(config, db)
         }
     }
+}
+
+pub fn title_provider_config(
+    config: &crate::config::ConfigStore,
+    db: &crate::db::Db,
+    session: &Session,
+    bot: Option<&Bot>,
+) -> AppResult<ProviderConfig> {
+    if let Some((provider, model)) = config.title_model_provider()?
+        && !provider.base_url.trim().is_empty()
+        && !model.trim().is_empty()
+    {
+        return Ok(config_for_provider(&provider, &model));
+    }
+    session_provider_config(config, db, session, bot)
 }
 
 pub fn provider_config(
@@ -497,6 +515,90 @@ pub async fn summarize_conversation(
         return Err(AppError::msg("模型返回了空的压缩结果，请稍后重试"));
     }
     Ok(summary)
+}
+
+fn sanitize_title(raw: &str) -> String {
+    for line in raw.lines() {
+        let mut cleaned = line.trim();
+        for prefix in ["标题：", "标题:", "Title:", "Title："] {
+            if let Some(rest) = cleaned.strip_prefix(prefix) {
+                cleaned = rest.trim();
+            }
+        }
+        let cleaned = cleaned
+            .trim_start_matches(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '#' | '*' | '-' | '>' | '"' | '\'' | '`' | '“' | '‘' | '「' | '《'
+                    )
+            })
+            .trim_end_matches(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '*' | '#'
+                            | '。'
+                            | '.'
+                            | '！'
+                            | '!'
+                            | '？'
+                            | '?'
+                            | '；'
+                            | ';'
+                            | '"'
+                            | '\''
+                            | '`'
+                            | '”'
+                            | '’'
+                            | '」'
+                            | '》'
+                    )
+            });
+        if !cleaned.is_empty() {
+            return truncate_chars(cleaned, TITLE_MAX_CHARS);
+        }
+    }
+    String::new()
+}
+
+pub async fn generate_session_title(
+    client: &reqwest::Client,
+    provider: &ProviderConfig,
+    first_message: &str,
+) -> AppResult<String> {
+    let source = truncate_chars(strip_mode_marker(first_message).trim(), TITLE_SOURCE_CHARS);
+    if source.trim().is_empty() {
+        return Err(AppError::msg("首条消息为空，无法生成标题"));
+    }
+    let payload = vec![
+        json!({"role": "system", "content": TITLE_SYSTEM_PROMPT}),
+        json!({"role": "user", "content": format!("请为以下对话生成标题：\n\n{source}")}),
+    ];
+    let collected = Arc::new(Mutex::new(String::new()));
+    let sink = collected.clone();
+    let outcome = llm::stream_chat(client, provider, &payload, &[], move |delta| {
+        if let llm::StreamDelta::Content(text) = delta {
+            sink.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push_str(&text);
+        }
+    })
+    .await?;
+    let streamed = collected
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let raw = if outcome.content.trim().is_empty() {
+        streamed
+    } else {
+        outcome.content
+    };
+    let title = sanitize_title(&raw);
+    if title.is_empty() {
+        return Err(AppError::msg("模型返回了空标题"));
+    }
+    Ok(title)
 }
 
 async fn auto_compact_session_context(
@@ -1160,7 +1262,7 @@ fn image_part(attachment: &MessageAttachment) -> Option<Value> {
     }))
 }
 
-fn user_message_content(message: &Message) -> Value {
+fn user_message_content(message: &Message, vision: bool) -> Value {
     let content = strip_mode_marker(&message.content);
     let attachments = message.attachments.as_deref().unwrap_or(&[]);
     if attachments.is_empty() {
@@ -1168,13 +1270,15 @@ fn user_message_content(message: &Message) -> Value {
     }
     let mut notes = Vec::new();
     let mut images = Vec::new();
+    let mut has_image = false;
     for attachment in attachments {
         let name = attachment_file_name(&attachment.path);
         notes.push(format!("- {name}：{}", attachment.path));
-        if attachment.mime.to_ascii_lowercase().starts_with("image/")
-            && let Some(part) = image_part(attachment)
-        {
-            images.push(part);
+        if attachment.mime.to_ascii_lowercase().starts_with("image/") {
+            has_image = true;
+            if vision && let Some(part) = image_part(attachment) {
+                images.push(part);
+            }
         }
     }
     let mut sections = Vec::new();
@@ -1183,6 +1287,14 @@ fn user_message_content(message: &Message) -> Value {
     }
     if !notes.is_empty() {
         sections.push(format!("[用户附件]\n{}", notes.join("\n")));
+    }
+    if has_image && !vision {
+        sections.push("（当前模型未启用视觉能力，无法直接查看图片；可在模型设置中开启“视觉”或切换支持视觉的模型。）".to_string());
+    } else if has_image && images.is_empty() {
+        sections.push(format!(
+            "（图片超过 {} MB 内联上限，未随消息发送；可切换更小的图片或使用文件路径处理。）",
+            MAX_INLINE_IMAGE_BYTES / (1024 * 1024)
+        ));
     }
     let text = sections.join("\n\n");
     if images.is_empty() {
@@ -1202,6 +1314,7 @@ pub fn build_llm_history(
     history: &[Message],
     system: &str,
     include_reasoning: bool,
+    vision: bool,
 ) -> Vec<Value> {
     let mut out = vec![json!({"role": "system", "content": system})];
     let mut index = 0;
@@ -1211,7 +1324,7 @@ pub fn build_llm_history(
             "user" => {
                 out.push(json!({
                     "role": "user",
-                    "content": user_message_content(message)
+                    "content": user_message_content(message, vision)
                 }));
                 index += 1;
             }
@@ -1369,6 +1482,35 @@ fn record_session_activity(
     Ok(session)
 }
 
+fn register_artifact_file(
+    sink: &EventSink,
+    state: &AppState,
+    session_id: &str,
+    task_id: &str,
+    path: &Path,
+    relative_path: &str,
+) -> AppResult<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let metadata = std::fs::metadata(path)?;
+    let name = path
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| relative_path.to_string());
+    let artifact = state.db.upsert_artifact(NewArtifact {
+        session_id,
+        task_id: Some(task_id),
+        name: &name,
+        path: &path.to_string_lossy(),
+        relative_path,
+        size: metadata.len() as i64,
+        mime: mime_for_path(path),
+    })?;
+    emit(sink, AgentEvent::ArtifactCreated { artifact });
+    Ok(())
+}
+
 fn register_artifact(
     sink: &EventSink,
     state: &AppState,
@@ -1380,25 +1522,14 @@ fn register_artifact(
     let result: AppResult<()> = (|| {
         let (canonical, relative) =
             mcp::resolve_existing(workspace, raw_path).map_err(AppError::msg)?;
-        if !canonical.is_file() {
-            return Ok(());
-        }
-        let metadata = std::fs::metadata(&canonical)?;
-        let name = canonical
-            .file_name()
-            .map(|value| value.to_string_lossy().to_string())
-            .unwrap_or_else(|| relative.clone());
-        let artifact = state.db.upsert_artifact(NewArtifact {
+        register_artifact_file(
+            sink,
+            state,
             session_id,
-            task_id: Some(task_id),
-            name: &name,
-            path: &canonical.to_string_lossy(),
-            relative_path: &relative,
-            size: metadata.len() as i64,
-            mime: mime_for_path(&canonical),
-        })?;
-        emit(sink, AgentEvent::ArtifactCreated { artifact });
-        Ok(())
+            task_id,
+            &canonical,
+            &relative,
+        )
     })();
     if let Err(error) = result {
         eprintln!("[openwork] failed to register artifact: {error}");
@@ -2536,7 +2667,7 @@ fn generate_image_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "generate_image",
-            "description": "使用已配置的生图模型生成图片（文生图/参考图编辑），当前会话或被 @ 的机器人绑定模型优先，否则用全局默认。可用于配图、海报、封面等。有工作区时结果保存到工作区 generated/ 目录并登记为产物，无工作区时保存到临时目录；返回文件路径；支持视觉的模型会直接收到生成的图片。需要用户审批，可能产生费用，未明确需要时不要批量生成。",
+            "description": "使用已配置的生图模型生成图片（文生图/参考图编辑），当前会话或被 @ 的机器人绑定模型优先，否则用全局默认。可用于配图、海报、封面等。有工作区时结果保存到工作区 generated/ 目录并登记为产物，无工作区时保存到临时目录并登记为产物；返回文件路径；支持视觉的模型会直接收到生成的图片。机器人已开启的能力会自动放行，否则按权限规则审批；可能产生费用，未明确需要时不要批量生成。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2562,7 +2693,7 @@ fn generate_video_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "generate_video",
-            "description": "使用已配置的生视频模型生成短视频（文生视频或以图片为首帧的图生视频），当前会话或被 @ 的机器人绑定模型优先，否则用全局默认。生成通常需要 1-5 分钟；有工作区时结果保存到工作区 generated/ 目录并登记为产物，可在右侧「产物」面板播放，无工作区时保存到临时目录。需要用户审批，按条计费，未明确需要时不要调用。",
+            "description": "使用已配置的生视频模型生成短视频（文生视频或以图片为首帧的图生视频），当前会话或被 @ 的机器人绑定模型优先，否则用全局默认。生成通常需要 1-5 分钟；有工作区时结果保存到工作区 generated/ 目录并登记为产物，可在右侧「产物」面板播放，无工作区时保存到临时目录并登记为产物。机器人已开启的能力会自动放行，否则按权限规则审批；按条计费，未明确需要时不要调用。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3857,17 +3988,8 @@ fn human_bytes(bytes: usize) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn allow_by_bot_ability(
-    state: &AppState,
-    task_id: &str,
-    decision: Decision,
-    allowed: bool,
-) -> Decision {
-    if allowed
-        && state.is_unattended(task_id)
-        && let Decision::Ask { .. } = decision
-    {
+fn allow_by_bot_ability(decision: Decision, allowed: bool) -> Decision {
+    if allowed && let Decision::Ask { .. } = decision {
         return Decision::Allow {
             rule_source: "bot:ability".to_string(),
         };
@@ -4022,7 +4144,7 @@ async fn run_generation_tool(
     } else {
         tools.bot_ability(|a| a.video)
     };
-    let decision = allow_by_bot_ability(state, task_id, decision, ability_allowed);
+    let decision = allow_by_bot_ability(decision, ability_allowed);
     let (approved, rule_source) = match decision {
         Decision::Allow { rule_source } => (true, rule_source),
         Decision::Deny {
@@ -4166,11 +4288,18 @@ async fn run_generation_tool(
                         let path = dir.join(file_name);
                         std::fs::write(&path, &item.bytes)
                             .map_err(|error| format!("写入生成文件失败：{error}"))?;
-                        out.push((
-                            path.to_string_lossy().to_string(),
-                            path,
-                            item.bytes.len(),
-                        ));
+                        let display = path.to_string_lossy().to_string();
+                        if let Err(error) = register_artifact_file(
+                            sink,
+                            state,
+                            session_id,
+                            task_id,
+                            &path,
+                            &display,
+                        ) {
+                            eprintln!("[openwork] failed to register artifact: {error}");
+                        }
+                        out.push((display, path, item.bytes.len()));
                         continue;
                     }
                     let relative = format!("generated/{file_name}");
@@ -4217,10 +4346,13 @@ async fn run_generation_tool(
                         text.push_str("\n已作为附件提供，可直接查看图片内容。");
                     }
                     if workspace_empty {
-                        text.push_str("\n当前会话未绑定工作区，文件保存在临时目录，未登记为产物。");
+                        text.push_str("\n当前会话未绑定工作区，文件保存在临时目录，已登记为产物。");
                     } else if !is_image {
                         text.push_str("\n文件已登记为产物，用户可在右侧「产物」面板播放。");
                     }
+                    text.push_str(
+                        "\n交付文件会在回复末尾自动展示；除非用户询问位置，回复中不要粘贴完整本地路径或重复列出文件清单。",
+                    );
                     if !audit_id.is_empty() {
                         let _ = state.db.update_audit_result(
                             &audit_id,
@@ -4288,12 +4420,7 @@ async fn run_browser_tool(
     let cwd = "内置浏览器".to_string();
     let mode = approval_mode(&state.db);
     let decision = state.permissions.decide(tool, raw_args, mode);
-    let decision = allow_by_bot_ability(
-        state,
-        task_id,
-        decision,
-        tools.bot_ability(|a| a.browser),
-    );
+    let decision = allow_by_bot_ability(decision, tools.bot_ability(|a| a.browser));
     let (approved, rule_source) = match decision {
         Decision::Allow { rule_source } => (true, rule_source),
         Decision::Deny {
@@ -4459,12 +4586,7 @@ async fn run_computer_tool(
     let cwd = "本机桌面".to_string();
     let mode = approval_mode(&state.db);
     let decision = state.permissions.decide(tool, raw_args, mode);
-    let decision = allow_by_bot_ability(
-        state,
-        task_id,
-        decision,
-        tools.bot_ability(|a| a.computer),
-    );
+    let decision = allow_by_bot_ability(decision, tools.bot_ability(|a| a.computer));
     let (approved, rule_source) = match decision {
         Decision::Allow { rule_source } => (true, rule_source),
         Decision::Deny {
@@ -4944,8 +5066,6 @@ async fn run_external_tool(
         mode,
     );
     let decision = allow_by_bot_ability(
-        state,
-        task_id,
         decision,
         tools.bot_ability(|a| a.connectors.contains(&route.server_id)),
     );
@@ -5921,9 +6041,14 @@ async fn run_task_inner(
         session.context_cutoff_seq,
         &mention_bots,
     );
-    let bot_abilities = bot
-        .as_ref()
-        .map(|bot| merge_bot_abilities(&bot.abilities, &mentioned_bots));
+    let bot_abilities = match bot.as_ref() {
+        Some(bot) => Some(merge_bot_abilities(&bot.abilities, &mentioned_bots)),
+        None if !mentioned_bots.is_empty() => Some(merge_bot_abilities(
+            &BotAbilities::default(),
+            &mentioned_bots,
+        )),
+        None => None,
+    };
     let image_models = collect_media_models(
         bot.as_ref()
             .filter(|bot| bot.abilities.image)
@@ -6185,12 +6310,25 @@ async fn run_task_inner(
             section.push_str("
 需要短视频或让图片动起来时用 generate_video（可传首帧图片路径，通常需 1-5 分钟）；");
         }
-        section.push_str(if roots.is_empty() {
-            "
-当前会话未绑定工作区：生成文件保存在临时目录，不登记为产物。首次调用会请求用户审批且按次计费，未经用户明确要求不要生成或批量生成。"
+        if roots.is_empty() {
+            section.push_str(
+                "
+当前会话未绑定工作区：生成文件保存在临时目录并登记为产物。",
+            );
         } else {
+            section.push_str(
+                "
+生成文件保存在工作区 generated/ 目录并登记为产物。",
+            );
+        }
+        section.push_str(
             "
-生成文件保存在工作区 generated/ 目录并登记为产物。首次调用会请求用户审批且按次计费，未经用户明确要求不要生成或批量生成。"
+交付文件会在回复末尾自动展示（可直接打开或在文件夹中显示）；回复中简要说明结果与建议即可，不要粘贴完整本地路径或重复列出文件清单，除非用户询问位置。",
+        );
+        section.push_str(if tools.bot_abilities.is_some() {
+            "机器人已开启的能力会自动放行，按次计费，未经用户明确要求不要生成或批量生成。"
+        } else {
+            "首次调用会请求用户审批且按次计费，未经用户明确要求不要生成或批量生成。"
         });
         base_prompt.push_str(&section);
     }
@@ -6289,7 +6427,7 @@ async fn run_task_inner(
         }
         let request_tools: &[Value] = if last_step { &[] } else { &tools_payload };
         let include_reasoning = llm::is_deepseek(&provider.base_url) && !request_tools.is_empty();
-        let mut llm_messages = build_llm_history(&history, &prompt, include_reasoning);
+        let mut llm_messages = build_llm_history(&history, &prompt, include_reasoning, provider.vision);
         expand_file_mentions(&roots, &mut llm_messages);
         expand_bot_mentions(&mention_bots, &state.memory_root, &mut llm_messages);
         let has_summary = current
@@ -6757,6 +6895,76 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_title_extracts_single_line_title() {
+        assert_eq!(sanitize_title("标题：修复登录超时问题。"), "修复登录超时问题");
+        assert_eq!(sanitize_title("\n\"整理周报数据\"\n这是说明"), "整理周报数据");
+        assert_eq!(sanitize_title("# **重构模型配置**"), "重构模型配置");
+        assert_eq!(sanitize_title("   \n  "), "");
+        let long = sanitize_title("这是一个非常非常非常非常非常非常长的标题内容需要被截断处理");
+        assert_eq!(long.chars().count(), TITLE_MAX_CHARS + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn generate_session_title_calls_model_without_tools() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sse_body = final_stream("标题：修复登录超时。");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            String::from_utf8_lossy(&raw).to_string()
+        });
+        let config = ProviderConfig {
+            api_type: API_TYPE_CHAT.to_string(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: String::new(),
+            model: "mock".to_string(),
+            model_display_name: "mock".to_string(),
+            session_id: String::new(),
+            thinking_effort: None,
+            vision: false,
+        };
+        let client = reqwest::Client::new();
+        let title = generate_session_title(&client, &config, "登录一直超时，帮我排查。")
+            .await
+            .unwrap();
+        assert_eq!(title, "修复登录超时");
+        let request = server.await.unwrap();
+        assert!(request.contains("标题生成助手"));
+        assert!(request.contains("登录一直超时"));
+        assert!(!request.contains("\"tools\""));
+    }
+
+    #[test]
     fn history_synthesizes_missing_tool_results() {
         let mut assistant = message("assistant", "我先查一下");
         assistant.tool_calls = Some(json!([
@@ -6773,7 +6981,7 @@ mod tests {
             tool,
             message("user", "继续"),
         ];
-        let built = build_llm_history(&history, "sys", false);
+        let built = build_llm_history(&history, "sys", false, true);
         let roles: Vec<&str> = built
             .iter()
             .map(|item| item["role"].as_str().unwrap())
@@ -6793,7 +7001,7 @@ mod tests {
         let mut tool = message("tool", "orphan");
         tool.tool_call_id = Some("missing".to_string());
         let history = vec![message("user", "hi"), tool, assistant];
-        let built = build_llm_history(&history, "sys", false);
+        let built = build_llm_history(&history, "sys", false, true);
         assert_eq!(built.len(), 3);
         assert_eq!(built[2]["role"], "assistant");
         assert_eq!(built[2]["content"], "   ");
@@ -6803,13 +7011,13 @@ mod tests {
     fn mode_marker_selects_prompt_and_strips_from_history() {
         let goal = message("user", "把项目做完\n\n[mode:goal]");
         assert_eq!(mode_marker_prompt(&goal.content), Some(GOAL_MODE_PROMPT));
-        let built = build_llm_history(&[goal], "sys", false);
+        let built = build_llm_history(&[goal], "sys", false, true);
         assert_eq!(built[1]["content"], "把项目做完");
 
         let plan = message("user", "拆解任务\n\n[mode:plan]");
         assert_eq!(mode_marker_prompt(&plan.content), Some(PLAN_MODE_PROMPT));
         assert_eq!(
-            user_message_content(&plan),
+            user_message_content(&plan, true),
             Value::String("拆解任务".to_string())
         );
         assert_eq!(mode_marker_prompt("普通消息"), None);
@@ -6833,11 +7041,11 @@ mod tests {
             assistant_plain,
         ];
 
-        let with_reasoning = build_llm_history(&history, "sys", true);
+        let with_reasoning = build_llm_history(&history, "sys", true, true);
         assert_eq!(with_reasoning[2]["reasoning_content"], "思考一轮");
         assert_eq!(with_reasoning[4]["reasoning_content"], "总结思考");
 
-        let without_reasoning = build_llm_history(&history, "sys", false);
+        let without_reasoning = build_llm_history(&history, "sys", false, true);
         assert!(without_reasoning[2].get("reasoning_content").is_none());
         assert!(without_reasoning[4].get("reasoning_content").is_none());
     }
@@ -7118,6 +7326,10 @@ mod tests {
     }
 
     fn enable_bot_image_model(env: &TestEnv) -> Bot {
+        enable_bot_image_model_at(env, "https://example.invalid/v1")
+    }
+
+    fn enable_bot_image_model_at(env: &TestEnv, base_url: &str) -> Bot {
         let provider = env
             .state
             .config
@@ -7125,7 +7337,7 @@ mod tests {
                 "生图服务",
                 MODEL_KIND_IMAGE,
                 PROTOCOL_OPENAI_IMAGES,
-                "https://example.invalid/v1",
+                base_url,
                 "sk-test",
                 &["image-model".to_string()],
                 &std::collections::BTreeMap::new(),
@@ -7158,6 +7370,28 @@ mod tests {
                 &[],
             )
             .unwrap()
+    }
+
+    async fn spawn_mock_image_api() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+                let png = base64::engine::general_purpose::STANDARD
+                    .encode(b"\x89PNG\r\n\x1a\nhello");
+                let body = json!({"data": [{"b64_json": png}]}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
+                    .await;
+            }
+        });
+        format!("http://{addr}/v1")
     }
 
     fn request_tool_names(request: &Value) -> Vec<String> {
@@ -7236,6 +7470,65 @@ mod tests {
         );
         let system = requests[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("临时目录"), "{system}");
+
+        let _ = std::fs::remove_dir_all(&env.ws);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mentioned_bot_auto_allows_generation_without_approval() {
+        let image_base = spawn_mock_image_api().await;
+        let args = json!({"prompt": "一只橘猫", "aspect_ratio": "1:1"}).to_string();
+        let env = setup_env(vec![
+            tool_call_stream("", "call_gen", "generate_image", &args),
+            final_stream("已生成。"),
+        ])
+        .await;
+        enable_bot_image_model_at(&env, &image_base);
+        let session = env.db.create_session("新对话", None).unwrap();
+        env.db
+            .insert_message(NewMessage {
+                session_id: &session.id,
+                task_id: None,
+                role: "user",
+                content: "请 @生图专家 帮我生成张图片看看",
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+                attachments: None,
+            })
+            .unwrap();
+        let task = env
+            .db
+            .create_task(&session.id, "请 @生图专家 帮我生成张图片看看")
+            .unwrap();
+        let (sink, events) = collecting_sink();
+        run_task(sink, env.state.clone(), session.id.clone(), task.id.clone()).await;
+
+        let saved = env.db.get_task(&task.id).unwrap().unwrap();
+        assert_eq!(saved.status, TASK_COMPLETED, "task error: {:?}", saved.error);
+        assert_eq!(saved.steps.len(), 1);
+        assert_eq!(saved.steps[0].name, "generate_image");
+        assert_eq!(
+            saved.steps[0].status, "completed",
+            "{:?}",
+            saved.steps[0].output
+        );
+        let artifacts = env.db.list_artifacts(&session.id).unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].task_id.as_deref(), Some(task.id.as_str()));
+        assert!(std::path::Path::new(&artifacts[0].path).is_file());
+        let _ = std::fs::remove_file(&artifacts[0].path);
+        let events = events.lock().unwrap().clone();
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["type"] == "approvalRequested"),
+            "{events:?}"
+        );
+        let requests = env.llm.captured.lock().unwrap().clone();
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("自动放行"), "{system}");
 
         let _ = std::fs::remove_dir_all(&env.ws);
     }
@@ -9143,7 +9436,7 @@ mod tests {
                 path: doc.to_string_lossy().to_string(),
             },
         ]);
-        let history = build_llm_history(&[user], "sys", false);
+        let history = build_llm_history(&[user], "sys", false, true);
         let content = &history[1]["content"];
         let parts = content.as_array().expect("user content should be multimodal");
         assert_eq!(parts[0]["type"], "text");
@@ -9156,6 +9449,26 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("data:image/png;base64,"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_message_without_vision_keeps_image_as_file_reference() {
+        let dir = std::env::temp_dir().join(format!("openwork-user-att-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("shot.png");
+        std::fs::write(&image, [137u8, 80, 78, 71]).unwrap();
+        let mut user = message("user", "帮我看下截图");
+        user.attachments = Some(vec![MessageAttachment {
+            mime: "image/png".to_string(),
+            path: image.to_string_lossy().to_string(),
+        }]);
+        let history = build_llm_history(&[user], "sys", false, false);
+        let text = history[1]["content"]
+            .as_str()
+            .expect("non-vision user content should stay plain text");
+        assert!(text.contains("shot.png"));
+        assert!(text.contains("未启用视觉能力"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

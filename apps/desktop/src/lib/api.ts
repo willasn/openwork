@@ -170,6 +170,7 @@ export const api = {
     }),
   previewAttachment: (path: string) =>
     invoke<string | null>("preview_attachment", { path }),
+  openAttachment: (path: string) => invoke<void>("open_attachment", { path }),
   steerMessage: (sessionId: string, content: string) =>
     invoke<boolean>("steer_message", { sessionId, content }),
   cancelTask: (taskId: string) => invoke<boolean>("cancel_task", { taskId }),
@@ -202,7 +203,8 @@ export const api = {
     invoke<McpServerView>("reconnect_mcp_server", { id }),
   testMcpServer: (input: McpServerInput) =>
     invoke<ToolInfo[]>("test_mcp_server", { input }),
-  listSkills: () => invoke<SkillInfo[]>("list_skills"),
+  listSkills: (workspaceId?: string | null) =>
+    invoke<SkillInfo[]>("list_skills", { workspaceId: workspaceId ?? null }),
   setSkillEnabled: (id: string, enabled: boolean) =>
     invoke<SkillInfo[]>("set_skill_enabled", { id, enabled }),
   openSkillsDir: () => invoke<void>("open_skills_dir"),
@@ -249,6 +251,8 @@ export const api = {
     invoke<PublicSettings>("delete_model_provider", { providerId }),
   setActiveModel: (providerId: string, modelId: string) =>
     invoke<PublicSettings>("set_active_model", { providerId, modelId }),
+  setTitleModel: (providerId: string | null, modelId: string | null) =>
+    invoke<PublicSettings>("set_title_model", { providerId, modelId }),
   setActiveMediaModel: (kind: "image" | "video", providerId: string, modelId: string) =>
     invoke<PublicSettings>("set_active_media_model", { kind, providerId, modelId }),
   listMediaProviders: () => invoke<MediaProvider[]>("list_media_providers"),
@@ -294,6 +298,8 @@ export const api = {
     invoke<void>("delete_workspace", { workspaceId }),
   setActiveWorkspace: (workspaceId: string) =>
     invoke<Workspace>("set_active_workspace", { workspaceId }),
+  openWorkspaceWindow: (workspaceId: string) =>
+    invoke<void>("open_workspace_window", { workspaceId }),
   gitRepoInfo: (workspaceId: string) =>
     invoke<GitBranchInfo>("git_repo_info", { workspaceId }),
   gitCheckoutBranch: (workspaceId: string, branch: string) =>

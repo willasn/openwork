@@ -23,6 +23,9 @@ pub const KEY_WEB_SEARCH_ENABLED: &str = "web_search_enabled";
 pub const KEY_WEB_SEARCH_PROVIDER: &str = "web_search_provider";
 pub const KEY_WEB_SEARCH_API_KEY: &str = "web_search_api_key";
 pub const KEY_COMPUTER_CONTROL_ENABLED: &str = "computer_control_enabled";
+pub const KEY_WORKSPACE_SESSION_LIMIT: &str = "workspace_session_limit";
+pub const DEFAULT_WORKSPACE_SESSION_LIMIT: u32 = 2;
+pub const MAX_WORKSPACE_SESSION_LIMIT: u32 = 50;
 pub const KEY_THEME: &str = "ui_theme";
 pub const APPROVAL_MODE_ASK: &str = "ask";
 pub const APPROVAL_MODE_AUTO: &str = "auto";
@@ -1080,6 +1083,7 @@ pub struct PublicSettings {
     pub web_search_provider: String,
     pub web_search_api_key_hints: BTreeMap<String, String>,
     pub computer_control_enabled: bool,
+    pub workspace_session_limit: u32,
     pub configured: bool,
     #[serde(default)]
     pub active_image_provider_id: Option<String>,
@@ -1089,6 +1093,10 @@ pub struct PublicSettings {
     pub active_video_provider_id: Option<String>,
     #[serde(default)]
     pub active_video_model_id: Option<String>,
+    #[serde(default)]
+    pub title_provider_id: Option<String>,
+    #[serde(default)]
+    pub title_model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1125,6 +1133,8 @@ pub struct SettingsInput {
     pub web_search_enabled: Option<bool>,
     #[serde(default)]
     pub computer_control_enabled: Option<bool>,
+    #[serde(default)]
+    pub workspace_session_limit: Option<u32>,
     #[serde(default)]
     pub web_search_provider: Option<String>,
     #[serde(default)]

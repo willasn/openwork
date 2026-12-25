@@ -411,72 +411,113 @@ pub async fn generate_image(
     }
 }
 
-async fn openai_images(
+async fn send_openai_image_request(
     client: &reqwest::Client,
     config: &MediaConfig,
     request: &GenerateRequest,
-) -> AppResult<Vec<GeneratedMedia>> {
+    size: Option<&str>,
+    count: u32,
+    wants_b64: bool,
+) -> AppResult<reqwest::Response> {
     let base = config.base_url.trim_end_matches('/');
-    let count = request.count.clamp(1, 4);
-    let size = openai_image_size(request.size.as_deref(), request.aspect_ratio.as_deref());
-    let response = if request.reference_images.is_empty() {
+    let send = |builder: reqwest::RequestBuilder| async move {
+        builder
+            .send()
+            .await
+            .map_err(|error| AppError::msg(format!("无法连接模型服务：{error}")))
+    };
+    if request.reference_images.is_empty() {
         let mut body = json!({
             "model": config.model,
             "prompt": request.prompt,
             "n": count,
         });
-        if let Some(size) = &size {
+        if let Some(size) = size {
             body["size"] = json!(size);
         }
-        auth_request(client.post(format!("{base}/images/generations")), &config.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| AppError::msg(format!("无法连接模型服务：{error}")))?
-    } else {
-        let mut form = reqwest::multipart::Form::new()
-            .text("model", config.model.clone())
-            .text("prompt", request.prompt.clone());
-        if count > 1 {
-            form = form.text("n", count.to_string());
+        if wants_b64 {
+            body["response_format"] = json!("b64_json");
         }
-        if let Some(size) = &size {
-            form = form.text("size", size.clone());
-        }
-        let field = if request.reference_images.len() == 1 {
-            "image"
-        } else {
-            "image[]"
-        };
-        for path in &request.reference_images {
-            let bytes = std::fs::read(path)
-                .map_err(|error| AppError::msg(format!("读取参考图失败：{error}")))?;
-            let name = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("image.png")
-                .to_string();
-            let mime = sniff_image(&bytes).0;
-            let part = reqwest::multipart::Part::bytes(bytes)
-                .file_name(name)
-                .mime_str(mime)
-                .map_err(|error| AppError::msg(format!("构造参考图失败：{error}")))?;
-            form = form.part(field, part);
-        }
-        auth_request(client.post(format!("{base}/images/edits")), &config.api_key)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|error| AppError::msg(format!("无法连接模型服务：{error}")))?
-    };
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(response_error("调用 OpenAI 生图", status, &text));
+        return send(auth_request(
+            client.post(format!("{base}/images/generations")),
+            &config.api_key,
+        )
+        .json(&body))
+        .await;
     }
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|error| AppError::msg(format!("无法解析模型响应：{error}")))?;
-    parse_openai_image_response(client, &value).await
+    let mut form = reqwest::multipart::Form::new()
+        .text("model", config.model.clone())
+        .text("prompt", request.prompt.clone());
+    if count > 1 {
+        form = form.text("n", count.to_string());
+    }
+    if let Some(size) = size {
+        form = form.text("size", size.to_string());
+    }
+    if wants_b64 {
+        form = form.text("response_format", "b64_json");
+    }
+    let field = if request.reference_images.len() == 1 {
+        "image"
+    } else {
+        "image[]"
+    };
+    for path in &request.reference_images {
+        let bytes = std::fs::read(path)
+            .map_err(|error| AppError::msg(format!("读取参考图失败：{error}")))?;
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("image.png")
+            .to_string();
+        let mime = sniff_image(&bytes).0;
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(name)
+            .mime_str(mime)
+            .map_err(|error| AppError::msg(format!("构造参考图失败：{error}")))?;
+        form = form.part(field, part);
+    }
+    send(
+        auth_request(client.post(format!("{base}/images/edits")), &config.api_key)
+            .multipart(form),
+    )
+    .await
+}
+
+async fn openai_images(
+    client: &reqwest::Client,
+    config: &MediaConfig,
+    request: &GenerateRequest,
+) -> AppResult<Vec<GeneratedMedia>> {
+    let count = request.count.clamp(1, 4);
+    let size = openai_image_size(request.size.as_deref(), request.aspect_ratio.as_deref());
+    let mut wants_b64 = true;
+    loop {
+        let response = send_openai_image_request(
+            client,
+            config,
+            request,
+            size.as_deref(),
+            count,
+            wants_b64,
+        )
+        .await?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            if wants_b64
+                && matches!(status.as_u16(), 400 | 422)
+                && text.to_ascii_lowercase().contains("response_format")
+            {
+                wants_b64 = false;
+                continue;
+            }
+            return Err(response_error("调用 OpenAI 生图", status, &text));
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| AppError::msg(format!("无法解析模型响应：{error}")))?;
+        return parse_openai_image_response(client, &value).await;
+    }
 }
 
 fn google_aspect_ratio(aspect: Option<&str>, size: Option<&str>) -> Option<String> {
@@ -1208,6 +1249,67 @@ mod tests {
         let request_text = captured.lock().unwrap().clone();
         assert!(request_text.starts_with("POST /images/generations"));
         assert!(request_text.contains("gpt-image-1"));
+        assert!(request_text.contains("\"response_format\":\"b64_json\""));
+    }
+
+    #[tokio::test]
+    async fn openai_image_retries_without_b64_when_rejected() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = captured.clone();
+        tokio::spawn(async move {
+            for index in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = tokio::io::AsyncReadExt::read(&mut socket, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                captured_clone
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let (status, body) = if index == 0 {
+                    (
+                        "400 Bad Request",
+                        json!({"error": {"message": "Unknown parameter: response_format"}})
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        json!({"data": [{"b64_json": png_base64()}]}).to_string(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ =
+                    tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+            }
+        });
+        let config = MediaConfig {
+            protocol: PROTOCOL_OPENAI_IMAGES.to_string(),
+            base_url: format!("http://{addr}"),
+            api_key: "sk-test".to_string(),
+            model: "gpt-image-1".to_string(),
+        };
+        let request = GenerateRequest {
+            prompt: "a cat".to_string(),
+            count: 1,
+            ..GenerateRequest::default()
+        };
+        let client = reqwest::Client::new();
+        let items = generate_image(&client, &config, &request).await.unwrap();
+        assert_eq!(items.len(), 1);
+        let requests = captured.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("response_format"));
+        assert!(!requests[1].contains("response_format"));
     }
 
     #[tokio::test]

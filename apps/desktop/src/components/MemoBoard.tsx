@@ -1,10 +1,116 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Check, ClipboardList, Plus, X } from "lucide-react";
 import { api } from "../lib/api";
 import type { MemoItem } from "../lib/types";
 import { cn } from "../lib/utils";
 
 const LEGACY_STORAGE_KEY = "openwork.memo-board.v1";
+const DOCK_STORAGE_KEY = "openwork.memo-board.dock.v1";
+const FAB_SIZE = 44;
+const EDGE_MARGIN = 22;
+const BOARD_WIDTH = 320;
+const BOARD_GAP = 12;
+const BOARD_VIEW_PAD = 14;
+
+type DockEdge = "left" | "right" | "top" | "bottom";
+
+interface DockState {
+  edge: DockEdge;
+  offset: number;
+}
+
+const DEFAULT_DOCK: DockState = { edge: "right", offset: 0 };
+
+function clamp(value: number, min: number, max: number) {
+  return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+function loadDock(): DockState {
+  try {
+    const raw = window.localStorage.getItem(DOCK_STORAGE_KEY);
+    if (!raw) return DEFAULT_DOCK;
+    const parsed = JSON.parse(raw) as Partial<DockState> | null;
+    const edge = parsed?.edge;
+    if (
+      (edge === "left" || edge === "right" || edge === "top" || edge === "bottom") &&
+      typeof parsed?.offset === "number" &&
+      Number.isFinite(parsed.offset)
+    ) {
+      return { edge, offset: parsed.offset };
+    }
+  } catch {
+    // Ignore storage failures and fall back to the default corner.
+  }
+  return DEFAULT_DOCK;
+}
+
+function dockedFabPosition(dock: DockState, vw: number, vh: number) {
+  const alongX = clamp(dock.offset, 0, vw - EDGE_MARGIN * 2 - FAB_SIZE);
+  const alongY = clamp(dock.offset, 0, vh - EDGE_MARGIN * 2 - FAB_SIZE);
+  switch (dock.edge) {
+    case "left":
+      return { x: EDGE_MARGIN, y: vh - EDGE_MARGIN - FAB_SIZE - alongY };
+    case "top":
+      return { x: EDGE_MARGIN + alongX, y: EDGE_MARGIN };
+    case "bottom":
+      return { x: EDGE_MARGIN + alongX, y: vh - EDGE_MARGIN - FAB_SIZE };
+    default:
+      return { x: vw - EDGE_MARGIN - FAB_SIZE, y: vh - EDGE_MARGIN - FAB_SIZE - alongY };
+  }
+}
+
+function snapToEdge(x: number, y: number, vw: number, vh: number): DockState {
+  const cx = x + FAB_SIZE / 2;
+  const cy = y + FAB_SIZE / 2;
+  const candidates: Array<[DockEdge, number]> = [
+    ["left", cx],
+    ["right", vw - cx],
+    ["top", cy],
+    ["bottom", vh - cy],
+  ];
+  const edge = candidates.reduce((best, item) => (item[1] < best[1] ? item : best))[0];
+  if (edge === "left" || edge === "right") {
+    return {
+      edge,
+      offset: clamp(vh - EDGE_MARGIN - FAB_SIZE - y, 0, vh - EDGE_MARGIN * 2 - FAB_SIZE),
+    };
+  }
+  return {
+    edge,
+    offset: clamp(x - EDGE_MARGIN, 0, vw - EDGE_MARGIN * 2 - FAB_SIZE),
+  };
+}
+
+function boardPlacement(
+  fabX: number,
+  fabY: number,
+  boardWidth: number,
+  boardHeight: number,
+  vw: number,
+  vh: number,
+) {
+  const clampX = (value: number) => clamp(value, BOARD_VIEW_PAD, vw - boardWidth - BOARD_VIEW_PAD);
+  const clampY = (value: number) => clamp(value, BOARD_VIEW_PAD, vh - boardHeight - BOARD_VIEW_PAD);
+  const alignRight = fabX + FAB_SIZE / 2 > vw / 2;
+  const above = fabY - BOARD_GAP - boardHeight >= BOARD_VIEW_PAD;
+  const below = fabY + FAB_SIZE + BOARD_GAP + boardHeight <= vh - BOARD_VIEW_PAD;
+  if (above || below) {
+    const top = above ? fabY - BOARD_GAP - boardHeight : fabY + FAB_SIZE + BOARD_GAP;
+    const left = alignRight ? fabX + FAB_SIZE - boardWidth : fabX;
+    const vertical = above ? "bottom" : "top";
+    return {
+      left: clampX(left),
+      top: clampY(top),
+      origin: `${vertical} ${alignRight ? "right" : "left"}`,
+    };
+  }
+  const fitsLeft = fabX - BOARD_GAP - boardWidth >= BOARD_VIEW_PAD;
+  return {
+    left: clampX(fitsLeft ? fabX - BOARD_GAP - boardWidth : fabX + FAB_SIZE + BOARD_GAP),
+    top: clampY(fabY + FAB_SIZE / 2 - boardHeight / 2),
+    origin: fitsLeft ? "right center" : "left center",
+  };
+}
 
 function newId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -37,6 +143,106 @@ export function MemoBoard() {
   const fabRef = useRef<HTMLButtonElement>(null);
   const boardRef = useRef<HTMLElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const [dock, setDock] = useState<DockState>(loadDock);
+  const [viewport, setViewport] = useState(() => ({
+    w: window.innerWidth,
+    h: window.innerHeight,
+  }));
+  const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
+  const [boardHeight, setBoardHeight] = useState(300);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    x: number;
+    y: number;
+    moved: boolean;
+  } | null>(null);
+  const clickGuardRef = useRef(false);
+
+  useEffect(() => {
+    const onResize = () =>
+      setViewport({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useEffect(() => {
+    const node = boardRef.current;
+    if (!node) return;
+    const update = () => setBoardHeight(node.offsetHeight);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  const boardWidth = Math.min(BOARD_WIDTH, viewport.w - BOARD_VIEW_PAD * 2);
+  const docked = dockedFabPosition(dock, viewport.w, viewport.h);
+  const fabX = dragPos?.x ?? docked.x;
+  const fabY = dragPos?.y ?? docked.y;
+  const boardPos = boardPlacement(fabX, fabY, boardWidth, boardHeight, viewport.w, viewport.h);
+
+  const beginDrag = (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0) return;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: fabX,
+      originY: fabY,
+      x: fabX,
+      y: fabY,
+      moved: false,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const moveDrag = (event: ReactPointerEvent<HTMLElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    drag.moved = true;
+    drag.x = clamp(drag.originX + dx, 4, window.innerWidth - FAB_SIZE - 4);
+    drag.y = clamp(drag.originY + dy, 4, window.innerHeight - FAB_SIZE - 4);
+    setDragPos({ x: drag.x, y: drag.y });
+  };
+
+  const endDrag = (event: ReactPointerEvent<HTMLElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (!drag.moved) {
+      setDragPos(null);
+      return;
+    }
+    const next = snapToEdge(drag.x, drag.y, window.innerWidth, window.innerHeight);
+    setDock(next);
+    setDragPos(null);
+    try {
+      window.localStorage.setItem(DOCK_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage failures; the position still applies for this session.
+    }
+  };
+
+  const handleFabPointerUp = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const moved = dragRef.current?.moved ?? false;
+    endDrag(event);
+    if (moved) {
+      clickGuardRef.current = true;
+      window.setTimeout(() => {
+        clickGuardRef.current = false;
+      }, 0);
+    }
+  };
 
   useEffect(() => {
     let disposed = false;
@@ -201,9 +407,20 @@ export function MemoBoard() {
         aria-expanded={open}
         aria-controls="memo-board"
         aria-label={pending.length ? `打开留言板，${pending.length} 项待办` : "打开留言板"}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => {
+          if (clickGuardRef.current) return;
+          setOpen((value) => !value);
+        }}
+        onPointerDown={beginDrag}
+        onPointerMove={moveDrag}
+        onPointerUp={handleFabPointerUp}
+        onPointerCancel={endDrag}
+        style={{ left: fabX, top: fabY }}
         className={cn(
-          "fixed bottom-[22px] right-[22px] z-40 grid size-11 place-items-center rounded-[15px] border bg-surface shadow-[var(--shadow-fab)] transition-[transform,box-shadow,border-color,color,background-color] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-line-strong hover:text-ink hover:shadow-[var(--shadow-fab-hover)] active:translate-y-0 active:scale-95",
+          "fixed z-40 grid size-11 touch-none select-none place-items-center rounded-[15px] border bg-surface shadow-[var(--shadow-fab)]",
+          dragPos
+            ? "cursor-grabbing transition-none"
+            : "cursor-grab transition-[left,top,transform,box-shadow,border-color,color,background-color] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-line-strong hover:text-ink hover:shadow-[var(--shadow-fab-hover)] active:translate-y-0 active:scale-95",
           open ? "border-brand/35 text-brand" : "border-line text-ink-soft",
         )}
       >
@@ -220,14 +437,29 @@ export function MemoBoard() {
         ref={boardRef}
         aria-label="留言板"
         aria-hidden={!open}
+        style={{
+          left: boardPos.left,
+          top: boardPos.top,
+          width: boardWidth,
+          transformOrigin: boardPos.origin,
+        }}
         className={cn(
-          "fixed bottom-[78px] right-[22px] z-40 flex w-[320px] max-w-[calc(100vw-28px)] origin-bottom-right flex-col overflow-hidden rounded-[18px] border border-line bg-surface shadow-[var(--shadow-float)] transition-[opacity,transform,visibility] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+          "fixed z-40 flex flex-col overflow-hidden rounded-[18px] border border-line bg-surface shadow-[var(--shadow-float)] transition-[opacity,transform,visibility] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
           open
             ? "visible translate-y-0 scale-100 opacity-100"
             : "pointer-events-none invisible translate-y-2 scale-[0.94] opacity-0",
         )}
       >
-        <header className="flex items-center gap-2 pb-2.5 pl-4 pr-3.5 pt-3.5">
+        <header
+          onPointerDown={(event) => {
+            if ((event.target as HTMLElement).closest("button")) return;
+            beginDrag(event);
+          }}
+          onPointerMove={moveDrag}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          className="flex cursor-grab touch-none select-none items-center gap-2 pb-2.5 pl-4 pr-3.5 pt-3.5 active:cursor-grabbing"
+        >
           <span className="text-[13.5px] font-semibold tracking-[-0.01em]">留言板</span>
           <span className="text-[11px] tabular-nums text-muted">
             {items.length > 0 &&

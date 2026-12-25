@@ -437,7 +437,10 @@ function createInitialState(): MockState {
       webSearchProvider: "exa",
       webSearchApiKeyHints: {},
       computerControlEnabled: false,
+      workspaceSessionLimit: 2,
       configured: true,
+      titleProviderId: null,
+      titleModelId: null,
     },
     sessions: [session1, session2],
     messages,
@@ -900,6 +903,16 @@ export function installTauriMock(): void {
         apiKeyHint: activeProvider.apiKeyHint ?? null,
         configured: model.length > 0,
       };
+    }
+    const titleProvider = current.titleProviderId
+      ? state.modelProviders.find(
+          (provider) =>
+            provider.id === current.titleProviderId &&
+            provider.modelIds.includes(current.titleModelId ?? ""),
+        )
+      : undefined;
+    if (current.titleProviderId && !titleProvider) {
+      state.settings = { ...state.settings, titleProviderId: null, titleModelId: null };
     }
     state.settings = syncMediaSettings(state.settings);
     return { ...state.settings };
@@ -1428,8 +1441,16 @@ export function installTauriMock(): void {
           (path) => ({ mime: guessMime(path), path }) satisfies MessageAttachment,
         );
       }
-      case "preview_attachment":
+      case "preview_attachment": {
+        const path = str(args.path);
+        return guessMime(path).startsWith("image/")
+          ? "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+          : null;
+      }
+      case "open_attachment": {
+        if (!str(args.path)) throw new Error("附件不存在或已被移动");
         return null;
+      }
       case "send_message": {
         const sessionId = str(args.sessionId);
         const content = str(args.content);
@@ -1739,6 +1760,8 @@ export function installTauriMock(): void {
           webSearchApiKeyHints: hints,
           computerControlEnabled:
             input.computerControlEnabled ?? state.settings.computerControlEnabled,
+          workspaceSessionLimit:
+            input.workspaceSessionLimit ?? state.settings.workspaceSessionLimit,
         };
         return { ...state.settings };
       }
@@ -2117,6 +2140,21 @@ export function installTauriMock(): void {
         notifyGitAutoSync();
         return result;
       }
+      case "set_title_model": {
+        const providerId = str(args.providerId).trim();
+        const modelId = str(args.modelId).trim();
+        if (!providerId || !modelId) {
+          state.settings = { ...state.settings, titleProviderId: null, titleModelId: null };
+        } else {
+          const provider = state.modelProviders.find((item) => item.id === providerId);
+          if (!provider) throw new Error("模型配置不存在或已被删除");
+          if (!provider.modelIds.includes(modelId)) throw new Error("该 Model ID 不在当前配置中");
+          state.settings = { ...state.settings, titleProviderId: providerId, titleModelId: modelId };
+        }
+        const result = syncActiveModelSettings();
+        notifyGitAutoSync();
+        return result;
+      }
       case "save_media_provider": {
         const input = (args.input ?? {}) as MediaProviderInput;
         const kind = str(input.kind);
@@ -2451,6 +2489,13 @@ export function installTauriMock(): void {
         if (!workspace) throw new Error("工作区不存在");
         state.activeWorkspaceId = workspace.id;
         return workspace;
+      }
+      case "open_workspace_window": {
+        const workspaceId = str(args.workspaceId);
+        if (!state.workspaces.some((item) => item.id === workspaceId)) {
+          throw new Error("工作区不存在");
+        }
+        return null;
       }
       case "git_repo_info": {
         const workspaceId = str(args.workspaceId);
@@ -2795,13 +2840,14 @@ export function installTauriMock(): void {
       case "browser_state":
         return null;
       case "terminal_create": {
-        const workspaceId = str(args.workspaceId) || state.activeWorkspaceId;
-        const workspace =
-          state.workspaces.find((item) => item.id === workspaceId) ?? state.workspaces[0];
+        const workspaceId = str(args.workspaceId);
+        const workspace = workspaceId
+          ? state.workspaces.find((item) => item.id === workspaceId)
+          : undefined;
         const cwd = workspace?.folders[0] ?? "/Users/demo";
         const id = nextId("term");
         mockTerminals.set(id, { cwd, buffer: "" });
-        const name = cwd.split("/").filter(Boolean).pop() ?? "workspace";
+        const name = cwd.split("/").filter(Boolean).pop() ?? "home";
         window.setTimeout(() => {
           if (!mockTerminals.has(id)) return;
           void emit("terminal-output", {
@@ -2859,6 +2905,14 @@ export function installTauriMock(): void {
         const options = (args.options ?? args) as { defaultPath?: string };
         return options.defaultPath ? `/Users/demo/Downloads/${options.defaultPath}` : "/Users/demo/Downloads/export";
       }
+      case "plugin:window|is_maximized":
+        return false;
+      case "plugin:window|minimize":
+      case "plugin:window|toggle_maximize":
+      case "plugin:window|close":
+      case "plugin:window|start_dragging":
+      case "plugin:window|internal_toggle_maximize":
+        return null;
       default:
         throw new Error(`未模拟的 Tauri 命令：${cmd}`);
     }

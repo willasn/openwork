@@ -7,7 +7,8 @@ import {
 } from "react";
 import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
 import { api } from "./lib/api";
-import { applyTheme, watchSystemTheme } from "./lib/theme";
+import { applyTheme, getStoredTheme, watchSystemTheme } from "./lib/theme";
+import { getWindowMode } from "./lib/windowMode";
 import { useAppStore } from "./store/useAppStore";
 import { ApprovalDialog } from "./components/ApprovalDialog";
 import { ChatView } from "./components/ChatView";
@@ -17,12 +18,16 @@ import { RightSidebar } from "./components/RightSidebar";
 import { SearchDialog } from "./components/SearchDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
+import { TitleBar } from "./components/TitleBar";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { MemoBoard } from "./components/MemoBoard";
 import { Toast } from "./components/Toast";
 import { SyncNotice } from "./components/SyncNotice";
 import { BotLegionView } from "./components/BotLegionView";
 import { DiffReviewDialog } from "./components/DiffReviewDialog";
+import { WorkspaceWindow } from "./components/WorkspaceWindow";
+
+const WINDOW_MODE = getWindowMode();
 
 function BootScreen() {
   return (
@@ -59,7 +64,13 @@ function BootError({ message }: { message: string }) {
           type="button"
           onClick={() => {
             useAppStore.setState({ ready: false, initError: null });
-            void useAppStore.getState().init();
+            void useAppStore
+              .getState()
+              .init(
+                WINDOW_MODE.kind === "workspace"
+                  ? { workspaceId: WINDOW_MODE.workspaceId }
+                  : undefined,
+              );
           }}
           className="mt-4 inline-flex items-center gap-2 rounded-xl bg-brand px-4 py-2 text-[12.5px] font-semibold text-white transition hover:bg-brand-strong"
         >
@@ -78,10 +89,13 @@ export default function App() {
   const workspaceDialogOpen = useAppStore((state) => state.workspaceDialogOpen);
   const rightPanelOpen = useAppStore((state) => state.rightPanelOpen);
   const bottomTerminalOpen = useAppStore((state) => state.bottomTerminalOpen);
-  const activeWorkspaceId = useAppStore(
-    (state) => state.bootstrap?.activeWorkspaceId ?? null,
-  );
   const activeSessionId = useAppStore((state) => state.activeSessionId);
+  const contextWorkspaceId = useAppStore((state) =>
+    state.activeSessionId === null
+      ? state.draftWorkspaceId
+      : (state.sessions.find((session) => session.id === state.activeSessionId)?.workspaceId ??
+        null),
+  );
   const theme = useAppStore((state) => state.bootstrap?.settings.theme ?? null);
   const botsOpen = useAppStore((state) => state.botsOpen);
   const [sidebarWidth, setSidebarWidth] = useState(268);
@@ -158,7 +172,13 @@ export default function App() {
       .catch((error) => {
         console.error("failed to subscribe to bot updates", error);
       });
-    void useAppStore.getState().init();
+    void useAppStore
+      .getState()
+      .init(
+        WINDOW_MODE.kind === "workspace"
+          ? { workspaceId: WINDOW_MODE.workspaceId }
+          : undefined,
+      );
     return () => {
       disposed = true;
       unlisten?.();
@@ -247,6 +267,16 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== "openwork.theme") return;
+      const resolved = applyTheme(getStoredTheme());
+      useAppStore.getState().setTerminalTheme(resolved);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const modifier = event.metaKey || event.ctrlKey;
       if (!modifier) return;
@@ -264,6 +294,7 @@ export default function App() {
 
   if (!ready) return <BootScreen />;
   if (initError) return <BootError message={initError} />;
+  if (WINDOW_MODE.kind === "workspace") return <WorkspaceWindow />;
 
   return (
     <div
@@ -274,8 +305,17 @@ export default function App() {
           "--right-panel-width": `${rightPanelWidth}px`,
         } as CSSProperties
       }
-      className="relative flex h-screen w-screen overflow-hidden bg-canvas text-ink"
+      className="relative flex h-screen w-screen flex-col overflow-hidden bg-canvas text-ink"
     >
+      <TitleBar
+        showSidebarControls
+        sidebarCollapsed={sidebarCollapsed}
+        onToggleSidebar={() => setSidebarCollapsed((value) => !value)}
+        onHome={() => {
+          useAppStore.getState().startDraft();
+        }}
+      />
+      <div className="relative flex min-h-0 flex-1">
       <Sidebar
         collapsed={sidebarCollapsed}
         resizing={resizing === "sidebar"}
@@ -330,7 +370,7 @@ export default function App() {
                 {bottomTerminalOpen && (
                   <div className="flex h-[300px] min-h-0 shrink-0 flex-col overflow-hidden rounded-[16px] bg-surface ring-1 ring-line/70">
                     <TerminalPanel
-                      workspaceId={activeWorkspaceId}
+                      workspaceId={contextWorkspaceId}
                       sessionId={activeSessionId}
                     />
                   </div>
@@ -371,6 +411,7 @@ export default function App() {
             />
           </>
         )}
+      </div>
       </div>
       {searchOpen && <SearchDialog onClose={() => setSearchOpen(false)} />}
       {settingsOpen && <SettingsDialog />}

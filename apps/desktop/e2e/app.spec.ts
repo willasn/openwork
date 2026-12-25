@@ -21,7 +21,7 @@ test("启动后渲染会话、消息与右侧工作台", async ({ page }) => {
   await expect(page.getByText("我先看一下工作区里的资料。")).toBeHidden();
   const processToggle = page.getByRole("button", { name: /执行工具 2 次/ });
   await expect(processToggle).toHaveAttribute("aria-expanded", "false");
-  await expect(page.getByText("OpenWork", { exact: true })).toHaveCount(1);
+  await expect(page.locator("section").getByText("OpenWork", { exact: true })).toHaveCount(1);
   await expect(page.getByRole("button", { name: "Token 用量 2.5K" })).toBeVisible();
 
   await processToggle.click();
@@ -438,8 +438,8 @@ test("设置弹窗通过添加模型弹窗保存模型配置", async ({ page }) 
   await expect(
     settingsDialog.getByRole("button", { name: "编辑 本地模型 等 2 个模型" }),
   ).toBeVisible();
-  await expect(settingsDialog.getByText("本地模型", { exact: true })).toBeVisible();
-  await expect(settingsDialog.getByText("GPT-4o Mini", { exact: true })).toBeVisible();
+  await expect(settingsDialog.getByText("本地模型", { exact: true }).first()).toBeVisible();
+  await expect(settingsDialog.getByText("GPT-4o Mini", { exact: true }).first()).toBeVisible();
   await expect(settingsDialog.getByText("my-local-model", { exact: true })).toBeVisible();
 
   const saved = await page.evaluate(() => {
@@ -661,6 +661,35 @@ test("添加模型弹窗支持 OpenCode Go 预设与 Anthropic 协议并可编�
   );
   expect(mockProvider?.hasApiKey).toBe(true);
   expect(mockProvider?.apiKeyHint).toBe("••••mock");
+});
+
+test("设置中可选择会话标题模型或跟随当前会话", async ({ page }) => {
+  await page.getByRole("button", { name: /^设置/ }).click();
+  await page
+    .getByRole("navigation", { name: "设置导航" })
+    .getByRole("button", { name: "模型" })
+    .click();
+
+  const select = page.getByLabel("会话标题模型");
+  await expect(select).toBeVisible();
+  await expect(select).toHaveValue("");
+  const options = await select.locator("option").allTextContents();
+  expect(options[0]).toBe("跟随当前会话模型");
+  expect(options).toContain("mock-model-mini");
+
+  await select.selectOption({ label: "mock-model-mini" });
+  await expect(page.getByText("会话标题模型已更新")).toBeVisible();
+  let settings = await page.evaluate(
+    () => (window as MockWindow).__openworkMock.state.settings,
+  );
+  expect(settings.titleProviderId).toBe("mp-1");
+  expect(settings.titleModelId).toBe("mock-model-mini");
+
+  await select.selectOption({ label: "跟随当前会话模型" });
+  await expect(page.getByText("会话标题将跟随当前会话模型")).toBeVisible();
+  settings = await page.evaluate(() => (window as MockWindow).__openworkMock.state.settings);
+  expect(settings.titleProviderId).toBeNull();
+  expect(settings.titleModelId).toBeNull();
 });
 
 test("设置中可开启联网搜索并保存 Exa API Key", async ({ page }) => {
@@ -932,7 +961,7 @@ test("点击加号新建工作区后可切换并显示空任务列表", async ({
   expect(saved?.ruleProviders).toEqual(["openwork", "qoder"]);
   expect(saved?.includeAgents).toBe(true);
 
-  await page.getByRole("button", { name: "演示工作区" }).click();
+  await page.getByRole("button", { name: "演示工作区", exact: true }).click();
   await expect(page.getByRole("button", { name: /整理工作区资料/ }).first()).toBeVisible();
 });
 
@@ -1337,6 +1366,30 @@ test("设置中可查看并编辑模型、MCP 与技能配置文件", async ({ p
   expect(openDirCalls).toEqual(["open_config_dir"]);
 });
 
+test("助手回复末尾列出交付产物并支持直接打开和在文件夹中显示", async ({ page }) => {
+  await expect(page.getByText("交付产物", { exact: true })).toBeVisible();
+  const revealButtons = page.getByRole("button", { name: "在文件夹中显示" });
+  const openButtons = page.getByRole("button", { name: "用系统程序打开" });
+  await expect(revealButtons).toHaveCount(2);
+  await expect(openButtons).toHaveCount(2);
+
+  await revealButtons.first().click();
+  await openButtons.first().click();
+  const calls = await page.evaluate(() => {
+    const all = (window as unknown as MockWindow).__openworkMock.state.calls;
+    return {
+      reveal: all
+        .filter((call) => call.command === "reveal_artifact")
+        .map((call) => call.args),
+      open: all
+        .filter((call) => call.command === "open_artifact")
+        .map((call) => call.args),
+    };
+  });
+  expect(calls.reveal).toEqual([{ artifactId: "a-1" }]);
+  expect(calls.open).toEqual([{ artifactId: "a-1" }]);
+});
+
 test("产物面板支持内置预览、表格查看与用系统程序打开", async ({ page }) => {
   await page.getByRole("button", { name: "打开右侧栏" }).click();
   const panel = page.getByRole("complementary", { name: "右侧栏" });
@@ -1435,4 +1488,136 @@ test("左下角显示当前模型服务余额并随模型切换", async ({ page 
   await expect(wallet).toBeVisible();
   await wallet.click();
   await expect(page.getByRole("dialog", { name: "模型余额" })).toBeVisible();
+});
+
+test("支持视觉的模型可直接粘贴图片到输入框并发送", async ({ page }) => {
+  await page.getByRole("button", { name: "主页" }).click();
+  const input = page.getByLabel("输入任务内容");
+  await expect(input).toBeVisible();
+
+  await input.click();
+  await page.evaluate(() => {
+    const target = document.querySelector('textarea[aria-label="输入任务内容"]');
+    if (!target) throw new Error("composer textarea missing");
+    const data = new DataTransfer();
+    data.items.add(
+      new File([new Uint8Array([137, 80, 78, 71])], "clip.png", { type: "image/png" }),
+    );
+    target.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
+    );
+  });
+
+  await expect(page.getByTitle("clip.png")).toBeVisible();
+  await expect(page.getByRole("button", { name: "添加附件" })).toHaveCount(0);
+  await page.getByTitle("clip.png").click();
+  const previewDialog = page.getByRole("dialog", { name: "附件预览" });
+  await expect(previewDialog).toBeVisible();
+  await expect(previewDialog.getByRole("img", { name: "clip.png" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(previewDialog).toBeHidden();
+  const saved = await page.evaluate(() =>
+    (window as MockWindow).__openworkMock.state.calls
+      .filter((call) => call.command === "save_chat_attachment")
+      .map((call) => call.args),
+  );
+  expect(saved).toHaveLength(1);
+  expect(saved[0]).toMatchObject({ filename: "clip.png", mime: "image/png" });
+  expect(String(saved[0].dataBase64 ?? "")).not.toBe("");
+
+  await page.getByRole("button", { name: "发送" }).click();
+  await expect(page.getByAltText("clip.png")).toBeVisible();
+  await page.getByAltText("clip.png").click();
+  await expect(page.getByRole("dialog", { name: "附件预览" })).toBeVisible();
+  await page.getByRole("button", { name: "关闭预览" }).click();
+  await expect(page.getByRole("dialog", { name: "附件预览" })).toBeHidden();
+  const sent = await page.evaluate(() => {
+    const mock = (window as MockWindow).__openworkMock.state;
+    const session = mock.sessions.find((item) => item.id !== "s-1" && item.id !== "s-2");
+    if (!session) return null;
+    const message = (mock.messages[session.id] ?? []).find((item) => item.role === "user");
+    return message?.attachments ?? null;
+  });
+  expect(sent).toEqual([
+    { mime: "image/png", path: "/Users/demo/workspace-a/.openwork/attachments/clip.png" },
+  ]);
+});
+
+test("文本与图片同时在剪贴板时按文本粘贴不误加附件", async ({ page }) => {
+  await page.getByRole("button", { name: "主页" }).click();
+  const prevented = await page.evaluate(() => {
+    const target = document.querySelector('textarea[aria-label="输入任务内容"]');
+    if (!target) throw new Error("composer textarea missing");
+    const data = new DataTransfer();
+    data.setData("text/plain", "纯文本内容");
+    data.items.add(
+      new File([new Uint8Array([137, 80, 78, 71])], "mixed.png", { type: "image/png" }),
+    );
+    const event = new ClipboardEvent("paste", {
+      clipboardData: data,
+      bubbles: true,
+      cancelable: true,
+    });
+    const handled = target.dispatchEvent(event);
+    return !handled && event.defaultPrevented;
+  });
+  expect(prevented).toBe(false);
+  const calls = await page.evaluate(
+    () =>
+      (window as MockWindow).__openworkMock.state.calls.filter(
+        (call) => call.command === "save_chat_attachment",
+      ).length,
+  );
+  expect(calls).toBe(0);
+  await expect(page.getByTitle("mixed.png")).toHaveCount(0);
+});
+
+test("非视觉模型粘贴图片被拦截，非图片附件仍可添加", async ({ page }) => {
+  await page.getByRole("button", { name: "主页" }).click();
+  await page.getByRole("button", { name: "选择模型：mock-model" }).click();
+  await page.getByRole("option", { name: "mock-model-mini", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "选择模型：mock-model-mini" }),
+  ).toBeVisible();
+
+  await page.evaluate(() => {
+    const target = document.querySelector('textarea[aria-label="输入任务内容"]');
+    if (!target) throw new Error("composer textarea missing");
+    const data = new DataTransfer();
+    data.items.add(
+      new File([new Uint8Array([137, 80, 78, 71])], "blocked.png", { type: "image/png" }),
+    );
+    target.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
+    );
+  });
+  await expect(
+    page.getByText("当前模型未开启视觉，无法添加图片；可在模型设置中开启“视觉”"),
+  ).toBeVisible();
+  await expect(page.getByTitle("blocked.png")).toHaveCount(0);
+
+  await page.evaluate(() => {
+    const target = document.querySelector('textarea[aria-label="输入任务内容"]');
+    if (!target) throw new Error("composer textarea missing");
+    const data = new DataTransfer();
+    data.items.add(new File(["hello"], "notes.txt", { type: "text/plain" }));
+    target.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
+    );
+  });
+  await expect(page.getByText("notes.txt", { exact: true })).toBeVisible();
+  await page.getByText("notes.txt", { exact: true }).click();
+  const opened = await page.evaluate(() =>
+    (window as MockWindow).__openworkMock.state.calls
+      .filter((call) => call.command === "open_attachment")
+      .map((call) => call.args.path),
+  );
+  expect(opened).toEqual(["/Users/demo/workspace-a/.openwork/attachments/notes.txt"]);
+  const saved = await page.evaluate(() =>
+    (window as MockWindow).__openworkMock.state.calls
+      .filter((call) => call.command === "save_chat_attachment")
+      .map((call) => call.args),
+  );
+  expect(saved).toHaveLength(1);
+  expect(saved[0]).toMatchObject({ filename: "notes.txt", mime: "text/plain" });
 });

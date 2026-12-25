@@ -101,18 +101,36 @@ pub(crate) fn apply_window_theme(window: &tauri::WebviewWindow, dark: bool) {
     let _ = (window, dark);
 }
 
-fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
+fn saved_window_theme(app: &AppHandle) -> Option<tauri::Theme> {
     let saved_theme = app
         .state::<AppState>()
         .db
         .get_setting(crate::models::KEY_THEME)
         .ok()
         .flatten();
-    let preferred = match saved_theme.as_deref() {
+    match saved_theme.as_deref() {
         Some("dark") => Some(tauri::Theme::Dark),
         Some("light") => Some(tauri::Theme::Light),
         _ => None,
+    }
+}
+
+fn finish_window_theme(window: &tauri::WebviewWindow, preferred: Option<tauri::Theme>) {
+    let dark = match preferred {
+        Some(tauri::Theme::Dark) => true,
+        Some(tauri::Theme::Light) => false,
+        _ => matches!(window.theme(), Ok(tauri::Theme::Dark)),
     };
+    let _ = window.set_background_color(Some(if dark {
+        tauri::window::Color(13, 15, 19, 255)
+    } else {
+        tauri::window::Color(244, 245, 248, 255)
+    }));
+    apply_window_theme(window, dark);
+}
+
+fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
+    let preferred = saved_window_theme(app.handle());
 
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("OpenWork")
@@ -127,7 +145,10 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        builder = builder.theme(preferred);
+        builder = builder
+            .theme(preferred)
+            .decorations(false)
+            .shadow(true);
     }
 
     #[cfg(target_os = "macos")]
@@ -138,17 +159,50 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
     }
 
     let window = builder.build()?;
-    let dark = match preferred {
-        Some(tauri::Theme::Dark) => true,
-        Some(tauri::Theme::Light) => false,
-        _ => matches!(window.theme(), Ok(tauri::Theme::Dark)),
-    };
-    let _ = window.set_background_color(Some(if dark {
-        tauri::window::Color(13, 15, 19, 255)
-    } else {
-        tauri::window::Color(244, 245, 248, 255)
-    }));
-    apply_window_theme(&window, dark);
+    finish_window_theme(&window, preferred);
+    Ok(())
+}
+
+pub(crate) const WORKSPACE_WINDOW_PREFIX: &str = "workspace-";
+
+pub(crate) fn open_workspace_window(
+    app: &AppHandle,
+    workspace: &crate::models::Workspace,
+) -> AppResult<()> {
+    let label = format!("{WORKSPACE_WINDOW_PREFIX}{}", workspace.id);
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let preferred = saved_window_theme(app);
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+        .title(format!("{} - OpenWork", workspace.name))
+        .inner_size(1120.0, 760.0)
+        .min_inner_size(760.0, 560.0)
+        .center();
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder
+            .theme(preferred)
+            .decorations(false)
+            .shadow(true);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+
+    let window = builder
+        .build()
+        .map_err(|error| AppError::msg(format!("无法创建独立窗口：{error}")))?;
+    finish_window_theme(&window, preferred);
     Ok(())
 }
 
@@ -369,6 +423,7 @@ pub fn run() {
             commands::import_chat_attachments,
             commands::save_chat_attachment,
             commands::preview_attachment,
+            commands::open_attachment,
             commands::steer_message,
             commands::cancel_task,
             commands::resume_task,
@@ -409,6 +464,7 @@ pub fn run() {
             commands::save_model_provider,
             commands::delete_model_provider,
             commands::set_active_model,
+            commands::set_title_model,
             commands::set_active_media_model,
             commands::list_media_providers,
             commands::save_media_provider,
@@ -431,6 +487,7 @@ pub fn run() {
             commands::set_workspace_pinned,
             commands::delete_workspace,
             commands::set_active_workspace,
+            commands::open_workspace_window,
             commands::git_repo_info,
             commands::git_checkout_branch,
             commands::enable_session_worktree,

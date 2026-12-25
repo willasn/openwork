@@ -42,6 +42,10 @@ pub struct ModelsFile {
     #[serde(default)]
     pub active_video_model_id: Option<String>,
     #[serde(default)]
+    pub title_provider_id: Option<String>,
+    #[serde(default)]
+    pub title_model_id: Option<String>,
+    #[serde(default)]
     pub providers: Vec<ModelProvider>,
     #[serde(default)]
     pub media_providers: Vec<MediaProvider>,
@@ -57,6 +61,8 @@ impl Default for ModelsFile {
             active_image_model_id: None,
             active_video_provider_id: None,
             active_video_model_id: None,
+            title_provider_id: None,
+            title_model_id: None,
             providers: Vec::new(),
             media_providers: Vec::new(),
         }
@@ -353,6 +359,8 @@ impl ConfigStore {
                 active_image_model_id: None,
                 active_video_provider_id: None,
                 active_video_model_id: None,
+                title_provider_id: None,
+                title_model_id: None,
                 providers: db.list_model_providers()?,
                 media_providers: Vec::new(),
             };
@@ -730,6 +738,71 @@ impl ConfigStore {
         })
     }
 
+    /// Resolves the configured session-title model; `None` means follow the session model.
+    pub fn title_model_provider(&self) -> AppResult<Option<(ModelProvider, String)>> {
+        fn is_chat(provider: &ModelProvider, model_id: &str) -> bool {
+            provider
+                .model_configs
+                .get(model_id)
+                .map(|config| config.kind_or_chat() == MODEL_KIND_CHAT)
+                .unwrap_or(true)
+        }
+        let file = self.read_file::<ModelsFile>(MODELS_FILE)?;
+        let (Some(provider_id), Some(model_id)) = (
+            file.title_provider_id.as_deref(),
+            file.title_model_id.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(file
+            .providers
+            .into_iter()
+            .find(|provider| {
+                provider.id == provider_id
+                    && provider.model_ids.iter().any(|id| id == model_id)
+                    && is_chat(provider, model_id)
+            })
+            .map(|provider| (provider, model_id.to_string())))
+    }
+
+    /// Sets the session-title model; passing `None` for both clears it to follow the session model.
+    pub fn set_title_model(
+        &self,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> AppResult<()> {
+        self.with_lock(|| {
+            let mut file = self.read_file::<ModelsFile>(MODELS_FILE)?;
+            match (provider_id, model_id) {
+                (Some(provider_id), Some(model_id)) => {
+                    let provider = file
+                        .providers
+                        .iter()
+                        .find(|item| item.id == provider_id)
+                        .ok_or_else(|| AppError::msg("模型配置不存在或已被删除"))?;
+                    if !provider.model_ids.iter().any(|id| id == model_id) {
+                        return Err(AppError::msg("该 Model ID 不在当前配置中"));
+                    }
+                    if provider
+                        .model_configs
+                        .get(model_id)
+                        .map(|config| config.kind_or_chat() != MODEL_KIND_CHAT)
+                        .unwrap_or(false)
+                    {
+                        return Err(AppError::msg("生图/生视频模型不能作为标题模型"));
+                    }
+                    file.title_provider_id = Some(provider_id.to_string());
+                    file.title_model_id = Some(model_id.to_string());
+                }
+                _ => {
+                    file.title_provider_id = None;
+                    file.title_model_id = None;
+                }
+            }
+            self.write_file(MODELS_FILE, &file)
+        })
+    }
+
     /// Resolves the active media model (image/video); falls back to the first configured
     /// model whose kind matches when the stored selection is missing or stale.
     pub fn active_media_model(&self, kind: &str) -> AppResult<Option<(MediaProvider, String)>> {
@@ -818,6 +891,7 @@ impl ConfigStore {
     pub fn reconcile_active_model(&self) -> AppResult<Option<(ModelProvider, String)>> {
         self.with_lock(|| {
             let active = self.active_model_provider()?;
+            let title = self.title_model_provider()?;
             let path = self.path(MODELS_FILE);
             let raw = if path.exists() {
                 std::fs::read_to_string(&path)?
@@ -836,9 +910,23 @@ impl ConfigStore {
                 }
                 None => (None, None),
             };
+            let (next_title_provider, next_title_model) = match &title {
+                Some((provider, model_id)) => {
+                    (Some(provider.id.as_str()), Some(model_id.as_str()))
+                }
+                None => (None, None),
+            };
             let current_provider = value.get("activeProviderId").and_then(|slot| slot.as_str());
             let current_model = value.get("activeModelId").and_then(|slot| slot.as_str());
-            if current_provider == next_provider && current_model == next_model {
+            let current_title_provider = value
+                .get("titleProviderId")
+                .and_then(|slot| slot.as_str());
+            let current_title_model = value.get("titleModelId").and_then(|slot| slot.as_str());
+            if current_provider == next_provider
+                && current_model == next_model
+                && current_title_provider == next_title_provider
+                && current_title_model == next_title_model
+            {
                 return Ok(active);
             }
             // 只在原始 JSON 上改选中项，避免解密后重新加密，导致密文和同步摘要每轮都变化
@@ -847,6 +935,14 @@ impl ConfigStore {
                 None => serde_json::Value::Null,
             };
             value["activeModelId"] = match next_model {
+                Some(id) => serde_json::Value::String(id.to_string()),
+                None => serde_json::Value::Null,
+            };
+            value["titleProviderId"] = match next_title_provider {
+                Some(id) => serde_json::Value::String(id.to_string()),
+                None => serde_json::Value::Null,
+            };
+            value["titleModelId"] = match next_title_model {
                 Some(id) => serde_json::Value::String(id.to_string()),
                 None => serde_json::Value::Null,
             };
@@ -1497,6 +1593,40 @@ mod tests {
         assert!(raw.contains("https://example.com/v1"));
         store.delete_model_provider(&provider.id).unwrap();
         assert!(store.reconcile_active_model().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn title_model_preference_resolves_and_clears() {
+        let (store, dir) = temp_store("title-model");
+        let model_ids = vec!["cheap-model".to_string()];
+        let provider = store
+            .insert_model_provider(
+                "测试",
+                API_TYPE_CHAT,
+                "https://example.com/v1",
+                "sk-test",
+                &model_ids,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert!(store.title_model_provider().unwrap().is_none());
+        store.set_title_model(Some(&provider.id), Some("cheap-model")).unwrap();
+        let (resolved, model) = store.title_model_provider().unwrap().unwrap();
+        assert_eq!(resolved.id, provider.id);
+        assert_eq!(model, "cheap-model");
+        store.reconcile_active_model().unwrap();
+        let raw = std::fs::read_to_string(dir.join(MODELS_FILE)).unwrap();
+        assert!(raw.contains("\"titleModelId\": \"cheap-model\""));
+        assert!(store.set_title_model(Some(&provider.id), Some("missing")).is_err());
+        store.delete_model_provider(&provider.id).unwrap();
+        assert!(store.title_model_provider().unwrap().is_none());
+        store.reconcile_active_model().unwrap();
+        let raw = std::fs::read_to_string(dir.join(MODELS_FILE)).unwrap();
+        assert!(!raw.contains("cheap-model"));
+        store.set_title_model(None, None).unwrap();
+        assert!(store.title_model_provider().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
