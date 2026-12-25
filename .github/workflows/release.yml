@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # 锁定 Rust 版本，避免 rust-cache 因工具链变动整体失效。
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          shared-key: release-x86_64-pc-windows-msvc
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Sync version from tag
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$VERSION" node - <<'NODE'
+          const fs = require("node:fs");
+          const version = process.env.VERSION;
+
+          function updateJson(file) {
+            const data = JSON.parse(fs.readFileSync(file, "utf8"));
+            data.version = version;
+            fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
+          }
+
+          updateJson("package.json");
+          updateJson("apps/desktop/package.json");
+          updateJson("apps/desktop/src-tauri/tauri.conf.json");
+
+          const cargoPath = "apps/desktop/src-tauri/Cargo.toml";
+          const cargo = fs.readFileSync(cargoPath, "utf8");
+          fs.writeFileSync(
+            cargoPath,
+            cargo.replace(/^version = "[^"]*"$/m, `version = "${version}"`),
+          );
+          console.log(`Synced version -> ${version}`);
+          NODE
+
+      # 先创建草稿 Release 并上传 Windows 安装包，macOS 构建成功后再公开。
+      - name: Build and upload Windows bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: 'OpenWork ${{ github.ref_name }}'
+          releaseBody: |
+            下载下方对应平台的安装包：
+
+            - Windows：`OpenWork_*_x64-setup.exe` 或 `OpenWork_*_x64_en-US.msi`
+            - macOS（Apple Silicon）：`OpenWork_*_aarch64.dmg`
+
+            安装包未做代码签名，首次打开可能被系统拦截：
+
+            **macOS**：右键点击应用 →「打开」，或执行：
+
+            ```
+            xattr -cr /Applications/OpenWork.app
+            ```
+
+            **Windows**：SmartScreen 提示请点「更多信息」→「仍要运行」。
+          releaseDraft: true
+          prerelease: false
+          uploadUpdaterJson: false
+
+  macos:
+    needs: windows
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.29.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+          shared-key: release-aarch64-apple-darwin
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Sync version from tag
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$VERSION" node - <<'NODE'
+          const fs = require("node:fs");
+          const version = process.env.VERSION;
+
+          function updateJson(file) {
+            const data = JSON.parse(fs.readFileSync(file, "utf8"));
+            data.version = version;
+            fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
+          }
+
+          updateJson("package.json");
+          updateJson("apps/desktop/package.json");
+          updateJson("apps/desktop/src-tauri/tauri.conf.json");
+
+          const cargoPath = "apps/desktop/src-tauri/Cargo.toml";
+          const cargo = fs.readFileSync(cargoPath, "utf8");
+          fs.writeFileSync(
+            cargoPath,
+            cargo.replace(/^version = "[^"]*"$/m, `version = "${version}"`),
+          );
+          console.log(`Synced version -> ${version}`);
+          NODE
+
+      - name: Build and upload macOS bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: 'OpenWork ${{ github.ref_name }}'
+          releaseDraft: true
+          prerelease: false
+          uploadUpdaterJson: false
+          args: '--target aarch64-apple-darwin'
+
+      - name: Publish release
+        if: success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false
